@@ -1,0 +1,16 @@
+# Run on host C11/C++17 sources under kernels/cpu/ (.h, .hpp, .c, .cpp).
+# Device CUDA kernels under kernels/cuda/ (.cu) are checked via nvcc,
+# ptxas -v (zero spills), cuobjdump, and compute-sanitizer.
+Checks: >-
+  -*,
+  bugprone-*,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-narrowing-conversions,
+  clang-analyzer-core.*,
+  clang-analyzer-deadcode.*,
+  clang-analyzer-security.*,
+  performance-*,
+  readability-braces-around-statements,
+  modernize-use-nullptr
+WarningsAsErrors: '*'
+HeaderFilterRegex: 'kernels/cpu/.*\.(h|hpp)$'

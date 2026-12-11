@@ -1,0 +1,89 @@
+# Declarative model package specification.
+# Update these fields when specializing this template for a concrete model.
+
+[model]
+name = "qwen4-35b"
+model_type = "example_moe"
+checkpoint = "org/model-id"
+architecture_reference = ""   # Optional: HF modeling_*.py URL or architecture reference
+
+[targets]
+# Leave empty to auto-detect from `--machine machine.toml`, `nvidia-smi`, and `/proc/cpuinfo`.
+default_gpu_arch = ""
+default_cpu_isa = ""
+supported_gpu_arches = ["sm_80", "sm_86", "sm_89", "sm_90", "sm_100", "sm_120"]
+supported_cpu_isas = [
+    "scalar",
+    "avx2",
+    "avx_vnni",
+    "avx512",
+    "avx512_vnni",
+    "avx512_bf16",
+    "amx",
+    "neon",
+    "bf16",
+    "i8mm",
+    "sve",
+    "sve2",
+]
+
+[profiles.default]
+description = "Starter 2-layer dual-engine (GPU + CPU) smoke profile requiring zero external weights"
+num_layers = 2
+dim = 1024
+topology = "uva"
+kv_mode = "direct"
+max_seqs = 1
+max_tokens = 64
+max_context = 8192
+workload = "workloads/serve.toml"
+guard = "workloads/guard.toml"
+
+[profiles.block0]
+description = "4-layer single-block bringup slice for fast manifest and invariant verification"
+num_layers = 4
+dim = 1024
+topology = "uva"
+kv_mode = "direct"
+max_seqs = 1
+max_tokens = 64
+max_context = 8192
+workload = "workloads/guard.toml"
+guard = "workloads/guard.toml"
+
+[profiles.uva]
+description = "Full-layer GPU UVA + CPU offload topology"
+num_layers = 4
+dim = 1024
+topology = "uva"
+kv_mode = "direct"
+max_seqs = 1
+max_tokens = 64
+max_context = 8192
+workload = "workloads/serve.toml"
+guard = "workloads/guard.toml"
+
+[profiles.dma]
+description = "Full-layer hardware DMA Copy Engine + CPU offload topology"
+num_layers = 4
+dim = 1024
+topology = "dma"
+kv_mode = "direct"
+max_seqs = 1
+max_tokens = 64
+max_context = 8192
+workload = "workloads/serve.toml"
+guard = "workloads/guard.toml"
+
+[profiles.spec_decode]
+description = "Fused single-graph speculative decode topology (replace draft/verify wiring per model)"
+num_layers = 4
+dim = 1024
+topology = "uva"
+kv_mode = "direct"
+max_seqs = 1
+max_tokens = 64
+max_context = 8192
+spec_tokens = 4
+workload = "workloads/serve.toml"
+guard = "workloads/guard.toml"

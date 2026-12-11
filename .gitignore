@@ -1,0 +1,29 @@
+# Local workflow & build artifacts
+.kern-edge/
+build/
+artifacts/
+out/
+workbench/
+
+# Machine-local configuration & caches
+kern-edge.toml
+machine.toml
+*.kew
+*.kew/
+
+# Compiled binaries & object files
+*.cubin
+*.so
+*.ptx
+*.o
+*.a
+
+# Profiler traces
+*.ncu-rep
+*.nsys-rep
+
+# Python environments & caches
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/

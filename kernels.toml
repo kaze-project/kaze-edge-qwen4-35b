@@ -1,0 +1,74 @@
+# Declarative dual-target AOT build specification consumed by scripts/build.py.
+# `kern-edge` never reads this file; it verifies SHA-256 hashes recorded in manifests.
+
+[toolchain]
+abi_version = 1
+nvcc = ""                     # Optional: pin nvcc version substring (e.g. "12.8")
+cc = ""                       # Optional: override host C compiler (default: gcc)
+cxx = ""                      # Optional: override host C++ compiler (default: g++)
+
+[upstreams]
+# Example pinned git submodule under third_party/:
+# [upstreams.example_lib]
+# path = "third_party/example_lib"
+# revision = "<40-char-git-sha>"
+# license = "Apache-2.0"
+
+[cuda_flags]
+common = ["-std=c++17", "--expt-relaxed-constexpr", "-O3", "-lineinfo"]
+
+[cuda_flags.arch_overrides]
+# Example per-SM overrides:
+# sm_89 = ["--use_fast_math"]
+# sm_120 = []
+
+[cuda_flags.forbidden_sass]
+# Guard against accidentally emitting newer-architecture instructions on older SMs.
+sm_80 = ["\\bUTMALDG\\b", "\\bUTMASTG\\b", "\\bUTCMMA\\b", "\\bWGMMA\\b", "\\bTCGEN05\\b"]
+sm_86 = ["\\bUTMALDG\\b", "\\bUTMASTG\\b", "\\bUTCMMA\\b", "\\bWGMMA\\b", "\\bTCGEN05\\b"]
+sm_89 = ["\\bUTMALDG\\b", "\\bUTMASTG\\b", "\\bUTCMMA\\b", "\\bWGMMA\\b", "\\bTCGEN05\\b"]
+
+[cpu_flags]
+common = ["-O3", "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror"]
+
+[cpu_flags.isa]
+# Matches `host.isa` probed by `kern-edge calibrate` (`MachineConfig`).
+scalar = []
+avx2 = ["-mavx2", "-mfma", "-mf16c"]
+avx_vnni = ["-mavx2", "-mfma", "-mf16c", "-mavxvnni"]
+avx512 = ["-mavx512f", "-mavx512bw", "-mavx512vl", "-mavx512dq"]
+avx512_vnni = ["-mavx512f", "-mavx512bw", "-mavx512vl", "-mavx512dq", "-mavx512vnni"]
+avx512_bf16 = ["-mavx512f", "-mavx512bw", "-mavx512vl", "-mavx512dq", "-mavx512vnni", "-mavx512bf16"]
+amx = ["-mavx512f", "-mavx512bw", "-mavx512vl", "-mavx512dq", "-mavx512vnni", "-mavx512bf16", "-mamx-tile", "-mamx-bf16", "-mamx-int8"]
+neon = ["-march=armv8.2-a"]
+bf16 = ["-march=armv8.6-a+bf16"]
+i8mm = ["-march=armv8.6-a+bf16+i8mm"]
+sve = ["-march=armv8.2-a+sve"]
+sve2 = ["-march=armv9-a+sve2"]
+
+[cpu_flags.forbidden_isa]
+# Guard against emitting instructions unsupported by the selected host ISA tier.
+scalar = ["\\bymm\\d+\\b", "\\bzmm\\d+\\b"]
+avx2 = ["\\bzmm\\d+\\b", "\\bvpdpbusd\\b", "\\bvdpbf16ps\\b", "\\btdpbf16ps\\b"]
+avx_vnni = ["\\bzmm\\d+\\b", "\\bvdpbf16ps\\b", "\\btdpbf16ps\\b"]
+avx512 = ["\\bvpdpbusd\\b", "\\bvpdpwssd\\b", "\\bvdpbf16ps\\b", "\\btdpbf16ps\\b"]
+avx512_vnni = ["\\bvdpbf16ps\\b", "\\bvcvtne2ps2bf16\\b", "\\bvcvtneps2bf16\\b", "\\btdpbf16ps\\b"]
+avx512_bf16 = ["\\btdpbf16ps\\b", "\\btdpbssd\\b"]
+
+[cuda_kernels.example_gpu]
+source = "kernels/cuda/example_gpu.cu"
+entries = [
+    "init_ram_weights",
+    "embed_step",
+    "publish_layer",
+    "shared_branch",
+    "combine_layer",
+    "copy_output",
+]
+sha256 = {}
+
+[cpu_kernels.example_cpu]
+source = "kernels/cpu/example_cpu.c"
+entries = ["kern_cpu_example_op"]
+abi = "cpu_cabi"
+sha256 = {}

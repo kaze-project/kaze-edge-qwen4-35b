@@ -1,0 +1,18 @@
+# Copy to gitignored `kern-edge.toml` (or run `python3 scripts/gen.py --write-config`).
+# Schema strictly matches `crates/kern-edge-cli/src/config.rs` (`#[serde(deny_unknown_fields)]`).
+
+gpu = 0
+machine = "machine.toml"
+nvme_dir = "/path/to/nvme/kern-edge-spill"
+# default_target = "default"
+# ram_budget = "64G"
+
+[targets.default]
+manifest = "artifacts/manifests/sm_89-avx512_vnni/default.json"
+reference = "artifacts/manifests/sm_89-avx512_vnni/default.json"
+kernels = "artifacts/kernels/sm_89-avx512_vnni"
+weights = "/path/to/model-weights"
+draft_weights = "/path/to/draft-weights"
+tokenizer = "/path/to/model-weights"
+kew_cache = "/path/to/nvme/model-nvme.kew"
+workload = "workloads/serve.toml"

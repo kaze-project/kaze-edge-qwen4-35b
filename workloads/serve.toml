@@ -1,0 +1,54 @@
+# Primary `kern-edge bench` workload profile.
+# Schema strictly matches `crates/kern-edge-cli/src/cmd_bench.rs` (`[[scenarios]]`).
+# Replace weights and shapes to match your deployment traffic distribution.
+
+[[scenarios]]
+name = "prefill_short"
+phase = "prefill"
+rows = 16
+seqs = 1
+context = 16
+weight = 1.0
+warmup = 2
+iters = 10
+
+[[scenarios]]
+name = "prefill_chunk"
+phase = "prefill"
+rows = 64
+seqs = 1
+context = 64
+weight = 1.5
+warmup = 2
+iters = 10
+
+[[scenarios]]
+name = "decode_ctx1k"
+phase = "decode"
+rows = 1
+seqs = 1
+context = 1024
+weight = 4.0
+warmup = 3
+iters = 20
+
+[[scenarios]]
+name = "decode_ctx4k"
+phase = "decode"
+rows = 1
+seqs = 1
+context = 4096
+weight = 3.0
+warmup = 3
+iters = 20
+
+# Uncomment when benchmarking a manifest with a `spec_decode` step program:
+# [[scenarios]]
+# name = "spec_decode_k4"
+# phase = "spec_decode"
+# rows = 4
+# seqs = 1
+# context = 1024
+# weight = 2.0
+# warmup = 3
+# iters = 20

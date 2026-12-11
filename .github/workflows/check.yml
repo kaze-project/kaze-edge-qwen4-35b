@@ -1,0 +1,28 @@
+name: check
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+jobs:
+  static-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install clang-format
+        run: sudo apt-get update && sudo apt-get install -y clang-format
+      - name: Static config and manifest checks
+        run: python3 scripts/check.py
+      - name: Python bytecode compile check
+        run: python3 -m compileall -q scripts tests
+      - name: C/C++/CUDA format check
+        run: |
+          shopt -s globstar nullglob
+          files=(kernels/cpu/*.{c,cpp,h,hpp} kernels/cuda/*.{cu,cuh})
+          if [ ${#files[@]} -gt 0 ]; then
+            clang-format --dry-run --Werror "${files[@]}"
+          fi
