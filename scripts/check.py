@@ -336,10 +336,19 @@ def main() -> None:
             if kern_edge is None:
                 errors.append("generated manifests exist under artifacts/manifests/ but `kern-edge` binary was not found")
             else:
+                local_targets: set[str] = set()
+                local_cfg = ROOT / "kern-edge.toml"
+                if local_cfg.is_file():
+                    try:
+                        local_targets = set(tomllib.loads(local_cfg.read_text(encoding="utf-8")).get("targets", {}).keys())
+                    except Exception:
+                        local_targets = set()
                 for mf in manifests:
                     triple_dir = mf.parent.name
                     kdir = ROOT / "artifacts" / "kernels" / triple_dir
                     cmd = [str(kern_edge), "verify", str(mf), "--json"]
+                    if mf.stem in local_targets:
+                        cmd.extend(["--target", mf.stem])
                     if kdir.is_dir():
                         cmd.extend(["--kernels", str(kdir)])
                     if args.machine and args.machine.is_file():
