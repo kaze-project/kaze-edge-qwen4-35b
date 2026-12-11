@@ -1,0 +1,98 @@
+{
+  "mode": "batch",
+  "dataset_path": "gsm8k",
+  "limit": 0,
+  "out_jsonl": ".kern-edge/bringup/gsm8k_stage1.jsonl",
+  "elapsed_s": 7967.01,
+  "dataset": "gsm8k",
+  "total": 1319,
+  "completed": 1319,
+  "correct": 1289,
+  "extracted": 1319,
+  "accuracy": 0.9773,
+  "accuracy_pct": 97.73,
+  "total_decode_tokens": 358173,
+  "mean_decode_tok_s": 43.78,
+  "sample_failures": [
+    {
+      "id": 12,
+      "gold": "13",
+      "pred": "12",
+      "finish_reason": "eos",
+      "decode_tokens": 749,
+      "tail": "Check\n\nAfter 12 years:\n- Income: $12 \\times 10.50 = \\$126$\n- Expenses: $90 + (12 \\times 3) = 90 + 36 = \\$126$\n\nSo the tree has paid for itself exactly at 12 years \u2014 from that point on, each additional year brings in a $7.50 profit.\n\n#### 12"
+    },
+    {
+      "id": 119,
+      "gold": "95200",
+      "pred": "99076.92",
+      "finish_reason": "eos",
+      "decode_tokens": 3127,
+      "tail": "ac{560000}{13} \\approx 43076.92$$\n\n**Step 4: Add the two salaries.**\n\n$$\\text{Total} = 56000 + 43076.92 = 99076.92$$\n\n(Equivalently: total four years ago $= 40000 + 30769.23 = 70769.23$, and $70769.23 \\times 1.4 = 99076.92$.)\n\n#### 99076.92"
+    },
+    {
+      "id": 241,
+      "gold": "6",
+      "pred": "3",
+      "finish_reason": "eos",
+      "decode_tokens": 469,
+      "tail": " the total set of books read between them. Since every book in the pair's collections gets read by both girls, the collection of books read is just the collection of books they own:\n\n$$\\{D_1, D_2, P_1\\} \\Rightarrow 3 \\text{ books}$$\n\n#### 3"
+    },
+    {
+      "id": 242,
+      "gold": "3",
+      "pred": "6",
+      "finish_reason": "eos",
+      "decode_tokens": 346,
+      "tail": "\n\n## Step 4: Total pages he writes\n\n30 (received, needing replies) + 30 (his replies) = **60 pages per week**\n\n## Step 5: Convert to time\n\nHe writes a page every 6 minutes:\n\n60 pages \u00d7 6 minutes = 360 minutes\n\n360 \u00f7 60 = **6 hours**\n\n#### 6"
+    },
+    {
+      "id": 306,
+      "gold": "10",
+      "pred": "5",
+      "finish_reason": "eos",
+      "decode_tokens": 379,
+      "tail": "nd half of what is left\n\n$$\\frac{1}{2} \\times 20 = 10 \\text{ loaves}$$\n\n## Step 4: Split these equally between afternoon and evening\n\n$$\\frac{10}{2} = 5 \\text{ loaves}$$\n\nSo 5 loaves are sold in the afternoon (and 5 in the evening).\n\n#### 5"
+    },
+    {
+      "id": 368,
+      "gold": "18",
+      "pred": "10",
+      "finish_reason": "eos",
+      "decode_tokens": 282,
+      "tail": "4, so before scoring those 14 points she had:\n\n$$\\text{Erin's earlier points} = 24 - 14 = 10$$\n\n**Step 3: Check.**\n\nIf Erin had 10 points and then scored 14 more, she'd have 24 points, which is indeed three times Sara's 8 points. \u2713\n\n#### 10"
+    },
+    {
+      "id": 403,
+      "gold": "81",
+      "pred": "135",
+      "finish_reason": "eos",
+      "decode_tokens": 293,
+      "tail": "ergy saved per day\n\n$$900 \\text{ watts} \\times 5 \\text{ hours} = 4500 \\text{ watt-hours} = 4.5 \\text{ kilowatt-hours}$$\n\n## Step 4: Find the energy saved in 30 days\n\n$$4.5 \\text{ kWh/day} \\times 30 \\text{ days} = 135 \\text{ kWh}$$\n\n#### 135"
+    },
+    {
+      "id": 409,
+      "gold": "168000",
+      "pred": "42000",
+      "finish_reason": "eos",
+      "decode_tokens": 685,
+      "tail": "ep 3: Find June's payroll\n\nPay per employee (same rate and hours):\n$$40 \\times \\$15 = \\$600$$\n\nPay for 30 employees:\n$$30 \\times \\$600 = \\$18{,}000$$\n\n## Step 4: Total for the two months\n\n$$\\$24{,}000 + \\$18{,}000 = \\$42{,}000$$\n\n#### 42000"
+    },
+    {
+      "id": 454,
+      "gold": "150",
+      "pred": "240",
+      "finish_reason": "eos",
+      "decode_tokens": 120,
+      "tail": "days: 240.## Step 1: Find the daily total\n\nMarin eats 4 apples per day.\nNancy eats 4 apples per day.\n\nTogether they eat:\n4 + 4 = 8 apples per day\n\n## Step 2: Multiply by the number of days\n\nIn 30 days they eat:\n8 \u00d7 30 = 240 apples\n\n#### 240"
+    },
+    {
+      "id": 494,
+      "gold": "21",
+      "pred": "53",
+      "finish_reason": "eos",
+      "decode_tokens": 491,
+      "tail": "rls at 64\"):**\n$$2 \\times 64 = 128 \\text{ inches}$$\n\n**Top (the 60\" girl):**\n$$1 \\times 60 = 60 \\text{ inches}$$\n\n**Total:**\n$$256 + 192 + 128 + 60 = 636 \\text{ inches}$$\n\n## Converting to Feet\n\n$$\\frac{636}{12} = 53 \\text{ feet}$$\n\n#### 53"
+    }
+  ]
+}

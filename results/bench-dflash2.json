@@ -1,0 +1,194 @@
+{
+  "status": "ok",
+  "model": "qwen4-35b-a3b-nvfp4",
+  "draft_model": "Qwen4-35B-A3B-Dflash2",
+  "block_size": 8,
+  "abba_schedule": [
+    "prewarm",
+    "ref(default)",
+    "cand(spec_decode)",
+    "cand(spec_decode)",
+    "ref(default)"
+  ],
+  "abba_rounds": 2,
+  "ref_weighted_score_mean": 73.41,
+  "ref_weighted_scores": [
+    73.458,
+    73.361
+  ],
+  "cand_weighted_score_mean": 209.179,
+  "cand_weighted_scores": [
+    209.24,
+    209.118
+  ],
+  "weighted_score_ratio": 2.849,
+  "cand_load_stats": {
+    "buffers_loaded": 983,
+    "derive_already_completed": false,
+    "format": "hybrid_kew_safetensors",
+    "h2d_ms": 279.0,
+    "host_mapped_mib": 3.6,
+    "host_pinned_mib": 17300.1,
+    "hwm_mib": 18172.88,
+    "kew_buffers_loaded": 1,
+    "overflowed_buffers": [],
+    "pin_mode": "pin-after-fill",
+    "pin_ms": 306.0,
+    "read_ms": 6787.0,
+    "rss_mib": 18172.88,
+    "total_ms": 7927.0,
+    "vram_static_mib": 6285.0,
+    "vram_vmm_mib": 12226.0
+  },
+  "gsm8k_1319_real_decode": {
+    "stage1_accuracy_pct": 97.73,
+    "stage2_accuracy_pct": 97.65,
+    "stage1_mean_decode_tok_s": 43.78,
+    "stage2_mean_decode_tok_s": 93.27,
+    "real_decode_speedup": 2.13,
+    "mean_accept_len_per_item": 5.962,
+    "mean_accept_len_token_weighted": 5.679,
+    "published_ref_al": 5.8,
+    "total_speculative_rounds": 65938,
+    "total_accepted_tokens": 374475,
+    "exact_text_matches": 385,
+    "stage1_non_eos": 0,
+    "stage2_non_eos": 1
+  },
+  "scenarios": [
+    {
+      "ref_scenario": "prefill_64",
+      "cand_scenario": "prefill_64",
+      "ref_median_ms": 207.471,
+      "ref_passes_ms": [
+        212.166,
+        202.777
+      ],
+      "ref_tokens_per_sec": 308.63,
+      "cand_median_ms": 208.601,
+      "cand_passes_ms": [
+        212.29,
+        204.912
+      ],
+      "cand_raw_tokens_per_sec": 306.9,
+      "cand_telemetry": {
+        "cpu_dispatches": 0,
+        "cpu_worker_ms": 0.0,
+        "gpu_compute_ms": 212.247,
+        "nvme_bytes": 4194304,
+        "nvme_gbps": 0.68,
+        "nvme_io_ms": 6.148,
+        "nvme_unique_sectors": 1024,
+        "pcie_bytes": 0,
+        "pcie_gbps": 0.0,
+        "pcie_transfer_ms": 0.0,
+        "rss_hwm_mib": 18145.57,
+        "step_wall_ms": 212.29,
+        "vram_vmm_mib": 12226.0
+      },
+      "latency_ratio_ref_over_cand": 0.9946
+    },
+    {
+      "ref_scenario": "prefill_256",
+      "cand_scenario": "prefill_256",
+      "ref_median_ms": 797.385,
+      "ref_passes_ms": [
+        796.101,
+        798.668
+      ],
+      "ref_tokens_per_sec": 321.05,
+      "cand_median_ms": 795.497,
+      "cand_passes_ms": [
+        795.477,
+        795.517
+      ],
+      "cand_raw_tokens_per_sec": 321.81,
+      "cand_telemetry": {
+        "cpu_dispatches": 0,
+        "cpu_worker_ms": 0.0,
+        "gpu_compute_ms": 795.417,
+        "nvme_bytes": 16769024,
+        "nvme_gbps": 0.71,
+        "nvme_io_ms": 23.625,
+        "nvme_unique_sectors": 4094,
+        "pcie_bytes": 0,
+        "pcie_gbps": 0.0,
+        "pcie_transfer_ms": 0.0,
+        "rss_hwm_mib": 18158.25,
+        "step_wall_ms": 795.477,
+        "vram_vmm_mib": 12226.0
+      },
+      "latency_ratio_ref_over_cand": 1.0024
+    },
+    {
+      "ref_scenario": "decode_ctx1k",
+      "cand_scenario": "spec_ctx1k",
+      "ref_median_ms": 24.193,
+      "ref_passes_ms": [
+        24.009,
+        24.376
+      ],
+      "ref_tokens_per_sec": 41.34,
+      "cand_median_ms": 47.102,
+      "cand_passes_ms": [
+        47.422,
+        46.782
+      ],
+      "cand_raw_tokens_per_sec": 169.85,
+      "cand_telemetry": {
+        "cpu_dispatches": 0,
+        "cpu_worker_ms": 0.0,
+        "gpu_compute_ms": 47.382,
+        "nvme_bytes": 262144,
+        "nvme_gbps": 0.8,
+        "nvme_io_ms": 0.326,
+        "nvme_unique_sectors": 64,
+        "pcie_bytes": 0,
+        "pcie_gbps": 0.0,
+        "pcie_transfer_ms": 0.0,
+        "rss_hwm_mib": 18172.85,
+        "step_wall_ms": 47.422,
+        "vram_vmm_mib": 12226.0
+      },
+      "cand_effective_tok_s_at_mean_al": 126.58,
+      "speedup_at_mean_al": 3.062,
+      "cand_effective_tok_s_at_weighted_al": 120.57,
+      "speedup_at_weighted_al": 2.917
+    },
+    {
+      "ref_scenario": "decode_ctx4k",
+      "cand_scenario": "spec_ctx4k",
+      "ref_median_ms": 21.377,
+      "ref_passes_ms": [
+        21.404,
+        21.351
+      ],
+      "ref_tokens_per_sec": 46.78,
+      "cand_median_ms": 40.834,
+      "cand_passes_ms": [
+        40.187,
+        41.482
+      ],
+      "cand_raw_tokens_per_sec": 195.96,
+      "cand_telemetry": {
+        "cpu_dispatches": 0,
+        "cpu_worker_ms": 0.0,
+        "gpu_compute_ms": 40.147,
+        "nvme_bytes": 98304,
+        "nvme_gbps": 0.46,
+        "nvme_io_ms": 0.214,
+        "nvme_unique_sectors": 24,
+        "pcie_bytes": 0,
+        "pcie_gbps": 0.0,
+        "pcie_transfer_ms": 0.0,
+        "rss_hwm_mib": 18172.85,
+        "step_wall_ms": 40.187,
+        "vram_vmm_mib": 12226.0
+      },
+      "cand_effective_tok_s_at_mean_al": 146.0,
+      "speedup_at_mean_al": 3.121,
+      "cand_effective_tok_s_at_weighted_al": 139.07,
+      "speedup_at_weighted_al": 2.973
+    }
+  ]
+}

@@ -1,0 +1,99 @@
+{
+  "mode": "batch",
+  "dataset_path": "gsm8k",
+  "limit": 0,
+  "out_jsonl": ".kern-edge/bringup/gsm8k_stage2.jsonl",
+  "elapsed_s": 4964.39,
+  "dataset": "gsm8k",
+  "total": 1319,
+  "completed": 1319,
+  "correct": 1288,
+  "extracted": 1319,
+  "accuracy": 0.9765,
+  "accuracy_pct": 97.65,
+  "total_decode_tokens": 373507,
+  "mean_decode_tok_s": 93.27,
+  "sample_failures": [
+    {
+      "id": 12,
+      "gold": "13",
+      "pred": "12",
+      "finish_reason": "eos",
+      "decode_tokens": 433,
+      "tail": "rac{\\$90}{\\$7.50} = 12$$\n\n## Check\n\nAfter 12 years:\n- Income: 12 \u00d7 $10.50 = $126\n- Expenses: $90 (planting) + 12 \u00d7 $3 = $90 + $36 = $126\n\nSo after 12 years he has exactly broken even, and from that point on he begins to make money.\n\n#### 12"
+    },
+    {
+      "id": 119,
+      "gold": "95200",
+      "pred": "99076.92",
+      "finish_reason": "eos",
+      "decode_tokens": 7336,
+      "tail": "imes 1.40 \\approx \\$43{,}076.92$$\n\n**Step 5 \u2014 Add the two salaries**\n\n$$56{,}000 + 43{,}076.92 = 99{,}076.92$$\n\n(Equivalently: $1.4 \\times \\left(40000 + \\tfrac{40000}{1.3}\\right) = 1.4 \\times 70{,}769.23 \\approx 99{,}076.92$)\n\n#### 99076.92"
+    },
+    {
+      "id": 241,
+      "gold": "6",
+      "pred": "3",
+      "finish_reason": "eos",
+      "decode_tokens": 420,
+      "tail": "tively** (i.e., the total number of distinct books read between them), we count each book only once:\n\n$$\\text{Books read} = 2 \\text{ (Dolly's)} + 1 \\text{ (Pandora's)} = 3$$\n\nEvery book gets read, so the collective total is 3 books.\n\n#### 3"
+    },
+    {
+      "id": 306,
+      "gold": "10",
+      "pred": "5",
+      "finish_reason": "eos",
+      "decode_tokens": 924,
+      "tail": "ind half of what is left\n\n$$\\frac{1}{2} \\times 20 = 10 \\text{ loaves}$$\n\n## Step 4: Split this equally between afternoon and evening\n\n$$\\frac{10}{2} = 5 \\text{ loaves}$$\n\nSo 5 loaves are sold in the afternoon (and 5 in the evening).\n\n#### 5"
+    },
+    {
+      "id": 368,
+      "gold": "18",
+      "pred": "10",
+      "finish_reason": "eos",
+      "decode_tokens": 272,
+      "tail": "So before scoring those 14 points, she had:\n\n$$24 - 14 = 10 \\text{ points}$$\n\n## Step 3: Check\n\nIf Erin started with 10 points and scored 14 more, she would have $10 + 14 = 24$ points, which is indeed three times Sara's 8 points. \u2713\n\n#### 10"
+    },
+    {
+      "id": 403,
+      "gold": "81",
+      "pred": "135",
+      "finish_reason": "eos",
+      "decode_tokens": 323,
+      "tail": "ep 2: Convert to kilowatt-hours\n\nSince 1 kilowatt-hour = 1000 watt-hours:\n\n$$\\frac{4500}{1000} = 4.5 \\text{ kWh per day}$$\n\n## Step 3: Find the savings over 30 days\n\n$$4.5 \\text{ kWh/day} \\times 30 \\text{ days} = 135 \\text{ kWh}$$\n\n#### 135"
+    },
+    {
+      "id": 454,
+      "gold": "150",
+      "pred": "240",
+      "finish_reason": "eos",
+      "decode_tokens": 120,
+      "tail": "days: 240.## Step 1: Find the daily total\n\nMarin eats 4 apples per day.\nNancy eats 4 apples per day.\n\nTogether they eat:\n4 + 4 = 8 apples per day\n\n## Step 2: Multiply by the number of days\n\nIn 30 days they eat:\n8 \u00d7 30 = 240 apples\n\n#### 240"
+    },
+    {
+      "id": 552,
+      "gold": "450",
+      "pred": "900",
+      "finish_reason": "eos",
+      "decode_tokens": 1104,
+      "tail": "excess sales earn the 30% commission **plus** the additional 10%:\n\n$$30\\% + 10\\% = 40\\%$$\n\n## Step 4: Commission on the excess\n\n$$0.40 \\times 1500 = 600$$\n\n## Step 5: Total earnings\n\n$$300 + 600 = 900$$\n\nAntonella earned **$900**.\n\n#### 900"
+    },
+    {
+      "id": 590,
+      "gold": "319",
+      "pred": "318",
+      "finish_reason": "eos",
+      "decode_tokens": 399,
+      "tail": "tations\n\nAlex calls **10** friends.\n\n## Step 4: Count the spouses\n\n8 of those friends bring spouses:\n\n$$8 \\text{ spouses}$$\n\n## Step 5: Add everything together\n\n$$100 + 200 + 10 + 8 = 318$$\n\nSo Alex needs seats for **318** people.\n\n#### 318"
+    },
+    {
+      "id": 649,
+      "gold": "162000",
+      "pred": "160000",
+      "finish_reason": "eos",
+      "decode_tokens": 304,
+      "tail": "e number of likes was 70 times the initial number:\n\n$$70 \\times 2000 = 140{,}000 \\text{ likes}$$\n\n## Step 3: Add the recent new likes\n\nShe recently received 20,000 more likes:\n\n$$140{,}000 + 20{,}000 = 160{,}000 \\text{ likes}$$\n\n#### 160000"
+    }
+  ],
+  "mean_accept_len": 5.962
+}

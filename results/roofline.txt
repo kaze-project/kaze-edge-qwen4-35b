@@ -1,0 +1,18 @@
+System Profile: NVIDIA GeForce RTX 4090 (sm_89, Gen4x16) · CPU=avx512_vnni (6 local cores, 4 NUMA)
+  Ceilings (GB/s): VRAM [903.7 GB/s (flat D2D)] · DRAM_eff=27.3 · PCIe_solo=25.3 · PCIe_ov=25.3 · CPU_ov=22.7 · NVMe_rd=4.5 · frac_q16*=34543
+  Note: using machine.toml only (run calibrate_gpu.py for R/W VRAM asymmetry & Tensor Core M-sweep).
+
+== Level 1: Four-Engine System Roofline (Per Scenario) ==
+---------------------------------------------------------------------------------------------------------------
+scenario                wall  T_gpu T_pcie  T_cpu T_dram T_nvme  floor   %SOL  recov bubble        dom  verdict
+---------------------------------------------------------------------------------------------------------------
+prefill_64            204.03  23.76   1.25   1.17   2.33   0.93  23.76  11.6% 180.28   0.04        GPU  GPU-BOUND:HIGH-HEADROOM
+prefill_256           798.67  29.60   5.00   4.65   9.29   3.73  29.60   3.7% 769.07   0.04        GPU  GPU-BOUND:HIGH-HEADROOM
+decode_ctx1k           24.22   5.93   0.03   0.02   0.05   0.01   5.93  24.5%  18.29   0.04        GPU  GPU-BOUND:HIGH-HEADROOM
+decode_ctx4k           21.59   5.96   0.03   0.02   0.05   0.01   5.96  27.6%  15.63   0.04        GPU  GPU-BOUND:HIGH-HEADROOM
+
+Actionable Handoffs:
+  - prefill_256 (GPU-BOUND:HIGH-HEADROOM, recov=769.07 ms, SOL=3.7%): Level-2 op roofline + static_audit.py --ptxas-log --cubin -> ncu_summary.py -> ncu-report-skill + KernelWiki (Tier B GPU kernels)
+  - prefill_64 (GPU-BOUND:HIGH-HEADROOM, recov=180.28 ms, SOL=11.6%): Level-2 op roofline + static_audit.py --ptxas-log --cubin -> ncu_summary.py -> ncu-report-skill + KernelWiki (Tier B GPU kernels)
+  - decode_ctx1k (GPU-BOUND:HIGH-HEADROOM, recov=18.29 ms, SOL=24.5%): Level-2 op roofline + static_audit.py --ptxas-log --cubin -> ncu_summary.py -> ncu-report-skill + KernelWiki (Tier B GPU kernels)
+  - decode_ctx4k (GPU-BOUND:HIGH-HEADROOM, recov=15.63 ms, SOL=27.6%): Level-2 op roofline + static_audit.py --ptxas-log --cubin -> ncu_summary.py -> ncu-report-skill + KernelWiki (Tier B GPU kernels)
