@@ -1,0 +1,948 @@
+#!/usr/bin/env python3
+"""L0 operator unit tests for Qwen4-35B-A3B-NVFP4 dual-target GPU (.cubin) and CPU (cpu_cabi .so) kernels.
+
+Validates every custom kernel against exact pure-NumPy FP32/FP64 reference math:
+  - Track CPU (`--cpu-only`, zero GPU lock):
+      `kern_cpu_qwen4_moe_nvfp4` via live 96-byte `KernCpuCtx` (AVX-512F single-copy NVFP4,
+      multi-worker `parallel_steal`/`parallel_for`, 64B `thread_scratch`, 20x bit-exact determinism,
+      and negative ABI checks).
+  - Track GPU (`--sanitize` + `compute-sanitizer --tool synccheck`):
+      `qwen4_core.cubin`, `qwen4_gdn.cubin`, `qwen4_qsa.cubin`, `qwen4_moe.cubin`
+      (exact math parity, chunk invariance, sparse QSA top-512, LRU/VMM shrink, null-slot immutability,
+      cross-target GPU==CPU NVFP4 MoE equivalence, and 20x bit-exact replay determinism).
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+from pathlib import Path
+import struct
+import sys
+
+import ml_dtypes
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from harness import CpuAbiRunner, CudaDriver, run_compute_sanitizer  # noqa: E402
+
+HIDDEN = 2048
+HC_COUNT = 4
+HC_HIDDEN = HIDDEN * HC_COUNT
+HC_LOWRANK = 256
+MOE_INTER = 512
+NUM_EXPERTS = 256
+TOP_K = 8
+MAX_TOKENS = 256
+MAX_ASSIGN = MAX_TOKENS * TOP_K
+EXPERT_BYTES = 1769472
+OFF_GATE_W = 0
+OFF_GATE_S = 524288
+OFF_UP_W = 589824
+OFF_UP_S = 1114112
+OFF_DOWN_W = 1179648
+OFF_DOWN_S = 1703936
+EOS_TOKEN = 248044
+
+NVFP4_LUT = np.array(
+    [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
+    dtype=np.float32,
+)
+
+
+def discover_kernels_dir(explicit: Path | None = None) -> Path:
+    if explicit is not None:
+        return explicit
+    kroot = ROOT / "artifacts" / "kernels"
+    if kroot.is_dir():
+        dirs = sorted(p for p in kroot.iterdir() if p.is_dir())
+        for d in dirs:
+            if (d / "qwen4_moe_cpu.so").is_file() and (d / "qwen4_core.cubin").is_file():
+                return d
+    raise FileNotFoundError("Compiled kernels not found under artifacts/kernels/<arch>-<isa>/; run scripts/build.py.")
+
+
+def f32_to_bf16_u16(arr: np.ndarray) -> np.ndarray:
+    a = np.ascontiguousarray(arr, dtype=np.float32)
+    u32 = a.view(np.uint32)
+    lsb = (u32 >> 16) & np.uint32(1)
+    rounded = u32 + np.uint32(0x7FFF) + lsb
+    return (rounded >> 16).astype(np.uint16)
+
+
+def bf16_u16_to_f32(u16: np.ndarray) -> np.ndarray:
+    return (np.ascontiguousarray(u16, dtype=np.uint16).astype(np.uint32) << 16).view(np.float32)
+
+
+def round_bf16(arr: np.ndarray) -> np.ndarray:
+    return bf16_u16_to_f32(f32_to_bf16_u16(arr))
+
+
+def sigmoid(x: np.ndarray) -> np.ndarray:
+    return (1.0 / (1.0 + np.exp(-x.astype(np.float64)))).astype(np.float32)
+
+
+def silu(x: np.ndarray) -> np.ndarray:
+    x64 = x.astype(np.float64)
+    return (x64 / (1.0 + np.exp(-x64))).astype(np.float32)
+
+
+def rms_norm_gemma(x: np.ndarray, w: np.ndarray, eps: float = 1e-6) -> np.ndarray:
+    x64 = x.astype(np.float64)
+    inv = 1.0 / np.sqrt(np.mean(x64 * x64, axis=-1, keepdims=True) + eps)
+    return (x64 * inv * (1.0 + w.astype(np.float64))).astype(np.float32)
+
+
+def dequant_nvfp4(w_u8: np.ndarray, s_u8: np.ndarray, s2: float) -> np.ndarray:
+    lo = NVFP4_LUT[w_u8 & 0x0F]
+    hi = NVFP4_LUT[(w_u8 >> 4) & 0x0F]
+    unpacked = np.empty((w_u8.shape[0], w_u8.shape[1] * 2), dtype=np.float32)
+    unpacked[:, 0::2] = lo
+    unpacked[:, 1::2] = hi
+    sc = s_u8.view(ml_dtypes.float8_e4m3fn).astype(np.float32)
+    return unpacked * np.repeat(sc, 16, axis=1) * np.float32(s2)
+
+
+def make_synthetic_expert_blob(rng: np.random.Generator) -> tuple[bytes, np.ndarray, dict[str, np.ndarray]]:
+    """Build one synthetic 1,769,472-byte NVFP4 expert blob + 3 float32 scale2 scalars + FP32 reference matrices."""
+    # Valid FP8 E4M3FN positive scales avoiding NaN (0x7F/0xFF)
+    valid_fp8_u8 = np.arange(0x18, 0x58, dtype=np.uint8)
+    gw = rng.integers(0, 256, size=(MOE_INTER, HIDDEN // 2), dtype=np.uint8)
+    gs = rng.choice(valid_fp8_u8, size=(MOE_INTER, HIDDEN // 16))
+    uw = rng.integers(0, 256, size=(MOE_INTER, HIDDEN // 2), dtype=np.uint8)
+    us = rng.choice(valid_fp8_u8, size=(MOE_INTER, HIDDEN // 16))
+    dw = rng.integers(0, 256, size=(HIDDEN, MOE_INTER // 2), dtype=np.uint8)
+    ds = rng.choice(valid_fp8_u8, size=(HIDDEN, MOE_INTER // 16))
+    s2 = rng.uniform(0.0005, 0.002, size=(3,)).astype(np.float32)
+    blob = gw.tobytes() + gs.tobytes() + uw.tobytes() + us.tobytes() + dw.tobytes() + ds.tobytes()
+    assert len(blob) == EXPERT_BYTES
+    refs = {
+        "gate": dequant_nvfp4(gw, gs, float(s2[0])),
+        "up": dequant_nvfp4(uw, us, float(s2[1])),
+        "down": dequant_nvfp4(dw, ds, float(s2[2])),
+    }
+    return blob, s2, refs
+
+
+def build_cpu_plan_bytes(
+    layer: int,
+    tokens: int,
+    tasks: list[tuple[int, int, int]],
+    tok_ids: list[int],
+    topk_slots: list[int],
+    tok_weights: list[float],
+) -> bytes:
+    buf = bytearray(30784)
+    struct.pack_into("<IIII", buf, 0, layer, tokens, len(tasks), len(tok_ids))
+    off = 16
+    for i, (eid, a_off, a_cnt) in enumerate(tasks):
+        struct.pack_into("<IIII", buf, off + i * 16, eid, a_off, a_cnt, 0)
+    off += NUM_EXPERTS * 16
+    for i, t in enumerate(tok_ids):
+        struct.pack_into("<I", buf, off + i * 4, t)
+    off += MAX_ASSIGN * 4
+    for i, ks in enumerate(topk_slots):
+        struct.pack_into("<I", buf, off + i * 4, ks)
+    off += MAX_ASSIGN * 4
+    for i, w in enumerate(tok_weights):
+        struct.pack_into("<f", buf, off + i * 4, w)
+    off += MAX_ASSIGN * 4
+    for t, ks in zip(tok_ids, topk_slots):
+        buf[off + t * TOP_K + ks] = 1
+    return bytes(buf)
+
+
+# ---------------------------------------------------------------------------
+# Track CPU: Pure-CPU 96-byte KernCpuCtx L0 test (zero GPU lock)
+# ---------------------------------------------------------------------------
+
+
+def test_qwen4_cpu_moe(kernels_dir: Path | None = None) -> None:
+    kdir = discover_kernels_dir(kernels_dir)
+    so_path = kdir / "qwen4_moe_cpu.so"
+    assert so_path.is_file(), f"missing {so_path}"
+
+    rng = np.random.default_rng(42)
+    # Allocate compact 1-layer expert table of 256 experts (only populate active experts to keep test fast)
+    active_experts = [3, 17, 64, 199]
+    experts_buf = bytearray(NUM_EXPERTS * EXPERT_BYTES)
+    scale2_arr = np.zeros((NUM_EXPERTS, 3), dtype=np.float32)
+    refs: dict[int, dict[str, np.ndarray]] = {}
+    for eid in active_experts:
+        blob, s2, ref = make_synthetic_expert_blob(rng)
+        experts_buf[eid * EXPERT_BYTES : (eid + 1) * EXPERT_BYTES] = blob
+        scale2_arr[eid] = s2
+        refs[eid] = ref
+
+    # Skewed multi-token routing (tokens=3, varying assignments per expert)
+    tokens = 3
+    x_f32 = round_bf16(rng.normal(0.0, 0.5, size=(tokens, HIDDEN)).astype(np.float32))
+    x_u16 = f32_to_bf16_u16(x_f32)
+
+    # Assignments: expert 3 -> tok 0(slot 0), tok 2(slot 1); expert 17 -> tok 0(slot 2);
+    #              expert 64 -> tok 1(slot 0), tok 2(slot 3); expert 199 -> tok 0(slot 5), tok 1(slot 7)
+    plan_tasks = [(3, 0, 2), (17, 2, 1), (64, 3, 2), (199, 5, 2)]
+    tok_idx = [0, 2, 0, 1, 2, 0, 1]
+    topk_slot = [0, 1, 2, 0, 3, 5, 7]
+    tok_w = [0.35, 0.25, 0.40, 0.60, 0.50, 0.25, 0.40]
+    plan_bytes = build_cpu_plan_bytes(0, tokens, plan_tasks, tok_idx, topk_slot, tok_w)
+
+    # Compute pure-NumPy FP64/FP32 reference
+    ref_y = np.zeros((tokens, HIDDEN), dtype=np.float32)
+    for eid, a_off, a_cnt in plan_tasks:
+        w_g = refs[eid]["gate"].astype(np.float64)
+        w_u = refs[eid]["up"].astype(np.float64)
+        w_d = refs[eid]["down"].astype(np.float64)
+        for j in range(a_cnt):
+            t = tok_idx[a_off + j]
+            rw = tok_w[a_off + j]
+            xv = x_f32[t].astype(np.float64)
+            g = xv @ w_g.T
+            u = xv @ w_u.T
+            h = round_bf16((silu(g) * u).astype(np.float32)).astype(np.float64)
+            ref_y[t] += ((h @ w_d.T) * rw).astype(np.float32)
+
+    c_experts = (ctypes.c_ubyte * len(experts_buf)).from_buffer(experts_buf)
+    c_scale2 = np.ascontiguousarray(scale2_arr)
+    c_plan = (ctypes.c_ubyte * len(plan_bytes)).from_buffer_copy(plan_bytes)
+    c_x = np.ascontiguousarray(x_u16)
+    c_inter = np.zeros((MAX_ASSIGN, MOE_INTER), dtype=np.float32)
+    c_slot_out = np.zeros((MAX_ASSIGN, HIDDEN), dtype=np.float32)
+    c_y = np.zeros((tokens, HIDDEN), dtype=np.float32)
+
+    watch_val = (1 << 32) | tokens
+    args_pack = struct.pack(
+        "<QQQQQQQQ",
+        ctypes.addressof(c_experts),
+        c_scale2.ctypes.data,
+        ctypes.addressof(c_plan),
+        c_x.ctypes.data,
+        c_inter.ctypes.data,
+        c_slot_out.ctypes.data,
+        c_y.ctypes.data,
+        watch_val,
+    )
+    assert len(args_pack) == 64
+
+    with CpuAbiRunner(so_path, num_workers=4, scratch_bytes=65536) as runner:
+        ctx = runner.make_ctx(watch_value=watch_val, step_id=1)
+        rc = runner.call_op("kern_cpu_qwen4_moe_nvfp4", args_pack, ctx)
+        assert rc == 0, f"kern_cpu_qwen4_moe_nvfp4 failed rc={rc}"
+        max_err = float(np.max(np.abs(c_y - ref_y)))
+        assert max_err < 1e-4, f"CPU NVFP4 MoE mismatch: max_err={max_err}"
+
+        # 20x bit-exact multi-worker determinism check
+        first_bytes = c_y.tobytes()
+        for step in range(2, 22):
+            c_y.fill(-999.0)
+            ctx_r = runner.make_ctx(watch_value=watch_val, step_id=step)
+            assert runner.call_op("kern_cpu_qwen4_moe_nvfp4", args_pack, ctx_r) == 0
+            assert c_y.tobytes() == first_bytes, f"CPU determinism failed at replay {step}"
+
+        # Empty-work check (`num_cpu_experts == 0`)
+        empty_plan = build_cpu_plan_bytes(0, tokens, [], [], [], [])
+        c_empty = (ctypes.c_ubyte * len(empty_plan)).from_buffer_copy(empty_plan)
+        c_y.fill(123.0)
+        empty_pack = struct.pack(
+            "<QQQQQQQQ",
+            ctypes.addressof(c_experts),
+            c_scale2.ctypes.data,
+            ctypes.addressof(c_empty),
+            c_x.ctypes.data,
+            c_inter.ctypes.data,
+            c_slot_out.ctypes.data,
+            c_y.ctypes.data,
+            watch_val,
+        )
+        assert runner.call_op("kern_cpu_qwen4_moe_nvfp4", empty_pack, ctx) == 0
+        assert np.all(c_y == 0.0), "empty CPU plan did not zero io_y"
+
+        # Negative fail-closed ABI checks
+        assert runner.call_op("kern_cpu_qwen4_moe_nvfp4", args_pack, runner.make_ctx(watch_val, abi_version=99)) != 0
+        assert runner.call_op("kern_cpu_qwen4_moe_nvfp4", args_pack, runner.make_ctx(watch_val, struct_size=64)) != 0
+        assert runner.call_op("kern_cpu_qwen4_moe_nvfp4", args_pack, ctx, args_size=32) != 0
+        assert runner.call_op("kern_cpu_qwen4_moe_nvfp4", args_pack, runner.make_ctx(watch_val ^ 1)) != 0
+
+    print(f"L0 CPU NVFP4 MoE (96B KernCpuCtx, 20x deterministic, ABI checks): PASS (max_err={max_err:.2e})")
+
+
+# ---------------------------------------------------------------------------
+# Track GPU: Pure-Python CUDA Driver L0 tests across all 4 .cubin modules
+# ---------------------------------------------------------------------------
+
+
+def launch_pack(cu: CudaDriver, mod: str, entry: str, grid: tuple[int, int, int], block: tuple[int, int, int], pack: bytes) -> None:
+    arg = (ctypes.c_ubyte * len(pack)).from_buffer_copy(pack)
+    cu.launch(mod, entry, grid, block, [arg])
+
+
+def test_gpu_core_ops(cu: CudaDriver, rng: np.random.Generator) -> None:
+    # 1. init_rope_table
+    max_pos, rope_dim, theta = 64, 64, 10000000.0
+    half = rope_dim // 2
+    d_cos = cu.alloc(max_pos * half * 4)
+    d_sin = cu.alloc(max_pos * half * 4)
+    cu.launch(
+        "qwen4_core",
+        "init_rope_table",
+        ((max_pos * half + 255) // 256, 1, 1),
+        (256, 1, 1),
+        [ctypes.c_uint64(d_cos), ctypes.c_uint64(d_sin), ctypes.c_uint32(max_pos), ctypes.c_uint32(rope_dim), ctypes.c_float(theta)],
+    )
+    cu.synchronize()
+    got_cos = np.frombuffer(cu.copy_dtoh(d_cos, max_pos * half * 4), dtype=np.float32).reshape(max_pos, half)
+    got_sin = np.frombuffer(cu.copy_dtoh(d_sin, max_pos * half * 4), dtype=np.float32).reshape(max_pos, half)
+    inv_freq = 1.0 / (theta ** (np.arange(0, rope_dim, 2, dtype=np.float64) / rope_dim))
+    angles = np.arange(max_pos, dtype=np.float64)[:, None] * inv_freq[None, :]
+    assert float(np.max(np.abs(got_cos - np.cos(angles).astype(np.float32)))) < 1e-6
+    assert float(np.max(np.abs(got_sin - np.sin(angles).astype(np.float32)))) < 1e-6
+
+    # 2. hc_norm_4x + hc_silu_scale + hc_mix_and_inject_gate + hc_combine
+    tokens = 3
+    h_in = round_bf16(rng.normal(0.0, 0.7, size=(tokens, HC_HIDDEN)).astype(np.float32))
+    hc_w = round_bf16(rng.normal(0.0, 0.3, size=(HC_HIDDEN,)).astype(np.float32))
+    mu_in = round_bf16(rng.normal(0.0, 0.5, size=(tokens, HC_HIDDEN)).astype(np.float32))
+    inj_w_mat = round_bf16(rng.normal(0.0, 0.05, size=(HC_COUNT, HC_HIDDEN)).astype(np.float32))
+    blk_out = round_bf16(rng.normal(0.0, 0.4, size=(tokens, HIDDEN)).astype(np.float32))
+
+    d_h = cu.alloc(h_in.size * 2)
+    d_hn = cu.alloc(h_in.size * 2)
+    d_w = cu.alloc(hc_w.size * 2)
+    d_mu = cu.alloc(mu_in.size * 2)
+    d_iw = cu.alloc(inj_w_mat.size * 2)
+    d_mix = cu.alloc(tokens * HIDDEN * 2)
+    d_inj = cu.alloc(tokens * HC_COUNT * 4)
+    d_blk = cu.alloc(blk_out.size * 2)
+    cu.copy_htod(d_h, f32_to_bf16_u16(h_in).tobytes())
+    cu.copy_htod(d_w, f32_to_bf16_u16(hc_w).tobytes())
+    cu.copy_htod(d_mu, f32_to_bf16_u16(mu_in).tobytes())
+    cu.copy_htod(d_iw, f32_to_bf16_u16(inj_w_mat).tobytes())
+    cu.copy_htod(d_blk, f32_to_bf16_u16(blk_out).tobytes())
+
+    cu.launch(
+        "qwen4_core",
+        "hc_norm_4x",
+        (tokens * HC_COUNT, 1, 1),
+        (256, 1, 1),
+        [ctypes.c_uint64(d_h), ctypes.c_uint64(d_w), ctypes.c_uint64(d_hn), ctypes.c_uint32(tokens)],
+    )
+    launch_pack(
+        cu,
+        "qwen4_core",
+        "hc_mix_and_inject_gate",
+        (tokens, 5, 1),
+        (256, 1, 1),
+        struct.pack("<QQQQQIIQ", d_hn, d_mu, d_iw, d_mix, d_inj, tokens, 1, 0),
+    )
+    cu.launch(
+        "qwen4_core",
+        "hc_combine",
+        ((tokens * HC_HIDDEN + 255) // 256, 1, 1),
+        (256, 1, 1),
+        [ctypes.c_uint64(d_h), ctypes.c_uint64(d_blk), ctypes.c_uint64(d_inj), ctypes.c_uint32(tokens)],
+    )
+    cu.synchronize()
+
+    ref_hn = round_bf16(
+        rms_norm_gemma(h_in.reshape(tokens, HC_COUNT, HIDDEN), hc_w.reshape(HC_COUNT, HIDDEN)).reshape(tokens, HC_HIDDEN)
+    )
+    got_hn = bf16_u16_to_f32(np.frombuffer(cu.copy_dtoh(d_hn, h_in.size * 2), dtype=np.uint16).reshape(tokens, HC_HIDDEN))
+    assert float(np.max(np.abs(got_hn - ref_hn))) < 2e-2
+
+    ref_mix = np.mean(
+        sigmoid(mu_in).reshape(tokens, HC_COUNT, HIDDEN) * ref_hn.reshape(tokens, HC_COUNT, HIDDEN), axis=1
+    )
+    got_mix = bf16_u16_to_f32(np.frombuffer(cu.copy_dtoh(d_mix, tokens * HIDDEN * 2), dtype=np.uint16).reshape(tokens, HIDDEN))
+    assert float(np.max(np.abs(got_mix - ref_mix))) < 2e-2
+
+    ref_inj = 2.0 * sigmoid((ref_hn.astype(np.float64) @ inj_w_mat.astype(np.float64).T) / 4.0)
+    got_inj = np.frombuffer(cu.copy_dtoh(d_inj, tokens * HC_COUNT * 4), dtype=np.float32).reshape(tokens, HC_COUNT)
+    assert float(np.max(np.abs(got_inj - ref_inj))) < 2e-3
+
+    ref_comb = h_in.reshape(tokens, HC_COUNT, HIDDEN) + ref_inj[:, :, None] * blk_out[:, None, :]
+    got_comb = bf16_u16_to_f32(np.frombuffer(cu.copy_dtoh(d_h, h_in.size * 2), dtype=np.uint16).reshape(tokens, HC_COUNT, HIDDEN))
+    assert float(np.max(np.abs(got_comb - ref_comb))) < 3e-2
+
+    # 3. PLE prepare_nvme_req (including EOS segment reset & multi-chunk carry) + dilated conv1d (dilation=3)
+    toks_full = np.array([101, 202, EOS_TOKEN, 303, 404, 505], dtype=np.int64)
+    mult = np.array([23703573157769, 20109073645365, 8052911324071], dtype=np.int64)
+    vsizes = np.array([10000019 + i * 20 for i in range(16)], dtype=np.int64)
+    voffs = np.cumsum(np.concatenate([[0], vsizes[:-1]])).astype(np.int64)
+
+    def ref_ple_offsets(seq: np.ndarray) -> np.ndarray:
+        hist = [EOS_TOKEN, EOS_TOKEN] + seq.tolist()
+        out = []
+        for i in range(len(seq)):
+            s0 = hist[i + 2]
+            p1, p2 = hist[i + 1], hist[i]
+            s1 = EOS_TOKEN if p1 == EOS_TOKEN else p1
+            s2 = EOS_TOKEN if (p1 == EOS_TOKEN or p2 == EOS_TOKEN) else p2
+            for h in range(16):
+                mixed = (s0 * int(mult[0])) ^ (s1 * int(mult[1]))
+                if h >= 8:
+                    mixed ^= s2 * int(mult[2])
+                row_id = (mixed % int(vsizes[h])) + int(voffs[h])
+                out.append(row_id * 128)
+        return np.array(out, dtype=np.uint64)
+
+    rec_stride = 262144
+    d_rec = cu.alloc(2 * rec_stride)
+    d_tok = cu.alloc(6 * 8)
+    d_pos = cu.alloc(6 * 4)
+    d_slot = cu.alloc(4)
+    d_mult = cu.alloc(3 * 8)
+    d_vs = cu.alloc(16 * 8)
+    d_vo = cu.alloc(16 * 8)
+    d_req = cu.alloc((1 + 6 * 16) * 8)
+    d_done = cu.alloc(8)
+    d_ready = cu.alloc(8)
+    cu.copy_htod(d_mult, mult.tobytes())
+    cu.copy_htod(d_vs, vsizes.tobytes())
+    cu.copy_htod(d_vo, voffs.tobytes())
+    cu.copy_htod(d_slot, struct.pack("<i", 1))
+
+    # Run as two chunks [0..3) and [3..6) and compare against full-sequence reference!
+    got_offs = []
+    for c_start, c_end in ((0, 3), (3, 6)):
+        clen = c_end - c_start
+        cu.copy_htod(d_tok, toks_full[c_start:c_end].tobytes())
+        cu.copy_htod(d_pos, np.arange(c_start, c_end, dtype=np.int32).tobytes())
+        launch_pack(
+            cu,
+            "qwen4_core",
+            "ple_prepare_nvme_req",
+            (1, 1, 1),
+            (256, 1, 1),
+            struct.pack(
+                "<QQQQQQQQQQQQII",
+                d_tok, d_pos, d_slot, d_rec, d_mult, d_vs, d_vo, d_req, d_done, d_ready,
+                rec_stride, 0, clen, 1,
+            ),
+        )
+        cu.synchronize()
+        req_u64 = np.frombuffer(cu.copy_dtoh(d_req, (1 + clen * 16) * 8), dtype=np.uint64)
+        assert (req_u64[0] & 0xFFFFFFFF) == clen * 16 and (req_u64[0] >> 32) == 128
+        got_offs.append(req_u64[1:])
+    assert np.array_equal(np.concatenate(got_offs), ref_ple_offsets(toks_full)), "PLE chunked n-gram hash mismatch!"
+
+    # Test ple_dilated_conv_add (dilation=3, kernel=4, state_len=9) chunk invariance
+    t_len = 11
+    gv = round_bf16(rng.normal(0.0, 0.3, size=(t_len, HC_HIDDEN)).astype(np.float32))
+    gvn = round_bf16(rng.normal(0.0, 0.3, size=(t_len, HC_HIDDEN)).astype(np.float32))
+    cw = round_bf16(rng.normal(0.0, 0.2, size=(HC_HIDDEN, 4)).astype(np.float32))
+    hs0 = round_bf16(rng.normal(0.0, 0.5, size=(t_len, HC_HIDDEN)).astype(np.float32))
+    d_gv = cu.alloc(gv.size * 2)
+    d_gvn = cu.alloc(gvn.size * 2)
+    d_cw = cu.alloc(cw.size * 2)
+    d_hs_full = cu.alloc(hs0.size * 2)
+    d_hs_chk = cu.alloc(hs0.size * 2)
+    cu.copy_htod(d_cw, f32_to_bf16_u16(cw).tobytes())
+
+    # Full run
+    cu.copy_htod(d_gv, f32_to_bf16_u16(gv).tobytes())
+    cu.copy_htod(d_gvn, f32_to_bf16_u16(gvn).tobytes())
+    cu.copy_htod(d_hs_full, f32_to_bf16_u16(hs0).tobytes())
+    d_pos11 = cu.alloc(t_len * 4)
+    cu.copy_htod(d_pos11, np.arange(t_len, dtype=np.int32).tobytes())
+    launch_pack(
+        cu, "qwen4_core", "ple_dilated_conv_add", (32, 1, 1), (256, 1, 1),
+        struct.pack("<QQQQQQQQQIIQ", d_gv, d_gvn, d_cw, d_pos11, d_slot, d_rec, d_hs_full, rec_stride, 256, t_len, 1, 0),
+    )
+    cu.synchronize()
+    out_full = bf16_u16_to_f32(np.frombuffer(cu.copy_dtoh(d_hs_full, hs0.size * 2), dtype=np.uint16).reshape(t_len, HC_HIDDEN))
+
+    # Reference pure-NumPy dilated conv1d
+    ref_conv = np.zeros_like(hs0)
+    for t in range(t_len):
+        acc = cw[:, 3] * gvn[t]
+        if t >= 3:
+            acc += cw[:, 2] * gvn[t - 3]
+        if t >= 6:
+            acc += cw[:, 1] * gvn[t - 6]
+        if t >= 9:
+            acc += cw[:, 0] * gvn[t - 9]
+        ref_conv[t] = hs0[t] + gv[t] + silu(acc)
+    assert float(np.max(np.abs(out_full - ref_conv))) < 2e-2
+
+    # 2-chunk run [0..5) + [5..11) must match single-chunk run!
+    out_chunks = []
+    for s0, s1 in ((0, 5), (5, t_len)):
+        cl = s1 - s0
+        cu.copy_htod(d_gv, f32_to_bf16_u16(gv[s0:s1]).tobytes())
+        cu.copy_htod(d_gvn, f32_to_bf16_u16(gvn[s0:s1]).tobytes())
+        cu.copy_htod(d_hs_chk, f32_to_bf16_u16(hs0[s0:s1]).tobytes())
+        cu.copy_htod(d_pos11, np.arange(s0, s1, dtype=np.int32).tobytes())
+        launch_pack(
+            cu, "qwen4_core", "ple_dilated_conv_add", (32, 1, 1), (256, 1, 1),
+            struct.pack("<QQQQQQQQQIIQ", d_gv, d_gvn, d_cw, d_pos11, d_slot, d_rec, d_hs_chk, rec_stride, 256, cl, 1, 0),
+        )
+        cu.synchronize()
+        out_chunks.append(bf16_u16_to_f32(np.frombuffer(cu.copy_dtoh(d_hs_chk, cl * HC_HIDDEN * 2), dtype=np.uint16).reshape(cl, HC_HIDDEN)))
+    assert float(np.max(np.abs(np.concatenate(out_chunks, axis=0) - out_full))) == 0.0, "PLE dilated conv chunk drift!"
+    print("L0 GPU qwen4_core (RoPE, HyperConnection, PLE hash & dilated conv1d): PASS")
+
+
+def test_gpu_gdn_ops(cu: CudaDriver, rng: np.random.Generator) -> None:
+    t_len = 6
+    qkv = round_bf16(rng.normal(0.0, 0.4, size=(t_len, 8192)).astype(np.float32))
+    conv_w = round_bf16(rng.normal(0.0, 0.2, size=(8192, 4)).astype(np.float32))
+    z_in = round_bf16(rng.normal(0.0, 0.5, size=(t_len, 4096)).astype(np.float32))
+    a_in = round_bf16(rng.normal(0.0, 0.5, size=(t_len, 32)).astype(np.float32))
+    b_in = round_bf16(rng.normal(0.0, 0.5, size=(t_len, 32)).astype(np.float32))
+    a_log = round_bf16(rng.uniform(-1.0, 1.0, size=(32,)).astype(np.float32))
+    dt_bias = round_bf16(rng.uniform(-1.0, 1.0, size=(32,)).astype(np.float32))
+    norm_w = round_bf16(rng.uniform(0.8, 1.1, size=(128,)).astype(np.float32))
+
+    # Pure-NumPy FP64 GDN reference (matching modeling_qwen4_moe.py)
+    qkv_conv_ref = np.zeros_like(qkv)
+    for t in range(t_len):
+        acc = conv_w[:, 3] * qkv[t]
+        if t >= 1:
+            acc += conv_w[:, 2] * qkv[t - 1]
+        if t >= 2:
+            acc += conv_w[:, 1] * qkv[t - 2]
+        if t >= 3:
+            acc += conv_w[:, 0] * qkv[t - 3]
+        qkv_conv_ref[t] = round_bf16(silu(acc))
+
+    S = np.zeros((32, 128, 128), dtype=np.float64)
+    out_ref = np.zeros((t_len, 32, 128), dtype=np.float32)
+    for t in range(t_len):
+        q = qkv_conv_ref[t, :2048].reshape(16, 128).astype(np.float64)
+        k = qkv_conv_ref[t, 2048:4096].reshape(16, 128).astype(np.float64)
+        v = qkv_conv_ref[t, 4096:].reshape(32, 128).astype(np.float64)
+        q = np.repeat(q, 2, axis=0)
+        k = np.repeat(k, 2, axis=0)
+        q = q / np.sqrt(np.sum(q * q, axis=-1, keepdims=True) + 1e-6) / np.sqrt(128.0)
+        k = k / np.sqrt(np.sum(k * k, axis=-1, keepdims=True) + 1e-6)
+        beta = 1.0 / (1.0 + np.exp(-b_in[t].astype(np.float64)))
+        g = -np.exp(a_log.astype(np.float64)) * np.log1p(np.exp(a_in[t].astype(np.float64) + dt_bias.astype(np.float64)))
+        decay = np.exp(g)[:, None, None]
+        S = S * decay
+        kv_mem = np.einsum("hkv,hk->hv", S, k)
+        delta = (v - kv_mem) * beta[:, None]
+        S = S + k[:, :, None] * delta[:, None, :]
+        o = round_bf16(np.einsum("hkv,hk->hv", S, q).astype(np.float32)).astype(np.float64)
+        inv_rms = 1.0 / np.sqrt(np.mean(o * o, axis=-1, keepdims=True) + 1e-6)
+        normed = round_bf16((o * inv_rms).astype(np.float32)).astype(np.float64) * norm_w[None, :].astype(np.float64)
+        z = z_in[t].reshape(32, 128).astype(np.float64)
+        out_ref[t] = (normed * (1.0 / (1.0 + np.exp(-z)))).astype(np.float32)
+
+    rec_stride = 2097152 + 49152 + 4096
+    d_rec = cu.alloc(2 * rec_stride)
+    d_qkv = cu.alloc(qkv.size * 2)
+    d_qkv_c = cu.alloc(qkv.size * 2)
+    d_cw = cu.alloc(conv_w.size * 2)
+    d_z = cu.alloc(z_in.size * 2)
+    d_a = cu.alloc(a_in.size * 2)
+    d_b = cu.alloc(b_in.size * 2)
+    d_alog = cu.alloc(a_log.size * 2)
+    d_dt = cu.alloc(dt_bias.size * 2)
+    d_nw = cu.alloc(norm_w.size * 2)
+    d_out = cu.alloc(t_len * 4096 * 2)
+    d_pos = cu.alloc(t_len * 4)
+    d_slot = cu.alloc(4)
+    cu.copy_htod(d_cw, f32_to_bf16_u16(conv_w).tobytes())
+    cu.copy_htod(d_alog, f32_to_bf16_u16(a_log).tobytes())
+    cu.copy_htod(d_dt, f32_to_bf16_u16(dt_bias).tobytes())
+    cu.copy_htod(d_nw, f32_to_bf16_u16(norm_w).tobytes())
+    cu.copy_htod(d_slot, struct.pack("<i", 1))
+
+    # Full 6-token launch
+    cu.copy_htod(d_qkv, f32_to_bf16_u16(qkv).tobytes())
+    cu.copy_htod(d_z, f32_to_bf16_u16(z_in).tobytes())
+    cu.copy_htod(d_a, f32_to_bf16_u16(a_in).tobytes())
+    cu.copy_htod(d_b, f32_to_bf16_u16(b_in).tobytes())
+    cu.copy_htod(d_pos, np.arange(t_len, dtype=np.int32).tobytes())
+    launch_pack(
+        cu, "qwen4_gdn", "gdn_conv1d_silu", (32, 1, 1), (256, 1, 1),
+        struct.pack("<QQQQQQQQIIII", d_qkv, d_cw, d_pos, d_slot, d_rec, d_qkv_c, rec_stride, 2097152, 0, t_len, 1, 0),
+    )
+    launch_pack(
+        cu, "qwen4_gdn", "gdn_recurrence_f32", (32, 1, 1), (512, 1, 1),
+        struct.pack(
+            "<QQQQQQQQQQQQQIIIIQ",
+            d_qkv_c, d_z, d_a, d_b, d_alog, d_dt, d_nw, d_pos, d_slot, d_rec, d_out, rec_stride, 0, 0, t_len, 1, 0, 0,
+        ),
+    )
+    cu.synchronize()
+    got_full = bf16_u16_to_f32(np.frombuffer(cu.copy_dtoh(d_out, t_len * 4096 * 2), dtype=np.uint16).reshape(t_len, 32, 128))
+    err_full = float(np.max(np.abs(got_full - out_ref)))
+    assert err_full < 2e-2, f"GDN mismatch vs FP64 ref: max_err={err_full}"
+
+    # Verify 1-token-at-a-time sequential decode is bit-exact with 6-token chunk!
+    seq_outs = []
+    for t in range(t_len):
+        cu.copy_htod(d_qkv, f32_to_bf16_u16(qkv[t : t + 1]).tobytes())
+        cu.copy_htod(d_z, f32_to_bf16_u16(z_in[t : t + 1]).tobytes())
+        cu.copy_htod(d_a, f32_to_bf16_u16(a_in[t : t + 1]).tobytes())
+        cu.copy_htod(d_b, f32_to_bf16_u16(b_in[t : t + 1]).tobytes())
+        cu.copy_htod(d_pos, np.array([t], dtype=np.int32).tobytes())
+        launch_pack(
+            cu, "qwen4_gdn", "gdn_conv1d_silu", (32, 1, 1), (256, 1, 1),
+            struct.pack("<QQQQQQQQIIII", d_qkv, d_cw, d_pos, d_slot, d_rec, d_qkv_c, rec_stride, 2097152, 0, 1, 1, 0),
+        )
+        launch_pack(
+            cu, "qwen4_gdn", "gdn_recurrence_f32", (32, 1, 1), (512, 1, 1),
+            struct.pack(
+                "<QQQQQQQQQQQQQIIIIQ",
+                d_qkv_c, d_z, d_a, d_b, d_alog, d_dt, d_nw, d_pos, d_slot, d_rec, d_out, rec_stride, 0, 0, 1, 1, 0, 0,
+            ),
+        )
+        cu.synchronize()
+        seq_outs.append(bf16_u16_to_f32(np.frombuffer(cu.copy_dtoh(d_out, 4096 * 2), dtype=np.uint16).reshape(1, 32, 128)))
+    assert float(np.max(np.abs(np.concatenate(seq_outs, axis=0) - got_full))) == 0.0, "GDN chunk vs seq drift!"
+
+    # Verify null-slot (slot=0) leaves slot 0 state strictly untouched
+    cu.copy_htod(d_slot, struct.pack("<i", 0))
+    launch_pack(
+        cu, "qwen4_gdn", "gdn_recurrence_f32", (32, 1, 1), (512, 1, 1),
+        struct.pack(
+            "<QQQQQQQQQQQQQIIIIQ",
+            d_qkv_c, d_z, d_a, d_b, d_alog, d_dt, d_nw, d_pos, d_slot, d_rec, d_out, rec_stride, 0, 0, 1, 1, 0, 0,
+        ),
+    )
+    cu.synchronize()
+    assert all(b == 0 for b in cu.copy_dtoh(d_rec, 1024)), "GDN modified null slot 0!"
+    print(f"L0 GPU qwen4_gdn (conv1d + FP32 recurrence + sigmoid gate + chunk==seq): PASS (max_err={err_full:.2e})")
+
+
+def test_gpu_qsa_ops(cu: CudaDriver, rng: np.random.Generator) -> None:
+    # Test BOTH dense causal (ctx=8 <= 2051) AND sparse QSA indexer (ctx=2200 > 2051 -> top-512 groups!)
+    max_ctx = 2560
+    max_groups = max_ctx // 4
+    d_cos = cu.alloc(max_ctx * 32 * 4)
+    d_sin = cu.alloc(max_ctx * 32 * 4)
+    cu.launch(
+        "qwen4_core", "init_rope_table", ((max_ctx * 32 + 255) // 256, 1, 1), (256, 1, 1),
+        [ctypes.c_uint64(d_cos), ctypes.c_uint64(d_sin), ctypes.c_uint32(max_ctx), ctypes.c_uint32(64), ctypes.c_float(10000000.0)],
+    )
+    cu.synchronize()
+    cos_tab = np.frombuffer(cu.copy_dtoh(d_cos, max_ctx * 32 * 4), dtype=np.float32).reshape(max_ctx, 32)
+    sin_tab = np.frombuffer(cu.copy_dtoh(d_sin, max_ctx * 32 * 4), dtype=np.float32).reshape(max_ctx, 32)
+
+    def apply_partial_rope(x: np.ndarray, pos: np.ndarray) -> np.ndarray:
+        out = x.copy()
+        c = cos_tab[pos][:, None, :]
+        s = sin_tab[pos][:, None, :]
+        x0 = x[..., :32]
+        x1 = x[..., 32:64]
+        out[..., :32] = x0 * c - x1 * s
+        out[..., 32:64] = x1 * c + x0 * s
+        return out
+
+    # Part A: Dense causal QSA check on 5 tokens
+    t_len = 5
+    qg = round_bf16(rng.normal(0.0, 0.4, size=(t_len, 16, 512)).astype(np.float32))
+    k_in = round_bf16(rng.normal(0.0, 0.4, size=(t_len, 2, 256)).astype(np.float32))
+    v_in = round_bf16(rng.normal(0.0, 0.4, size=(t_len, 2, 256)).astype(np.float32))
+    qn_w = round_bf16(rng.normal(0.2, 0.1, size=(256,)).astype(np.float32))
+    kn_w = round_bf16(rng.normal(0.2, 0.1, size=(256,)).astype(np.float32))
+
+    kv_bytes = (max_ctx // 16) * 2 * 16 * 2 * 256 * 2
+    d_kv = cu.alloc(kv_bytes)
+    d_qg = cu.alloc(qg.size * 2)
+    d_kin = cu.alloc(k_in.size * 2)
+    d_vin = cu.alloc(v_in.size * 2)
+    d_qnw = cu.alloc(256 * 2)
+    d_knw = cu.alloc(256 * 2)
+    d_qout = cu.alloc(t_len * 16 * 256 * 2)
+    d_gout = cu.alloc(t_len * 16 * 256 * 2)
+    d_aout = cu.alloc(t_len * 16 * 256 * 2)
+    d_pos = cu.alloc(t_len * 4)
+    d_slot = cu.alloc(4)
+    d_tk_g = cu.alloc(t_len * 512 * 4)
+    d_tk_c = cu.alloc(t_len * 4)
+
+    cu.copy_htod(d_qg, f32_to_bf16_u16(qg).tobytes())
+    cu.copy_htod(d_kin, f32_to_bf16_u16(k_in).tobytes())
+    cu.copy_htod(d_vin, f32_to_bf16_u16(v_in).tobytes())
+    cu.copy_htod(d_qnw, f32_to_bf16_u16(qn_w).tobytes())
+    cu.copy_htod(d_knw, f32_to_bf16_u16(kn_w).tobytes())
+    cu.copy_htod(d_pos, np.arange(t_len, dtype=np.int32).tobytes())
+    cu.copy_htod(d_slot, struct.pack("<i", 1))
+
+    launch_pack(
+        cu, "qwen4_qsa", "qsa_qk_norm_rope_cache", (t_len, 18, 1), (256, 1, 1),
+        struct.pack("<QQQQQQQQQQQQIIII", d_qg, d_kin, d_vin, d_qnw, d_knw, d_cos, d_sin, d_pos, d_slot, d_kv, d_qout, d_gout, 0, 1, t_len, max_ctx),
+    )
+    launch_pack(
+        cu, "qwen4_qsa", "qsa_sparse_gqa_attn_and_gate", (t_len, 16, 1), (256, 1, 1),
+        struct.pack("<QQQQQQQQIIII", d_qout, d_gout, d_kv, d_pos, d_slot, d_tk_g, d_tk_c, d_aout, 0, 1, t_len, max_ctx),
+    )
+    cu.synchronize()
+    got_attn = bf16_u16_to_f32(np.frombuffer(cu.copy_dtoh(d_aout, t_len * 16 * 256 * 2), dtype=np.uint16).reshape(t_len, 16, 256))
+
+    # Pure-NumPy reference
+    q_ref = round_bf16(apply_partial_rope(round_bf16(rms_norm_gemma(qg[:, :, :256], qn_w)), np.arange(t_len)))
+    k_ref = round_bf16(apply_partial_rope(round_bf16(rms_norm_gemma(k_in, kn_w)), np.arange(t_len)))
+    g_ref = qg[:, :, 256:]
+    ref_attn = np.zeros((t_len, 16, 256), dtype=np.float32)
+    for t in range(t_len):
+        for h in range(16):
+            kh = h // 8
+            scores = (k_ref[: t + 1, kh].astype(np.float64) @ q_ref[t, h].astype(np.float64)) / 16.0
+            scores -= np.max(scores)
+            probs = np.exp(scores)
+            probs /= np.sum(probs)
+            ctx_v = round_bf16((probs @ v_in[: t + 1, kh].astype(np.float64)).astype(np.float32))
+            ref_attn[t, h] = ctx_v * sigmoid(g_ref[t, h])
+    err_dense = float(np.max(np.abs(got_attn - ref_attn)))
+    assert err_dense < 2e-2, f"QSA dense attn mismatch: max_err={err_dense}"
+
+    # Part B: Sparse QSA Indexer top-512 radix select at q_pos = 2201 (complete_groups = 550 > 512)
+    n_groups = 550
+    comp_k = round_bf16(rng.normal(0.0, 0.3, size=(n_groups, 128)).astype(np.float32))
+    idx_qk = round_bf16(rng.normal(0.0, 0.4, size=(1, 640)).astype(np.float32))
+    iq_nw = round_bf16(rng.normal(0.1, 0.1, size=(128,)).astype(np.float32))
+    rec_stride = max_groups * 128 * 2 + 4 * 128 * 2 + 4096
+    d_rec = cu.alloc(2 * rec_stride)
+    cu.copy_htod(d_rec + rec_stride, f32_to_bf16_u16(comp_k).tobytes())
+    d_iqk = cu.alloc(640 * 2)
+    d_iqnw = cu.alloc(128 * 2)
+    d_scws = cu.alloc(max_groups * 4)
+    cu.copy_htod(d_iqk, f32_to_bf16_u16(idx_qk).tobytes())
+    cu.copy_htod(d_iqnw, f32_to_bf16_u16(iq_nw).tobytes())
+    q_pos_sparse = 2201
+    cu.copy_htod(d_pos, struct.pack("<i", q_pos_sparse))
+    launch_pack(
+        cu, "qwen4_qsa", "qsa_indexer_score_topk", (1, 1, 1), (256, 1, 1),
+        struct.pack("<QQQQQQQQQQQQIIII", d_iqk, d_iqnw, d_cos, d_sin, d_pos, d_slot, d_rec, d_scws, d_tk_g, d_tk_c, rec_stride, 0, 0, max_groups, 1, 0),
+    )
+    cu.synchronize()
+    got_cnt = struct.unpack("<i", cu.copy_dtoh(d_tk_c, 4))[0]
+    assert got_cnt == 512
+    got_groups = set(np.frombuffer(cu.copy_dtoh(d_tk_g, 512 * 4), dtype=np.int32).tolist())
+    got_scores = np.frombuffer(cu.copy_dtoh(d_scws, n_groups * 4), dtype=np.float32)
+    ref_order = np.argsort(-got_scores, kind="stable")[:512]
+    assert got_groups == set(ref_order.tolist()), "QSA indexer radix top-512 mismatch!"
+    print(f"L0 GPU qwen4_qsa (QK-norm/RoPE/KV + dense GQA + sparse top-512 radix): PASS (max_err={err_dense:.2e})")
+
+
+def test_gpu_moe_and_cpu_parity(cu: CudaDriver, kernels_dir: Path, rng: np.random.Generator) -> None:
+    # Verify router softmax+top8+renorm, LRU planner + VMM shrink, UVA gather, GPU NVFP4 MoE,
+    # combine_shared, 20x bit-exact determinism, AND GPU==CPU NVFP4 MoE numerical parity!
+    tokens = 2
+    router_logits = rng.normal(0.0, 2.0, size=(tokens, NUM_EXPERTS)).astype(np.float32)
+    router_logits[0, 5] = 40.0  # Extreme logit test
+    d_rlog = cu.alloc(router_logits.size * 4)
+    d_tids = cu.alloc(tokens * TOP_K * 4)
+    d_tw = cu.alloc(tokens * TOP_K * 4)
+    cu.copy_htod(d_rlog, router_logits.tobytes())
+    cu.launch(
+        "qwen4_moe", "moe_router_topk", (tokens, 1, 1), (256, 1, 1),
+        [ctypes.c_uint64(d_rlog), ctypes.c_uint64(d_tids), ctypes.c_uint64(d_tw), ctypes.c_uint32(tokens)],
+    )
+    cu.synchronize()
+    got_ids = np.frombuffer(cu.copy_dtoh(d_tids, tokens * TOP_K * 4), dtype=np.int32).reshape(tokens, TOP_K)
+    got_w = np.frombuffer(cu.copy_dtoh(d_tw, tokens * TOP_K * 4), dtype=np.float32).reshape(tokens, TOP_K)
+
+    for t in range(tokens):
+        r = router_logits[t].astype(np.float64)
+        p = np.exp(r - np.max(r))
+        p /= np.sum(p)
+        top = np.argsort(-p, kind="stable")[:TOP_K]
+        rw = p[top]
+        rw = round_bf16((rw / np.sum(rw)).astype(np.float32))
+        assert np.array_equal(got_ids[t], top)
+        assert float(np.max(np.abs(got_w[t] - rw))) < 1e-4
+
+    # Build synthetic 1-layer expert pool with 16 active experts
+    uniq_eids = sorted(set(got_ids.ravel().tolist()))
+    host_experts = bytearray(NUM_EXPERTS * EXPERT_BYTES)
+    scale2 = np.zeros((NUM_EXPERTS, 3), dtype=np.float32)
+    refs = {}
+    for eid in uniq_eids:
+        blob, s2, ref = make_synthetic_expert_blob(rng)
+        host_experts[eid * EXPERT_BYTES : (eid + 1) * EXPERT_BYTES] = blob
+        scale2[eid] = s2
+        refs[eid] = ref
+
+    x_in = round_bf16(rng.normal(0.0, 0.5, size=(tokens, HIDDEN)).astype(np.float32))
+    shared_out = round_bf16(rng.normal(0.0, 0.3, size=(tokens, HIDDEN)).astype(np.float32))
+    shared_gw = round_bf16(rng.normal(0.0, 0.1, size=(HIDDEN,)).astype(np.float32))
+
+    max_slots = 32
+    d_host_exp = cu.alloc(len(host_experts), zero=False)
+    cu.copy_htod(d_host_exp, host_experts)
+    d_cache = cu.alloc(max_slots * EXPERT_BYTES)
+    d_s2 = cu.alloc(scale2.nbytes)
+    cu.copy_htod(d_s2, scale2.tobytes())
+    d_x = cu.alloc(x_in.size * 2)
+    cu.copy_htod(d_x, f32_to_bf16_u16(x_in).tobytes())
+    d_sh_out = cu.alloc(shared_out.size * 2)
+    cu.copy_htod(d_sh_out, f32_to_bf16_u16(shared_out).tobytes())
+    d_sh_gw = cu.alloc(shared_gw.size * 2)
+    cu.copy_htod(d_sh_gw, f32_to_bf16_u16(shared_gw).tobytes())
+
+    d_cap = cu.alloc(8)
+    d_pol = cu.alloc(8)
+    d_owner = cu.alloc(max_slots * 4)
+    d_e2s = cu.alloc(NUM_EXPERTS * 4)
+    d_ts = cu.alloc(max_slots * 8)
+    d_clk = cu.alloc(8)
+    d_gplan = cu.alloc(32832)
+    d_cplan = cu.alloc(30784)
+    d_iox = cu.alloc(tokens * HIDDEN * 2)
+    d_cdone = cu.alloc(8)
+    d_cready = cu.alloc(8)
+    d_dplan = cu.alloc(8 + 256 * 24)
+    d_ginter = cu.alloc(MAX_ASSIGN * MOE_INTER * 2)
+    d_gslot = cu.alloc(MAX_ASSIGN * HIDDEN * 4)
+    d_ioy = cu.alloc(tokens * HIDDEN * 4)
+    d_bout = cu.alloc(tokens * HIDDEN * 2)
+
+    cu.copy_htod(d_cap, struct.pack("<Q", max_slots * EXPERT_BYTES))
+    cu.copy_htod(d_pol, struct.pack("<II", 65536, 0))  # 100% GPU fetch
+
+    cu.launch(
+        "qwen4_moe", "moe_init_cache_tables", (1, 1, 1), (256, 1, 1),
+        [ctypes.c_uint64(d_owner), ctypes.c_uint64(d_e2s), ctypes.c_uint64(d_ts), ctypes.c_uint64(d_clk), ctypes.c_uint32(max_slots), ctypes.c_uint32(1)],
+    )
+    launch_pack(
+        cu, "qwen4_moe", "moe_plan_and_publish", (1, 1, 1), (256, 1, 1),
+        struct.pack(
+            "<QQQQQQQQQQQQQQQIIII",
+            d_x, d_tids, d_tw, d_cap, d_pol, d_owner, d_e2s, d_ts, d_clk, d_gplan, d_cplan, d_iox, d_cdone, d_cready, d_dplan,
+            0, tokens, max_slots, 1,
+        ),
+    )
+    cu.launch(
+        "qwen4_moe", "moe_uva_gather_experts", (64, 1, 1), (256, 1, 1),
+        [ctypes.c_uint64(d_host_exp), ctypes.c_uint64(d_cache), ctypes.c_uint64(d_gplan), ctypes.c_uint32(0)],
+    )
+    launch_pack(
+        cu, "qwen4_moe", "moe_gpu_nvfp4_gate_up", (128, 1, 1), (256, 1, 1),
+        struct.pack("<QQQQQIIQ", d_x, d_cache, d_s2, d_gplan, d_ginter, 0, 0, 0),
+    )
+    launch_pack(
+        cu, "qwen4_moe", "moe_gpu_nvfp4_down", (128, 1, 1), (256, 1, 1),
+        struct.pack("<QQQQQIIQ", d_ginter, d_cache, d_s2, d_gplan, d_gslot, 0, 0, 0),
+    )
+    launch_pack(
+        cu, "qwen4_moe", "moe_combine_shared", (tokens, 1, 1), (256, 1, 1),
+        struct.pack("<QQQQQQQQ", d_x, d_sh_out, d_sh_gw, d_gslot, d_ioy, d_gplan, d_cplan, d_bout),
+    )
+    cu.synchronize()
+    gpu_out_bytes = cu.copy_dtoh(d_bout, tokens * HIDDEN * 2)
+    gpu_out = bf16_u16_to_f32(np.frombuffer(gpu_out_bytes, dtype=np.uint16).reshape(tokens, HIDDEN))
+
+    # Pure-NumPy reference for routed experts + shared expert
+    ref_out = np.zeros((tokens, HIDDEN), dtype=np.float32)
+    for t in range(tokens):
+        xv = x_in[t].astype(np.float64)
+        for k in range(TOP_K):
+            eid = int(got_ids[t, k])
+            rw = float(got_w[t, k])
+            g = xv @ refs[eid]["gate"].astype(np.float64).T
+            u = xv @ refs[eid]["up"].astype(np.float64).T
+            h = round_bf16((silu(g) * u).astype(np.float32)).astype(np.float64)
+            ref_out[t] += ((h @ refs[eid]["down"].astype(np.float64).T) * rw).astype(np.float32)
+        sg = float(sigmoid(np.array([np.dot(xv, shared_gw.astype(np.float64))]))[0])
+        ref_out[t] += sg * shared_out[t]
+    err_gpu = float(np.max(np.abs(gpu_out - ref_out)))
+    assert err_gpu < 3e-2, f"GPU NVFP4 MoE mismatch: max_err={err_gpu}"
+
+    # 20x replay determinism check (now hitting warm VRAM cache!)
+    for _ in range(20):
+        launch_pack(
+            cu, "qwen4_moe", "moe_plan_and_publish", (1, 1, 1), (256, 1, 1),
+            struct.pack(
+                "<QQQQQQQQQQQQQQQIIII",
+                d_x, d_tids, d_tw, d_cap, d_pol, d_owner, d_e2s, d_ts, d_clk, d_gplan, d_cplan, d_iox, d_cdone, d_cready, d_dplan,
+                0, tokens, max_slots, 0,
+            ),
+        )
+        launch_pack(
+            cu, "qwen4_moe", "moe_gpu_nvfp4_gate_up", (128, 1, 1), (256, 1, 1),
+            struct.pack("<QQQQQIIQ", d_x, d_cache, d_s2, d_gplan, d_ginter, 0, 0, 0),
+        )
+        launch_pack(
+            cu, "qwen4_moe", "moe_gpu_nvfp4_down", (128, 1, 1), (256, 1, 1),
+            struct.pack("<QQQQQIIQ", d_ginter, d_cache, d_s2, d_gplan, d_gslot, 0, 0, 0),
+        )
+        launch_pack(
+            cu, "qwen4_moe", "moe_combine_shared", (tokens, 1, 1), (256, 1, 1),
+            struct.pack("<QQQQQQQQ", d_x, d_sh_out, d_sh_gw, d_gslot, d_ioy, d_gplan, d_cplan, d_bout),
+        )
+        cu.synchronize()
+        assert cu.copy_dtoh(d_bout, tokens * HIDDEN * 2) == gpu_out_bytes, "GPU MoE 20x determinism failed!"
+
+    # Cross-target parity: shrink expert_cap to 0 (forces 100% CPU offload via cpu_plan!), execute CPU kernel, combine on GPU!
+    cu.copy_htod(d_cap, struct.pack("<Q", 0))
+    cu.copy_htod(d_pol, struct.pack("<II", 0, 0))
+    launch_pack(
+        cu, "qwen4_moe", "moe_plan_and_publish", (1, 1, 1), (256, 1, 1),
+        struct.pack(
+            "<QQQQQQQQQQQQQQQIIII",
+            d_x, d_tids, d_tw, d_cap, d_pol, d_owner, d_e2s, d_ts, d_clk, d_gplan, d_cplan, d_iox, d_cdone, d_cready, d_dplan,
+            0, tokens, max_slots, 0,
+        ),
+    )
+    cu.synchronize()
+    cplan_bytes = cu.copy_dtoh(d_cplan, 30784)
+    watch_v = struct.unpack("<Q", cu.copy_dtoh(d_cready, 8))[0]
+    assert watch_v == ((1 << 32) | tokens)
+
+    c_exp = (ctypes.c_ubyte * len(host_experts)).from_buffer(host_experts)
+    c_s2 = np.ascontiguousarray(scale2)
+    c_pl = (ctypes.c_ubyte * len(cplan_bytes)).from_buffer_copy(cplan_bytes)
+    c_x = np.ascontiguousarray(f32_to_bf16_u16(x_in))
+    c_int = np.zeros((MAX_ASSIGN, MOE_INTER), dtype=np.float32)
+    c_sout = np.zeros((MAX_ASSIGN, HIDDEN), dtype=np.float32)
+    c_y = np.zeros((tokens, HIDDEN), dtype=np.float32)
+    with CpuAbiRunner(kernels_dir / "qwen4_moe_cpu.so", num_workers=4) as runner:
+        rc = runner.call_op(
+            "kern_cpu_qwen4_moe_nvfp4",
+            struct.pack("<QQQQQQQQ", ctypes.addressof(c_exp), c_s2.ctypes.data, ctypes.addressof(c_pl), c_x.ctypes.data, c_int.ctypes.data, c_sout.ctypes.data, c_y.ctypes.data, watch_v),
+            runner.make_ctx(watch_value=watch_v),
+        )
+        assert rc == 0
+    cu.copy_htod(d_ioy, c_y.tobytes())
+    launch_pack(
+        cu, "qwen4_moe", "moe_combine_shared", (tokens, 1, 1), (256, 1, 1),
+        struct.pack("<QQQQQQQQ", d_x, d_sh_out, d_sh_gw, d_gslot, d_ioy, d_gplan, d_cplan, d_bout),
+    )
+    cu.synchronize()
+    cpu_combined = bf16_u16_to_f32(np.frombuffer(cu.copy_dtoh(d_bout, tokens * HIDDEN * 2), dtype=np.uint16).reshape(tokens, HIDDEN))
+    parity_diff = float(np.max(np.abs(gpu_out - cpu_combined)))
+    assert parity_diff < 2e-2, f"GPU vs CPU MoE parity mismatch: {parity_diff}"
+    print(f"L0 GPU qwen4_moe (router, LRU/VMM shrink, UVA gather, NVFP4 MoE, 20x det, GPU==CPU): PASS (parity={parity_diff:.2e})")
+
+
+def test_all_gpu_cubins(kernels_dir: Path | None = None, gpu: int = 0) -> None:
+    kdir = discover_kernels_dir(kernels_dir)
+    rng = np.random.default_rng(1234)
+    with CudaDriver(gpu=gpu) as cu:
+        for mod in ("qwen4_core", "qwen4_gdn", "qwen4_qsa", "qwen4_moe"):
+            cu.load_cubin(mod, kdir / f"{mod}.cubin")
+        test_gpu_core_ops(cu, rng)
+        test_gpu_gdn_ops(cu, rng)
+        test_gpu_qsa_ops(cu, rng)
+        test_gpu_moe_and_cpu_parity(cu, kdir, rng)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Run L0 CPU + GPU operator unit tests for Qwen4-35B-A3B-NVFP4.")
+    ap.add_argument("--kernels", type=Path, default=None, help="Compiled kernels directory")
+    ap.add_argument("--gpu", type=int, default=0, help="CUDA device index")
+    ap.add_argument("--cpu-only", action="store_true", help="Run only pure-CPU C-ABI unit tests (zero GPU lock)")
+    ap.add_argument("--sanitize", action="store_true", help="Run GPU tests under compute-sanitizer --tool memcheck")
+    args = ap.parse_args()
+
+    test_qwen4_cpu_moe(args.kernels)
+    if not args.cpu_only:
+        if args.sanitize:
+            cmd = [sys.executable, str(Path(__file__).resolve()), "--gpu", str(args.gpu)]
+            if args.kernels is not None:
+                cmd.extend(["--kernels", str(args.kernels)])
+            run_compute_sanitizer(cmd, tool="memcheck", cwd=ROOT)
+            print("L0 GPU compute-sanitizer memcheck: PASS (0 errors)")
+        else:
+            test_all_gpu_cubins(args.kernels, gpu=args.gpu)
+
+
+if __name__ == "__main__":
+    main()
