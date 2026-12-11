@@ -1,15 +1,14 @@
-# Guard `kern-edge bench` workload covering secondary shapes and context buckets.
-# Used during Tier A and Tier B optimization to detect regressions outside serve.toml.
+# Guard `kern-edge bench` workload covering secondary shapes and long context buckets.
 
 [[scenarios]]
-name = "guard_prefill_8"
+name = "guard_prefill_16"
 phase = "prefill"
-rows = 8
+rows = 16
 seqs = 1
-context = 8
+context = 16
 weight = 1.0
-warmup = 2
-iters = 8
+warmup = 1
+iters = 5
 
 [[scenarios]]
 name = "guard_decode_short"
@@ -19,14 +18,14 @@ seqs = 1
 context = 256
 weight = 2.0
 warmup = 2
-iters = 12
+iters = 10
 
 [[scenarios]]
-name = "guard_decode_long"
+name = "guard_decode_ctx8k"
 phase = "decode"
 rows = 1
 seqs = 1
 context = 8192
 weight = 2.0
 warmup = 2
-iters = 12
+iters = 10

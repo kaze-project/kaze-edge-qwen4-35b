@@ -1,29 +1,20 @@
-# Declarative dual-target AOT build specification consumed by scripts/build.py.
+# Declarative dual-target AOT build specification for Qwen4-35B-A3B-NVFP4 (+ DFlash2).
 # `kern-edge` never reads this file; it verifies SHA-256 hashes recorded in manifests.
 
 [toolchain]
 abi_version = 1
-nvcc = ""                     # Optional: pin nvcc version substring (e.g. "12.8")
-cc = ""                       # Optional: override host C compiler (default: gcc)
-cxx = ""                      # Optional: override host C++ compiler (default: g++)
+nvcc = ""
+cc = ""
+cxx = ""
 
 [upstreams]
-# Example pinned git submodule under third_party/:
-# [upstreams.example_lib]
-# path = "third_party/example_lib"
-# revision = "<40-char-git-sha>"
-# license = "Apache-2.0"
 
 [cuda_flags]
 common = ["-std=c++17", "--expt-relaxed-constexpr", "-O3", "-lineinfo"]
 
 [cuda_flags.arch_overrides]
-# Example per-SM overrides:
-# sm_89 = ["--use_fast_math"]
-# sm_120 = []
 
 [cuda_flags.forbidden_sass]
-# Guard against accidentally emitting newer-architecture instructions on older SMs.
 sm_80 = ["\\bUTMALDG\\b", "\\bUTMASTG\\b", "\\bUTCMMA\\b", "\\bWGMMA\\b", "\\bTCGEN05\\b"]
 sm_86 = ["\\bUTMALDG\\b", "\\bUTMASTG\\b", "\\bUTCMMA\\b", "\\bWGMMA\\b", "\\bTCGEN05\\b"]
 sm_89 = ["\\bUTMALDG\\b", "\\bUTMASTG\\b", "\\bUTCMMA\\b", "\\bWGMMA\\b", "\\bTCGEN05\\b"]
@@ -32,7 +23,6 @@ sm_89 = ["\\bUTMALDG\\b", "\\bUTMASTG\\b", "\\bUTCMMA\\b", "\\bWGMMA\\b", "\\bTC
 common = ["-O3", "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror"]
 
 [cpu_flags.isa]
-# Matches `host.isa` probed by `kern-edge calibrate` (`MachineConfig`).
 scalar = []
 avx2 = ["-mavx2", "-mfma", "-mf16c"]
 avx_vnni = ["-mavx2", "-mfma", "-mf16c", "-mavxvnni"]
@@ -47,7 +37,6 @@ sve = ["-march=armv8.2-a+sve"]
 sve2 = ["-march=armv9-a+sve2"]
 
 [cpu_flags.forbidden_isa]
-# Guard against emitting instructions unsupported by the selected host ISA tier.
 scalar = ["\\bymm\\d+\\b", "\\bzmm\\d+\\b"]
 avx2 = ["\\bzmm\\d+\\b", "\\bvpdpbusd\\b", "\\bvdpbf16ps\\b", "\\btdpbf16ps\\b"]
 avx_vnni = ["\\bzmm\\d+\\b", "\\bvdpbf16ps\\b", "\\btdpbf16ps\\b"]
@@ -55,20 +44,87 @@ avx512 = ["\\bvpdpbusd\\b", "\\bvpdpwssd\\b", "\\bvdpbf16ps\\b", "\\btdpbf16ps\\
 avx512_vnni = ["\\bvdpbf16ps\\b", "\\bvcvtne2ps2bf16\\b", "\\bvcvtneps2bf16\\b", "\\btdpbf16ps\\b"]
 avx512_bf16 = ["\\btdpbf16ps\\b", "\\btdpbssd\\b"]
 
-[cuda_kernels.example_gpu]
-source = "kernels/cuda/example_gpu.cu"
+[cuda_kernels.qwen4_core]
+sha256 = { sm_89 = "5629e7dda9d6478c4097c7369e16ce39d992b47ed0de9498ae4397504c657105" }
+source = "kernels/cuda/qwen4_core.cu"
+includes = ["kernels/cpu"]
 entries = [
-    "init_ram_weights",
-    "embed_step",
-    "publish_layer",
-    "shared_branch",
-    "combine_layer",
-    "copy_output",
+    "init_rope_table",
+    "embed_expand_4x",
+    "hc_norm_4x",
+    "hc_silu_scale",
+    "hc_mix_and_inject_gate",
+    "hc_combine",
+    "copy_last_row",
+    "ple_prepare_nvme_req",
+    "ple_dequant_fp8",
+    "ple_gate_norm",
+    "ple_dilated_conv_add",
+    "silu_mul_bf16",
 ]
-sha256 = {}
 
-[cpu_kernels.example_cpu]
-source = "kernels/cpu/example_cpu.c"
-entries = ["kern_cpu_example_op"]
+[cuda_kernels.qwen4_gdn]
+sha256 = { sm_89 = "e8cf0ead8e107fba589b7430670e4934eaa648f28b0707229ab650577f1c5416" }
+source = "kernels/cuda/qwen4_gdn.cu"
+includes = ["kernels/cpu"]
+entries = [
+    "gdn_conv1d_silu",
+    "gdn_recurrence_f32",
+]
+
+[cuda_kernels.qwen4_qsa]
+sha256 = { sm_89 = "214440684d04ed2cb47c90a4e965e71815c4ab905ab0870e6e138c7c8ae752ef" }
+source = "kernels/cuda/qwen4_qsa.cu"
+includes = ["kernels/cpu"]
+entries = [
+    "qsa_qk_norm_rope_cache",
+    "qsa_indexer_update_k",
+    "qsa_indexer_score_topk",
+    "qsa_sparse_gqa_attn_and_gate",
+]
+
+[cuda_kernels.qwen4_moe]
+sha256 = { sm_89 = "21d87491d479c9309e5896256a5183eb3e544fd5425999f33f526fe97d84fed8" }
+source = "kernels/cuda/qwen4_moe.cu"
+includes = ["kernels/cpu"]
+entries = [
+    "moe_init_cache_tables",
+    "moe_router_topk",
+    "moe_plan_and_publish",
+    "moe_trigger_dma",
+    "moe_uva_gather_experts",
+    "moe_gpu_nvfp4_gate_up",
+    "moe_gpu_nvfp4_down",
+    "moe_combine_shared",
+]
+
+[cuda_kernels.qwen4_dflash2]
+sha256 = { sm_89 = "cd4e47397b41f5939dccc635d6dee5596e273e15ea8ea7134d54c7802f6565fe" }
+source = "kernels/cuda/qwen4_dflash2.cu"
+includes = ["kernels/cpu"]
+entries = [
+    "dflash_embed_block",
+    "dflash_capture_tap",
+    "dflash_rmsnorm",
+    "dflash_add_rmsnorm",
+    "dflash_grouped_conv",
+    "dflash_block_qk_norm_rope",
+    "dflash_sliding_gqa_attn",
+    "dflash_ctx_kv_store",
+    "dflash_slice_pred_rows",
+    "dflash_logits_topk16",
+    "dflash_selector_walk",
+    "dflash_verify_argmax",
+    "dflash_finalize_accept",
+    "dflash_stage_layer_bf16",
+    "dflash_commit_ple",
+    "dflash_commit_gdn_conv_all",
+    "dflash_commit_gdn_ssm_all",
+    "dflash_commit_qsa_idx_all",
+]
+
+[cpu_kernels.qwen4_moe_cpu]
+sha256 = { avx512_vnni = "bf8f1fd2dab9dea6123b5e4120b068dd02adf6db71c067fd191687d74a38593c" }
+source = "kernels/cpu/qwen4_moe_cpu.c"
+entries = ["kern_cpu_qwen4_moe_nvfp4"]
 abi = "cpu_cabi"
-sha256 = {}

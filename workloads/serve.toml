@@ -1,26 +1,25 @@
-# Primary `kern-edge bench` workload profile.
+# Primary `kern-edge bench` workload profile for Qwen4-35B-A3B-NVFP4.
 # Schema strictly matches `crates/kern-edge-cli/src/cmd_bench.rs` (`[[scenarios]]`).
-# Replace weights and shapes to match your deployment traffic distribution.
 
 [[scenarios]]
-name = "prefill_short"
-phase = "prefill"
-rows = 16
-seqs = 1
-context = 16
-weight = 1.0
-warmup = 2
-iters = 10
-
-[[scenarios]]
-name = "prefill_chunk"
+name = "prefill_64"
 phase = "prefill"
 rows = 64
 seqs = 1
 context = 64
+weight = 1.0
+warmup = 1
+iters = 5
+
+[[scenarios]]
+name = "prefill_256"
+phase = "prefill"
+rows = 256
+seqs = 1
+context = 256
 weight = 1.5
-warmup = 2
-iters = 10
+warmup = 1
+iters = 5
 
 [[scenarios]]
 name = "decode_ctx1k"
@@ -41,14 +40,3 @@ context = 4096
 weight = 3.0
 warmup = 3
 iters = 20
-
-# Uncomment when benchmarking a manifest with a `spec_decode` step program:
-# [[scenarios]]
-# name = "spec_decode_k4"
-# phase = "spec_decode"
-# rows = 4
-# seqs = 1
-# context = 1024
-# weight = 2.0
-# warmup = 3
-# iters = 20

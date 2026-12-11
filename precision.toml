@@ -1,33 +1,37 @@
-# Storage, quantization, and compute precision policy for this model package.
+# Storage, quantization, and compute precision policy for Qwen4-35B-A3B-NVFP4 (+ DFlash2).
 # Model identity, targets, and offload profiles live in model.toml.
 
 [weights]
 embedding = "bf16"
 norms = "bf16"
 attention_proj = "bf16"
-mlp_or_moe = "fp8_e4m3"
+mlp_or_moe = "nvfp4"
+ple_ngram_table = "fp8_e4m3"
 lm_head = "bf16"
-exclude_prefixes = []         # e.g. ["model.visual."] for text-only bringup
+draft = "bf16"
+exclude_prefixes = ["model.visual.", "mtp."]
 
 [quantization]
-scheme = "none"               # none | fp8_blockwise | fp8_per_tensor | mxfp4 | int4_group
-weight_dtype = "f32"          # Starter skeleton uses f32; update to model checkpoint dtype
-scale_dtype = "f32"
-block_size = [128, 128]
-layout = "row_major"          # row_major | column_major | gpu_native_single_copy
+scheme = "nvfp4_block16"
+weight_dtype = "u8"
+scale_dtype = "fp8_e4m3"
+global_scale_dtype = "f32"
+block_size = [1, 16]
+layout = "gpu_native_single_copy"
 
 [activations]
-residual = "f32"
+residual = "bf16"
 moe_router = "f32"
 attention_qkv = "bf16"
 
 [kv_cache]
-storage = "bf16"              # bf16 | fp8_e4m3
+storage = "bf16"
 scale_dtype = "f32"
 page_tokens = 16
 
 [recurrent_state]
-storage = "bf16"              # Used by hybrid SSM / linear-attention layers
+storage = "f32"
+conv_storage = "bf16"
 accumulation = "f32"
 
 [compute]
