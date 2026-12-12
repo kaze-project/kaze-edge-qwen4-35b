@@ -504,8 +504,8 @@ __global__ void ple_prepare_nvme_req(PlePrepareArgs a) {
             hist[1] = prev[1];
         }
     }
-    if (tid < a.tokens) {
-        hist[2u + tid] = a.token_ids[tid];
+    for (uint32_t i = tid; i < a.tokens; i += 256u) {
+        hist[2u + i] = a.token_ids[i];
     }
     __syncthreads();
 

@@ -61,8 +61,8 @@ PLE_SHARD_ROWS = 1250028
 PLE_TOTAL_ROWS = PLE_SHARDS * PLE_SHARD_ROWS  # 160,003,584
 PLE_ROW_BYTES = 128
 
-GPU_PLAN_BYTES = 32832
-CPU_PLAN_BYTES = 30784
+GPU_PLAN_BYTES = 59456
+CPU_PLAN_BYTES = 57408
 
 # Stage 2 DFlash2 speculative drafter constants (`Qwen4-35B-A3B-Dflash2`).
 DFLASH_BLOCK = 8
@@ -305,7 +305,6 @@ def compute_rec_layout(
     num_gdn: int,
     num_qsa: int,
     has_ple: bool,
-    max_comp_groups: int,
     has_dflash: bool = False,
 ) -> dict[str, int]:
     off = 0
@@ -327,10 +326,6 @@ def compute_rec_layout(
         off += 2 * 8  # 16 B -> 64 B aligned
         off = align_up(off, 64)
 
-    off_qsa_idx = off
-    off += num_qsa * max_comp_groups * 128 * 2  # 2.5 MiB / QSA layer
-    off = align_up(off, 64)
-
     off_qsa_tail = off
     off += num_qsa * QSA_COMPRESS_RATIO * 128 * 2  # 1 KiB / QSA layer
     off = align_up(off, 64)
@@ -346,7 +341,6 @@ def compute_rec_layout(
         "OFF_GDN_CONV": off_gdn_conv,
         "OFF_PLE_CONV": off_ple_conv,
         "OFF_PLE_NGRAM": off_ple_ngram,
-        "OFF_QSA_IDX": off_qsa_idx,
         "OFF_QSA_TAIL": off_qsa_tail,
     }
     if has_dflash:
@@ -556,8 +550,6 @@ def add_dflash_ctx_materialize_calls(
             {"buf": "df_ctx_kv"},
             {"buf": "df_ctx_kv", "offset": DFLASH_KV_OUT * 2},
             {"buf": f"w.df.l{dl}.k_norm"},
-            {"buf": "df_rope_cos"},
-            {"buf": "df_rope_sin"},
             {"buf": "position"},
             {"buf": "slot"},
         ]
@@ -897,11 +889,11 @@ def build_step_calls(
                         {"buf": "qsa_qkv_idx", "offset": (QSA_Q_OUT + QSA_KV_OUT) * 2},
                         {"buf": f"w.l{layer}.qsa.q_norm"},
                         {"buf": f"w.l{layer}.qsa.k_norm"},
-                        {"buf": "rope_cos"},
-                        {"buf": "rope_sin"},
                         {"buf": "position"},
                         {"buf": "slot"},
                         {"state": "kv_cache"},
+                        {"buf": "kv_host"},
+                        {"buf": "kv_cap"},
                         {"buf": "qsa_q"},
                         {"buf": "qsa_gate"},
                         {"u32": qsa_idx},
@@ -919,11 +911,12 @@ def build_step_calls(
                         "args": [
                             {"buf": "qsa_qkv_idx", "offset": qsa_idx_off},
                             {"buf": f"w.l{layer}.qsa.idx_k_norm"},
-                            {"buf": "rope_cos"},
-                            {"buf": "rope_sin"},
                             {"buf": "position"},
                             {"buf": "slot"},
                             {"state": "rec_state"},
+                            {"state": "idx_cache"},
+                            {"buf": "idx_host"},
+                            {"buf": "idx_cap"},
                             {"u32": qsa_idx},
                             tok_arg,
                             {"u32": commit_state},
@@ -940,11 +933,12 @@ def build_step_calls(
                         "args": [
                             {"buf": "qsa_qkv_idx", "offset": qsa_idx_off},
                             {"buf": f"w.l{layer}.qsa.idx_k_norm"},
-                            {"buf": "rope_cos"},
-                            {"buf": "rope_sin"},
                             {"buf": "position"},
                             {"buf": "slot"},
                             {"state": "rec_state"},
+                            {"state": "idx_cache"},
+                            {"buf": "idx_host"},
+                            {"buf": "idx_cap"},
                             {"u32": qsa_idx},
                             tok_arg,
                             {"u32": commit_state},
@@ -959,11 +953,11 @@ def build_step_calls(
                     "args": [
                         {"buf": "qsa_qkv_idx", "offset": qsa_idx_off},
                         {"buf": f"w.l{layer}.qsa.idx_q_norm"},
-                        {"buf": "rope_cos"},
-                        {"buf": "rope_sin"},
                         {"buf": "position"},
                         {"buf": "slot"},
-                        {"state": "rec_state"},
+                        {"state": "idx_cache"},
+                        {"buf": "idx_host"},
+                        {"buf": "idx_cap"},
                         {"buf": "qsa_scores"},
                         {"buf": "qsa_topk_groups"},
                         {"buf": "qsa_topk_counts"},
@@ -981,6 +975,8 @@ def build_step_calls(
                         {"buf": "qsa_q"},
                         {"buf": "qsa_gate"},
                         {"state": "kv_cache"},
+                        {"buf": "kv_host"},
+                        {"buf": "kv_cap"},
                         {"buf": "position"},
                         {"buf": "slot"},
                         {"buf": "qsa_topk_groups"},
@@ -1463,8 +1459,6 @@ def build_spec_decode_calls(num_layers: int, topology: str) -> list[dict[str, An
                     {"buf": "df_qkv", "offset": HIDDEN * 2},
                     {"buf": f"w.df.l{dl}.q_norm"},
                     {"buf": f"w.df.l{dl}.k_norm"},
-                    {"buf": "df_rope_cos"},
-                    {"buf": "df_rope_sin"},
                     {"buf": "position"},
                     {"buf": "df_q_rot"},
                     {"buf": "df_k_rot"},
@@ -1807,12 +1801,13 @@ def build_spec_decode_calls(num_layers: int, topology: str) -> list[dict[str, An
             "args": [
                 {"buf": "spec_qsa_idx_qk"},
                 {"buf": "w.qsa_idx_knorm_all"},
-                {"buf": "rope_cos"},
-                {"buf": "rope_sin"},
                 {"buf": "position"},
                 {"buf": "slot"},
                 {"buf": "accepted_count"},
                 {"state": "rec_state"},
+                {"state": "idx_cache"},
+                {"buf": "idx_host"},
+                {"buf": "idx_cap"},
             ],
         }
     )
@@ -1826,15 +1821,27 @@ def generate_qwen4_manifest(
     profile_cfg: dict[str, Any],
     build_index: dict[str, Any],
     num_layers_override: int | None = None,
+    max_context_override: int | None = None,
+    max_tokens_override: int | None = None,
+    kv_dtype_override: str | None = None,
 ) -> dict[str, Any]:
     num_layers = int(num_layers_override or profile_cfg.get("num_layers", 40))
     topology = str(profile_cfg.get("topology", "uva")).strip().lower()
     if topology not in {"uva", "dma"}:
         raise SystemExit(f"Unsupported topology `{topology}` in profile `{profile_name}` (expected uva|dma).")
 
-    max_tokens = int(profile_cfg.get("max_tokens", 256))
-    max_context = int(profile_cfg.get("max_context", 40960))
+    kv_dtype = str(kv_dtype_override or profile_cfg.get("kv_dtype", "bf16")).strip().lower()
+    if kv_dtype not in {"bf16", "fp8_e4m3"}:
+        raise SystemExit(f"Unsupported kv_dtype `{kv_dtype}` (expected bf16|fp8_e4m3).")
+    use_fp8_kv = kv_dtype == "fp8_e4m3"
+
+    max_tokens = int(max_tokens_override or profile_cfg.get("max_tokens", 512))
+    max_context = int(max_context_override or profile_cfg.get("max_context", 1048576))
+    if max_context < 4096 or (max_context % QSA_PAGE_TOKENS) != 0:
+        raise SystemExit(f"max_context must be >= 4096 and a multiple of {QSA_PAGE_TOKENS} (got {max_context}).")
     max_comp_groups = max_context // QSA_COMPRESS_RATIO
+    max_pages = max_context // QSA_PAGE_TOKENS
+    default_kv_pages = min(2560, max_pages)
     max_assign = max_tokens * TOP_K
 
     num_gdn = sum(1 for l in range(num_layers) if l % 4 != 3)
@@ -1850,13 +1857,21 @@ def generate_qwen4_manifest(
             f"Profile `{profile_name}` requires spec_tokens={DFLASH_BLOCK} and num_layers>{max(DFLASH_TAP_TARGET_LAYERS)} for DFlash2."
         )
 
-    # Size expert cache cleanly for RTX 4090 24 GiB VRAM (7168 slots Stage 1, 6656 slots Stage 2 with ~815 MiB DFlash2).
-    cache_cap = 6656 if has_dflash else 7168
-    max_cache_slots = min(num_layers * NUM_EXPERTS, cache_cap)
+    # Allow elastic VMM auto-sizing to reclaim all remaining free VRAM (minus headroom) up to 100% expert residency!
+    max_cache_slots = num_layers * NUM_EXPERTS
     max_cache_bytes = max_cache_slots * EXPERT_BYTES
     min_cache_bytes = 67108864  # 64 MiB >= AUTO_SIZE_THRESHOLD_BYTES so vmm_resize_invariance auto-sizes & shrinks
 
-    rec = compute_rec_layout(num_gdn, num_qsa, has_ple, max_comp_groups, has_dflash=has_dflash)
+    rec = compute_rec_layout(num_gdn, num_qsa, has_ple, has_dflash=has_dflash)
+
+    if use_fp8_kv:
+        # Per-32-dim FP8 E4M3FN + FP16 scale: 256B data + 16B scale = 272B/head -> 10,880 B/tok (170 KiB/page) for 40L.
+        kv_bytes_per_token = num_qsa * 2 * QSA_KV_HEADS * (QSA_HEAD_DIM + (QSA_HEAD_DIM // 32) * 2)
+    else:
+        kv_bytes_per_token = num_qsa * 2 * QSA_KV_HEADS * QSA_HEAD_DIM * 2  # 20,480 B/tok for 40L BF16
+    kv_page_bytes = QSA_PAGE_TOKENS * kv_bytes_per_token  # 320 KiB (BF16) or 170 KiB (FP8 E4M3)
+    idx_bytes_per_token = num_qsa * (128 * 2 // QSA_COMPRESS_RATIO)  # 640 B/tok for 40L
+    idx_page_bytes = QSA_PAGE_TOKENS * idx_bytes_per_token  # 10,240 B (10 KiB/page)
 
     model_name = str(model_cfg.get("model", {}).get("name", "qwen4-35b-a3b-nvfp4"))
     mb = ManifestBuilder(model_name)
@@ -1878,7 +1893,6 @@ def generate_qwen4_manifest(
         "GDN_IN_ALL": GDN_IN_ALL,
         "QSA_O_IN": QSA_O_IN,
         "QSA_QKV_IDX": QSA_QKV_IDX,
-        "QSA_ROPE_HALF": QSA_ROPE_HALF,
         "MAX_TOKENS": max_tokens,
         "MAX_CONTEXT": max_context,
         "MAX_COMP_GROUPS": max_comp_groups,
@@ -1909,7 +1923,6 @@ def generate_qwen4_manifest(
                 "DFLASH_MLP_INTER": DFLASH_MLP_INTER,
                 "DFLASH_MLP_GATE_UP": DFLASH_MLP_GATE_UP,
                 "DFLASH_CONV_OUT": DFLASH_CONV_OUT,
-                "DFLASH_ROPE_HALF": DFLASH_ROPE_HALF,
                 "DFLASH_TOP_K": DFLASH_TOP_K,
                 "DFLASH_SEL_RANK": DFLASH_SEL_RANK,
                 "DFLASH_TAP_WIDTH": DFLASH_TAP_WIDTH,
@@ -1929,6 +1942,26 @@ def generate_qwen4_manifest(
             "max": 64,
         },
     )
+    mb.add_calib(
+        "KV_INIT",
+        {
+            "dtype": "u64",
+            "role": "kv_resident_pages",
+            "default": default_kv_pages,
+            "min": 16,
+            "max": max_pages,
+        },
+    )
+    mb.add_calib(
+        "KV_BACK",
+        {
+            "dtype": "u64",
+            "role": "kv_backing_pages",
+            "default": default_kv_pages,
+            "min": 16,
+            "max": max_pages,
+        },
+    )
 
     # ---- Arenas (5-tier hierarchy) ----
     mb.add_arena("vram", {"tier": "vram_static"})
@@ -1939,12 +1972,13 @@ def generate_qwen4_manifest(
         mb.add_arena("ssd_ro", {"tier": "nvme_direct", "io_engine": "auto", "align_bytes": 4096})
 
     # ---- Vars ----
+    tok_buckets = sorted({b for b in (1, 8, 32, 64, 128, 256, max_tokens) if b <= max_tokens})
     mb.add_var(
         "tokens",
         {
             "role": "total_tokens",
             "graph_mode": "bucket",
-            "buckets": [1, 8, 32, 64, 128, max_tokens],
+            "buckets": tok_buckets,
             "max": max_tokens,
         },
     )
@@ -1972,9 +2006,19 @@ def generate_qwen4_manifest(
         {
             "kind": "paged_tokens",
             "arena": "vram_vmm",
-            "bytes_per_token": num_qsa * 2 * QSA_KV_HEADS * QSA_HEAD_DIM * 2,
+            "bytes_per_token": kv_bytes_per_token,
             "page_tokens": QSA_PAGE_TOKENS,
-            "initial_pages": max_context // QSA_PAGE_TOKENS,
+            "initial_pages": {"calib": "KV_INIT"},
+        },
+    )
+    mb.add_state(
+        "idx_cache",
+        {
+            "kind": "paged_tokens",
+            "arena": "vram_vmm",
+            "bytes_per_token": idx_bytes_per_token,
+            "page_tokens": QSA_PAGE_TOKENS,
+            "initial_pages": {"calib": "KV_INIT"},
         },
     )
     mb.add_state(
@@ -2042,6 +2086,28 @@ def generate_qwen4_manifest(
         },
     )
     mb.add_buffer(
+        "kv_cap",
+        {
+            "arena": "vram",
+            "dtype": "u64",
+            "shape": [1],
+            "kind": "input",
+            "fill": "state_capacity",
+            "domain": {"capacity_of": "kv_cache"},
+        },
+    )
+    mb.add_buffer(
+        "idx_cap",
+        {
+            "arena": "vram",
+            "dtype": "u64",
+            "shape": [1],
+            "kind": "input",
+            "fill": "state_capacity",
+            "domain": {"capacity_of": "idx_cache"},
+        },
+    )
+    mb.add_buffer(
         "offload_policy",
         {
             "arena": "vram",
@@ -2083,27 +2149,29 @@ def generate_qwen4_manifest(
             },
         )
 
+    # ---- Per-Sequence Host-Pinned KV / Indexer Spill Tiers (zeroed on reset) ----
+    mb.add_buffer(
+        "kv_host",
+        {
+            "arena": "ram_pool",
+            "dtype": "u8",
+            "shape": [{"calib": "KV_BACK"}, kv_page_bytes],
+            "kind": "carry",
+            "align": 256,
+        },
+    )
+    mb.add_buffer(
+        "idx_host",
+        {
+            "arena": "ram_pool",
+            "dtype": "u8",
+            "shape": [{"calib": "KV_BACK"}, idx_page_bytes],
+            "kind": "carry",
+            "align": 256,
+        },
+    )
+
     # ---- Persistent Carry Buffers (`preserve_on_reset: true`) ----
-    mb.add_buffer(
-        "rope_cos",
-        {
-            "arena": "vram",
-            "dtype": "f32",
-            "shape": ["MAX_CONTEXT", "QSA_ROPE_HALF"],
-            "kind": "carry",
-            "preserve_on_reset": True,
-        },
-    )
-    mb.add_buffer(
-        "rope_sin",
-        {
-            "arena": "vram",
-            "dtype": "f32",
-            "shape": ["MAX_CONTEXT", "QSA_ROPE_HALF"],
-            "kind": "carry",
-            "preserve_on_reset": True,
-        },
-    )
     mb.add_buffer(
         "cache_slot_owner",
         {
@@ -2140,7 +2208,7 @@ def generate_qwen4_manifest(
         {
             "arena": "vram",
             "dtype": "u64",
-            "shape": [1],
+            "shape": [2],
             "kind": "carry",
             "preserve_on_reset": True,
         },
@@ -2156,27 +2224,6 @@ def generate_qwen4_manifest(
             "align": 64,
         },
     )
-    if has_dflash:
-        mb.add_buffer(
-            "df_rope_cos",
-            {
-                "arena": "vram",
-                "dtype": "f32",
-                "shape": ["MAX_CONTEXT", "DFLASH_ROPE_HALF"],
-                "kind": "carry",
-                "preserve_on_reset": True,
-            },
-        )
-        mb.add_buffer(
-            "df_rope_sin",
-            {
-                "arena": "vram",
-                "dtype": "f32",
-                "shape": ["MAX_CONTEXT", "DFLASH_ROPE_HALF"],
-                "kind": "carry",
-                "preserve_on_reset": True,
-            },
-        )
 
     # ---- VRAM Scratch Buffers ----
     for bname, dtype, shape in (
@@ -2195,7 +2242,7 @@ def generate_qwen4_manifest(
         ("qsa_qkv_idx", "bf16", ["MAX_TOKENS", "QSA_QKV_IDX"]),
         ("qsa_q", "bf16", ["MAX_TOKENS", "QSA_O_IN"]),
         ("qsa_gate", "bf16", ["MAX_TOKENS", "QSA_O_IN"]),
-        ("qsa_scores", "f32", ["MAX_TOKENS", "MAX_COMP_GROUPS"]),
+        ("qsa_scores", "f32", [8, "MAX_COMP_GROUPS"]),
         ("qsa_topk_groups", "i32", ["MAX_TOKENS", 512]),
         ("qsa_topk_counts", "i32", ["MAX_TOKENS"]),
         ("qsa_attn_out", "bf16", ["MAX_TOKENS", "QSA_O_IN"]),
@@ -2579,22 +2626,6 @@ def generate_qwen4_manifest(
     )
 
     # 2. Init ops
-    mb.add_op(
-        "init_rope_table",
-        {
-            "params": ["out buffer<f32>@vram", "out buffer<f32>@vram", "u32", "u32", "f32"],
-            "impl": {
-                "launches": [
-                    {
-                        "module": "qwen4_core",
-                        "entry": "init_rope_table",
-                        "grid": [{"ceil_div": [{"mul": ["MAX_CONTEXT", "QSA_ROPE_HALF"]}, 256]}, 1, 1],
-                        "block": [256, 1, 1],
-                    }
-                ]
-            },
-        },
-    )
     mb.add_op(
         "moe_init_cache_tables",
         {
@@ -3307,6 +3338,9 @@ def generate_qwen4_manifest(
     )
 
     # 5. QSA ops
+    qsa_prep_entry = "qsa_qk_norm_rope_cache_fp8" if use_fp8_kv else "qsa_qk_norm_rope_cache"
+    qsa_mma_entry = "qsa_sparse_gqa_attn_mma_fp8" if use_fp8_kv else "qsa_sparse_gqa_attn_mma"
+    qsa_prefill_entry = "qsa_sparse_gqa_prefill_mma_fp8" if use_fp8_kv else "qsa_sparse_gqa_prefill_mma"
     mb.add_op(
         "qsa_qk_norm_rope_cache",
         {
@@ -3316,11 +3350,11 @@ def generate_qwen4_manifest(
                 "in buffer<bf16>@vram",
                 "in buffer<bf16>@vram",
                 "in buffer<bf16>@vram",
-                "in buffer<f32>@vram",
-                "in buffer<f32>@vram",
                 "in buffer<i32>@vram",
                 "in buffer<i32>@vram",
                 "inout state@vram_vmm",
+                "inout buffer<u8>@ram_pool",
+                "in buffer<u64>@vram",
                 "out buffer<bf16>@vram",
                 "out buffer<bf16>@vram",
                 "u32",
@@ -3330,7 +3364,7 @@ def generate_qwen4_manifest(
                 "launches": [
                     {
                         "module": "qwen4_qsa",
-                        "entry": "qsa_qk_norm_rope_cache",
+                        "entry": qsa_prep_entry,
                         "params": ["bytes<120>"],
                         "grid": ["tokens", QSA_Q_HEADS + QSA_KV_HEADS, 1],
                         "block": [QSA_HEAD_DIM, 1, 1],
@@ -3372,11 +3406,12 @@ def generate_qwen4_manifest(
             "params": [
                 "in buffer<bf16>@vram",
                 "in buffer<bf16>@vram",
-                "in buffer<f32>@vram",
-                "in buffer<f32>@vram",
                 "in buffer<i32>@vram",
                 "in buffer<i32>@vram",
                 "inout state@vram_vmm",
+                "inout state@vram_vmm",
+                "inout buffer<u8>@ram_pool",
+                "in buffer<u64>@vram",
                 "u32",
                 "u32",
                 "u32",
@@ -3401,16 +3436,16 @@ def generate_qwen4_manifest(
                                         {"at": 32, "param": 4},
                                         {"at": 40, "param": 5},
                                         {"at": 48, "param": 6},
-                                        {"at": 56, "u64": 0},
-                                        {"at": 64, "constant": "REC_SLOT_STRIDE", "width": 8},
-                                        {"at": 72, "constant": "OFF_QSA_IDX", "width": 8},
+                                        {"at": 56, "param": 7},
+                                        {"at": 64, "u64": 0},
+                                        {"at": 72, "constant": "REC_SLOT_STRIDE", "width": 8},
                                         {"at": 80, "constant": "OFF_QSA_TAIL", "width": 8},
-                                        {"at": 88, "param": 7},
-                                        {"at": 92, "constant": "MAX_COMP_GROUPS"},
-                                        {"at": 96, "param": 8},
+                                        {"at": 88, "param": 8},
+                                        {"at": 92, "constant": "NUM_QSA_LAYERS"},
+                                        {"at": 96, "constant": "MAX_COMP_GROUPS"},
                                         {"at": 100, "param": 9},
-                                        {"at": 104, "constant": "QSA_QKV_IDX"},
-                                        {"at": 108, "u32": 0},
+                                        {"at": 104, "param": 10},
+                                        {"at": 108, "constant": "QSA_QKV_IDX"},
                                     ],
                                 }
                             }
@@ -3427,11 +3462,12 @@ def generate_qwen4_manifest(
                 "params": [
                     "in buffer<bf16>@vram",
                     "in buffer<bf16>@vram",
-                    "in buffer<f32>@vram",
-                    "in buffer<f32>@vram",
                     "in buffer<i32>@vram",
                     "in buffer<i32>@vram",
                     "inout state@vram_vmm",
+                    "inout state@vram_vmm",
+                    "inout buffer<u8>@ram_pool",
+                    "in buffer<u64>@vram",
                     "u32",
                     "u32",
                     "u32",
@@ -3457,16 +3493,16 @@ def generate_qwen4_manifest(
                                             {"at": 32, "param": 4},
                                             {"at": 40, "param": 5},
                                             {"at": 48, "param": 6},
-                                            {"at": 56, "param": 10},
-                                            {"at": 64, "constant": "REC_SLOT_STRIDE", "width": 8},
-                                            {"at": 72, "constant": "OFF_QSA_IDX", "width": 8},
+                                            {"at": 56, "param": 7},
+                                            {"at": 64, "param": 11},
+                                            {"at": 72, "constant": "REC_SLOT_STRIDE", "width": 8},
                                             {"at": 80, "constant": "OFF_QSA_TAIL", "width": 8},
-                                            {"at": 88, "param": 7},
-                                            {"at": 92, "constant": "MAX_COMP_GROUPS"},
-                                            {"at": 96, "param": 8},
+                                            {"at": 88, "param": 8},
+                                            {"at": 92, "constant": "NUM_QSA_LAYERS"},
+                                            {"at": 96, "constant": "MAX_COMP_GROUPS"},
                                             {"at": 100, "param": 9},
-                                            {"at": 104, "constant": "QSA_QKV_IDX"},
-                                            {"at": 108, "u32": 0},
+                                            {"at": 104, "param": 10},
+                                            {"at": 108, "constant": "QSA_QKV_IDX"},
                                         ],
                                     }
                                 }
@@ -3477,6 +3513,87 @@ def generate_qwen4_manifest(
             },
         )
     qsa_idx_pack = {
+        "pack": {
+            "size": 104,
+            "fields": [
+                {"at": 0, "param": 0},
+                {"at": 8, "param": 1},
+                {"at": 16, "param": 2},
+                {"at": 24, "param": 3},
+                {"at": 32, "param": 4},
+                {"at": 40, "param": 5},
+                {"at": 48, "param": 6},
+                {"at": 56, "param": 7},
+                {"at": 64, "param": 8},
+                {"at": 72, "param": 9},
+                {"at": 80, "param": 10},
+                {"at": 84, "constant": "NUM_QSA_LAYERS"},
+                {"at": 88, "constant": "MAX_COMP_GROUPS"},
+                {"at": 92, "param": 11},
+                {"at": 96, "constant": "QSA_QKV_IDX"},
+                {"at": 100, "u32": 0},
+            ],
+        }
+    }
+    mb.add_op(
+        "qsa_indexer_score_topk",
+        {
+            "params": [
+                "in buffer<bf16>@vram",
+                "in buffer<bf16>@vram",
+                "in buffer<i32>@vram",
+                "in buffer<i32>@vram",
+                "in state@vram_vmm",
+                "in buffer<u8>@ram_pool",
+                "in buffer<u64>@vram",
+                "out buffer<f32>@vram",
+                "out buffer<i32>@vram",
+                "out buffer<i32>@vram",
+                "u32",
+                "u32",
+            ],
+            "impl": {
+                "launches": [
+                    {
+                        "module": "qwen4_qsa",
+                        "entry": "qsa_indexer_score_split",
+                        "params": ["bytes<104>"],
+                        "grid": [1, 128, 1],
+                        "block": [128, 1, 1],
+                        "when": {"var": "tokens", "max": 8},
+                        "args": [qsa_idx_pack],
+                    },
+                    {
+                        "module": "qwen4_qsa",
+                        "entry": "qsa_indexer_score_split",
+                        "params": ["bytes<104>"],
+                        "grid": [{"ceil_div": ["tokens", 8]}, 8, 1],
+                        "block": [128, 1, 1],
+                        "when": {"var": "tokens", "min": 9},
+                        "args": [qsa_idx_pack],
+                    },
+                    {
+                        "module": "qwen4_qsa",
+                        "entry": "qsa_indexer_radix_topk",
+                        "params": ["bytes<104>"],
+                        "grid": ["tokens", 1, 1],
+                        "block": [512, 1, 1],
+                        "args": [qsa_idx_pack],
+                    },
+                    {
+                        "module": "qwen4_qsa",
+                        "entry": "qsa_indexer_score_topk_chunked",
+                        "params": ["bytes<104>"],
+                        "grid": [64, 1, 1],
+                        "block": [256, 1, 1],
+                        "when": {"var": "tokens", "min": 9},
+                        "args": [qsa_idx_pack],
+                    },
+                ]
+            },
+        },
+    )
+    qsa_mma_pack = {
         "pack": {
             "size": 112,
             "fields": [
@@ -3490,82 +3607,12 @@ def generate_qwen4_manifest(
                 {"at": 56, "param": 7},
                 {"at": 64, "param": 8},
                 {"at": 72, "param": 9},
-                {"at": 80, "constant": "REC_SLOT_STRIDE", "width": 8},
-                {"at": 88, "constant": "OFF_QSA_IDX", "width": 8},
+                {"at": 80, "scratch": "partial_acc"},
+                {"at": 88, "scratch": "partial_ml"},
                 {"at": 96, "param": 10},
-                {"at": 100, "constant": "MAX_COMP_GROUPS"},
+                {"at": 100, "constant": "NUM_QSA_LAYERS"},
                 {"at": 104, "param": 11},
-                {"at": 108, "constant": "QSA_QKV_IDX"},
-            ],
-        }
-    }
-    mb.add_op(
-        "qsa_indexer_score_topk",
-        {
-            "params": [
-                "in buffer<bf16>@vram",
-                "in buffer<bf16>@vram",
-                "in buffer<f32>@vram",
-                "in buffer<f32>@vram",
-                "in buffer<i32>@vram",
-                "in buffer<i32>@vram",
-                "in state@vram_vmm",
-                "out buffer<f32>@vram",
-                "out buffer<i32>@vram",
-                "out buffer<i32>@vram",
-                "u32",
-                "u32",
-            ],
-            "impl": {
-                "launches": [
-                    {
-                        "module": "qwen4_qsa",
-                        "entry": "qsa_indexer_score_split",
-                        "params": ["bytes<112>"],
-                        "grid": [1, 128, 1],
-                        "block": [128, 1, 1],
-                        "when": {"var": "tokens", "max": 8},
-                        "args": [qsa_idx_pack],
-                    },
-                    {
-                        "module": "qwen4_qsa",
-                        "entry": "qsa_indexer_score_split",
-                        "params": ["bytes<112>"],
-                        "grid": [{"ceil_div": ["tokens", 8]}, 8, 1],
-                        "block": [128, 1, 1],
-                        "when": {"var": "tokens", "min": 9},
-                        "args": [qsa_idx_pack],
-                    },
-                    {
-                        "module": "qwen4_qsa",
-                        "entry": "qsa_indexer_radix_topk",
-                        "params": ["bytes<112>"],
-                        "grid": ["tokens", 1, 1],
-                        "block": [512, 1, 1],
-                        "args": [qsa_idx_pack],
-                    },
-                ]
-            },
-        },
-    )
-    qsa_mma_pack = {
-        "pack": {
-            "size": 96,
-            "fields": [
-                {"at": 0, "param": 0},
-                {"at": 8, "param": 1},
-                {"at": 16, "param": 2},
-                {"at": 24, "param": 3},
-                {"at": 32, "param": 4},
-                {"at": 40, "param": 5},
-                {"at": 48, "param": 6},
-                {"at": 56, "param": 7},
-                {"at": 64, "scratch": "partial_acc"},
-                {"at": 72, "scratch": "partial_ml"},
-                {"at": 80, "param": 8},
-                {"at": 84, "constant": "NUM_QSA_LAYERS"},
-                {"at": 88, "param": 9},
-                {"at": 92, "constant": "MAX_CONTEXT"},
+                {"at": 108, "constant": "MAX_CONTEXT"},
             ],
         }
     }
@@ -3578,8 +3625,8 @@ def generate_qwen4_manifest(
                     {"at": 0, "scratch": "partial_acc"},
                     {"at": 8, "scratch": "partial_ml"},
                     {"at": 16, "param": 1},
-                    {"at": 24, "param": 7},
-                    {"at": 32, "param": 9},
+                    {"at": 24, "param": 9},
+                    {"at": 32, "param": 11},
                     {"at": 36, "u32": split_k},
                 ],
             }
@@ -3592,6 +3639,8 @@ def generate_qwen4_manifest(
                 "in buffer<bf16>@vram",
                 "in buffer<bf16>@vram",
                 "in state@vram_vmm",
+                "in buffer<u8>@ram_pool",
+                "in buffer<u64>@vram",
                 "in buffer<i32>@vram",
                 "in buffer<i32>@vram",
                 "in buffer<i32>@vram",
@@ -3618,8 +3667,8 @@ def generate_qwen4_manifest(
                 "launches": [
                     {
                         "module": "qwen4_qsa",
-                        "entry": "qsa_sparse_gqa_attn_mma",
-                        "params": ["bytes<96>"],
+                        "entry": qsa_mma_entry,
+                        "params": ["bytes<112>"],
                         "grid": [1, QSA_KV_HEADS, 32],
                         "block": [128, 1, 1],
                         "when": {"var": "tokens", "max": 1},
@@ -3636,8 +3685,8 @@ def generate_qwen4_manifest(
                     },
                     {
                         "module": "qwen4_qsa",
-                        "entry": "qsa_sparse_gqa_attn_mma",
-                        "params": ["bytes<96>"],
+                        "entry": qsa_mma_entry,
+                        "params": ["bytes<112>"],
                         "grid": ["tokens", QSA_KV_HEADS, 8],
                         "block": [128, 1, 1],
                         "when": {"var": "tokens", "min": 2, "max": 8},
@@ -3654,8 +3703,8 @@ def generate_qwen4_manifest(
                     },
                     {
                         "module": "qwen4_qsa",
-                        "entry": "qsa_sparse_gqa_prefill_mma",
-                        "params": ["bytes<96>"],
+                        "entry": qsa_prefill_entry,
+                        "params": ["bytes<112>"],
                         "grid": [{"ceil_div": ["tokens", 4]}, QSA_KV_HEADS, 1],
                         "block": [128, 1, 1],
                         "when": {"var": "tokens", "min": 9},
@@ -4076,24 +4125,8 @@ def generate_qwen4_manifest(
         },
     )
 
-    # ---- Workers ----
+    # ---- DFlash2 ops ----
     if has_dflash:
-        mb.add_op(
-            "init_dflash_rope_table",
-            {
-                "params": ["out buffer<f32>@vram", "out buffer<f32>@vram", "u32", "u32", "f32"],
-                "impl": {
-                    "launches": [
-                        {
-                            "module": "qwen4_core",
-                            "entry": "init_rope_table",
-                            "grid": [{"ceil_div": [{"mul": ["MAX_CONTEXT", "DFLASH_ROPE_HALF"]}, 256]}, 1, 1],
-                            "block": [256, 1, 1],
-                        }
-                    ]
-                },
-            },
-        )
         mb.add_op(
             "dflash_embed_block",
             {
@@ -4211,8 +4244,6 @@ def generate_qwen4_manifest(
                     "in buffer<bf16>@vram",
                     "in buffer<bf16>@vram",
                     "in buffer<bf16>@vram",
-                    "in buffer<f32>@vram",
-                    "in buffer<f32>@vram",
                     "in buffer<i32>@vram",
                     "out buffer<bf16>@vram",
                     "out buffer<bf16>@vram",
@@ -4223,13 +4254,13 @@ def generate_qwen4_manifest(
                         {
                             "module": "qwen4_dflash2",
                             "entry": "dflash_block_qk_norm_rope",
-                            "params": ["bytes<88>"],
+                            "params": ["bytes<72>"],
                             "grid": [DFLASH_BLOCK, DFLASH_Q_HEADS + DFLASH_KV_HEADS, 1],
                             "block": [DFLASH_HEAD_DIM, 1, 1],
                             "args": [
                                 {
                                     "pack": {
-                                        "size": 88,
+                                        "size": 72,
                                         "fields": [
                                             {"at": 0, "param": 0},
                                             {"at": 8, "param": 1},
@@ -4239,11 +4270,9 @@ def generate_qwen4_manifest(
                                             {"at": 40, "param": 5},
                                             {"at": 48, "param": 6},
                                             {"at": 56, "param": 7},
-                                            {"at": 64, "param": 8},
-                                            {"at": 72, "param": 9},
-                                            {"at": 76, "constant": "MAX_CONTEXT"},
-                                            {"at": 80, "constant": "DFLASH_QKV_OUT"},
-                                            {"at": 84, "constant": "DFLASH_QKV_OUT"},
+                                            {"at": 60, "constant": "MAX_CONTEXT"},
+                                            {"at": 64, "constant": "DFLASH_QKV_OUT"},
+                                            {"at": 68, "constant": "DFLASH_QKV_OUT"},
                                         ],
                                     }
                                 }
@@ -4320,8 +4349,6 @@ def generate_qwen4_manifest(
                     "in buffer<bf16>@vram",
                     "in buffer<bf16>@vram",
                     "in buffer<bf16>@vram",
-                    "in buffer<f32>@vram",
-                    "in buffer<f32>@vram",
                     "in buffer<i32>@vram",
                     "in buffer<i32>@vram",
                     "inout state@vram_vmm",
@@ -4333,29 +4360,27 @@ def generate_qwen4_manifest(
                         {
                             "module": "qwen4_dflash2",
                             "entry": "dflash_ctx_kv_store",
-                            "params": ["bytes<104>"],
+                            "params": ["bytes<88>"],
                             "grid": ["tokens", DFLASH_KV_HEADS, 1],
                             "block": [DFLASH_HEAD_DIM, 1, 1],
                             "args": [
                                 {
                                     "pack": {
-                                        "size": 104,
+                                        "size": 88,
                                         "fields": [
                                             {"at": 0, "param": 0},
                                             {"at": 8, "param": 1},
                                             {"at": 16, "param": 2},
                                             {"at": 24, "param": 3},
                                             {"at": 32, "param": 4},
-                                            {"at": 40, "param": 5},
-                                            {"at": 48, "param": 6},
-                                            {"at": 56, "u64": 0},
-                                            {"at": 64, "param": 7},
-                                            {"at": 72, "constant": "REC_SLOT_STRIDE", "width": 8},
-                                            {"at": 80, "constant": "OFF_DFLASH_KV", "width": 8},
-                                            {"at": 88, "param": 8},
-                                            {"at": 92, "param": 9},
-                                            {"at": 96, "constant": "MAX_CONTEXT"},
-                                            {"at": 100, "constant": "DFLASH_CTX_KV_OUT"},
+                                            {"at": 40, "u64": 0},
+                                            {"at": 48, "param": 5},
+                                            {"at": 56, "constant": "REC_SLOT_STRIDE", "width": 8},
+                                            {"at": 64, "constant": "OFF_DFLASH_KV", "width": 8},
+                                            {"at": 72, "param": 6},
+                                            {"at": 76, "param": 7},
+                                            {"at": 80, "constant": "MAX_CONTEXT"},
+                                            {"at": 84, "constant": "DFLASH_CTX_KV_OUT"},
                                         ],
                                     }
                                 }
@@ -4372,8 +4397,6 @@ def generate_qwen4_manifest(
                     "in buffer<bf16>@vram",
                     "in buffer<bf16>@vram",
                     "in buffer<bf16>@vram",
-                    "in buffer<f32>@vram",
-                    "in buffer<f32>@vram",
                     "in buffer<i32>@vram",
                     "in buffer<i32>@vram",
                     "in buffer<i32>@vram",
@@ -4386,13 +4409,13 @@ def generate_qwen4_manifest(
                         {
                             "module": "qwen4_dflash2",
                             "entry": "dflash_ctx_kv_store",
-                            "params": ["bytes<104>"],
+                            "params": ["bytes<88>"],
                             "grid": [DFLASH_BLOCK, DFLASH_KV_HEADS, 1],
                             "block": [DFLASH_HEAD_DIM, 1, 1],
                             "args": [
                                 {
                                     "pack": {
-                                        "size": 104,
+                                        "size": 88,
                                         "fields": [
                                             {"at": 0, "param": 0},
                                             {"at": 8, "param": 1},
@@ -4401,14 +4424,12 @@ def generate_qwen4_manifest(
                                             {"at": 32, "param": 4},
                                             {"at": 40, "param": 5},
                                             {"at": 48, "param": 6},
-                                            {"at": 56, "param": 7},
-                                            {"at": 64, "param": 8},
-                                            {"at": 72, "constant": "REC_SLOT_STRIDE", "width": 8},
-                                            {"at": 80, "constant": "OFF_DFLASH_KV", "width": 8},
-                                            {"at": 88, "param": 9},
-                                            {"at": 92, "param": 10},
-                                            {"at": 96, "constant": "MAX_CONTEXT"},
-                                            {"at": 100, "constant": "DFLASH_CTX_KV_OUT"},
+                                            {"at": 56, "constant": "REC_SLOT_STRIDE", "width": 8},
+                                            {"at": 64, "constant": "OFF_DFLASH_KV", "width": 8},
+                                            {"at": 72, "param": 7},
+                                            {"at": 76, "param": 8},
+                                            {"at": 80, "constant": "MAX_CONTEXT"},
+                                            {"at": 84, "constant": "DFLASH_CTX_KV_OUT"},
                                         ],
                                     }
                                 }
@@ -4704,12 +4725,13 @@ def generate_qwen4_manifest(
                 "params": [
                     "in buffer<bf16>@vram",
                     "in buffer<bf16>@vram",
-                    "in buffer<f32>@vram",
-                    "in buffer<f32>@vram",
                     "in buffer<i32>@vram",
                     "in buffer<i32>@vram",
                     "in buffer<i32>@vram",
                     "inout state@vram_vmm",
+                    "inout state@vram_vmm",
+                    "inout buffer<u8>@ram_pool",
+                    "in buffer<u64>@vram",
                 ],
                 "impl": {
                     "launches": [
@@ -4732,8 +4754,8 @@ def generate_qwen4_manifest(
                                             {"at": 40, "param": 5},
                                             {"at": 48, "param": 6},
                                             {"at": 56, "param": 7},
-                                            {"at": 64, "constant": "REC_SLOT_STRIDE", "width": 8},
-                                            {"at": 72, "constant": "OFF_QSA_IDX", "width": 8},
+                                            {"at": 64, "param": 8},
+                                            {"at": 72, "constant": "REC_SLOT_STRIDE", "width": 8},
                                             {"at": 80, "constant": "OFF_QSA_TAIL", "width": 8},
                                             {"at": 88, "constant": "NUM_QSA_LAYERS"},
                                             {"at": 92, "constant": "MAX_COMP_GROUPS"},
@@ -4819,18 +4841,6 @@ def generate_qwen4_manifest(
     # ---- Programs ----
     init_calls: list[dict[str, Any]] = [
         {
-            "label": "init_rope",
-            "op": "init_rope_table",
-            "preserve_on_reset": True,
-            "args": [
-                {"buf": "rope_cos"},
-                {"buf": "rope_sin"},
-                {"constant": "MAX_CONTEXT"},
-                {"u32": 64},
-                {"f32": 10000000.0},
-            ],
-        },
-        {
             "label": "init_moe_cache",
             "op": "moe_init_cache_tables",
             "preserve_on_reset": True,
@@ -4853,21 +4863,6 @@ def generate_qwen4_manifest(
             ],
         },
     ]
-    if has_dflash:
-        init_calls.append(
-            {
-                "label": "init_dflash_rope",
-                "op": "init_dflash_rope_table",
-                "preserve_on_reset": True,
-                "args": [
-                    {"buf": "df_rope_cos"},
-                    {"buf": "df_rope_sin"},
-                    {"constant": "MAX_CONTEXT"},
-                    {"u32": 128},
-                    {"f32": 10000000.0},
-                ],
-            }
-        )
     mb.add_program("init", {"init": True, "calls": init_calls})
 
     prefill_calls = build_step_calls(
@@ -4986,6 +4981,14 @@ def main() -> None:
     ap.add_argument("--draft-checkpoint", type=Path, default=None, help="Optional DFlash2 draft checkpoint directory")
     ap.add_argument("--kew-cache", type=Path, default=None, help="Optional packed .kew cache directory")
     ap.add_argument("--num-layers", type=int, default=None, help="Override layer count from profile")
+    ap.add_argument("--max-context", type=int, default=None, help="Override max_context (multiple of 16, default from profile)")
+    ap.add_argument("--max-tokens", type=int, default=None, help="Override max_tokens chunk size (default from profile)")
+    ap.add_argument(
+        "--kv-dtype",
+        choices=("bf16", "fp8_e4m3"),
+        default=None,
+        help="Reversible QSA KV cache dtype (default: bf16; fp8_e4m3 uses per-32-dim FP16 scales)",
+    )
     ap.add_argument("--build-index", type=Path, default=None, help="Optional explicit build_index.json path")
     ap.add_argument("--write-config", action="store_true", help="Write local gitignored kern-edge.toml")
     ap.add_argument("--out", type=Path, default=None, help="Output manifest JSON path")
@@ -5017,6 +5020,9 @@ def main() -> None:
         profile_cfg=profile_cfg,
         build_index=build_index,
         num_layers_override=args.num_layers,
+        max_context_override=args.max_context,
+        max_tokens_override=args.max_tokens,
+        kv_dtype_override=args.kv_dtype,
     )
 
     out_path = args.out or (ROOT / "artifacts" / "manifests" / target_triple / f"{args.profile}.json")

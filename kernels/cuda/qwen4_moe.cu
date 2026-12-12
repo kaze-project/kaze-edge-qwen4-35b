@@ -607,7 +607,7 @@ struct MoePlanArgs {
     int32_t* cache_slot_owner;      // [max_cache_slots] (fill: cache_slot_owner)
     int32_t* expert_to_slot;        // [num_layers, 256]
     uint64_t* slot_last_used;       // [max_cache_slots]
-    uint64_t* lru_clock;            // [1]
+    uint64_t* lru_clock;            // [2] ([0]=clock, [1]=prev_live_slots+1; 0=uninitialized)
     Qwen4GpuMoePlan* gpu_plan;      // vram_static
     Qwen4CpuMoePlan* mb_cpu_plan;   // host_mapped
     __nv_bfloat16* mb_io_x;         // host_mapped [tokens, 2048]
@@ -674,6 +674,7 @@ __global__ void moe_init_cache_tables(int32_t* cache_slot_owner, int32_t* expert
     }
     if (idx == 0u) {
         lru_clock[0] = 1ULL;
+        lru_clock[1] = 0ULL;
     }
 }
 
@@ -765,6 +766,8 @@ __device__ __forceinline__ void moe_plan_and_publish_core(MoePlanArgs a, const f
     __shared__ uint32_t s_red_u32[8];
     __shared__ uint64_t s_clk0;
     __shared__ uint32_t s_live_slots;
+    __shared__ uint32_t s_shrink_hi;
+    __shared__ uint32_t s_empty_cur;
     __shared__ uint32_t s_frac_q16;
     __shared__ uint32_t s_need_cpu;
     __shared__ uint32_t s_cand_cnt;
@@ -814,20 +817,44 @@ __device__ __forceinline__ void moe_plan_and_publish_core(MoePlanArgs a, const f
         s_live_slots = live;
         s_frac_q16 = frac;
         s_clk0 = a.lru_clock[0];
+        uint64_t meta = a.lru_clock[1];
+        uint32_t enc_prev = static_cast<uint32_t>(meta & 0xFFFFFFFFULL);
+        uint32_t empty_cur = static_cast<uint32_t>(meta >> 32u);
+        uint32_t prev_live = (enc_prev == 0u) ? a.max_cache_slots : (enc_prev - 1u);
+        if (prev_live > a.max_cache_slots) {
+            prev_live = a.max_cache_slots;
+        }
+        s_shrink_hi = (live < prev_live) ? prev_live : 0u;
+        if (enc_prev == 0u) {
+            empty_cur = 0u;
+        } else if (live < prev_live) {
+            if (empty_cur > live) {
+                empty_cur = live;
+            }
+        } else if (live > prev_live) {
+            if (empty_cur > prev_live) {
+                empty_cur = prev_live;
+            }
+        }
+        s_empty_cur = empty_cur;
     }
     __syncthreads();
 
     uint32_t live_slots = s_live_slots;
+    uint32_t shrink_hi = s_shrink_hi;
+    uint32_t empty_cur = s_empty_cur;
     uint32_t frac_q16 = s_frac_q16;
     uint64_t clk = s_clk0;
 
-    // 1. Parallel invalidation of any slots above `live_slots` after VMM tail shrink.
-    for (uint32_t s = live_slots + tid; s < a.max_cache_slots; s += 256u) {
-        int32_t owner = a.cache_slot_owner[s];
-        if (owner >= 0) {
-            a.expert_to_slot[owner] = -1;
-            a.cache_slot_owner[s] = -1;
-            a.slot_last_used[s] = 0ULL;
+    // 1. Parallel invalidation of any slots above `live_slots` ONLY when VMM tail shrinks (`live_slots < prev_live`).
+    if (shrink_hi > live_slots) {
+        for (uint32_t s = live_slots + tid; s < shrink_hi; s += 256u) {
+            int32_t owner = a.cache_slot_owner[s];
+            if (owner >= 0) {
+                a.expert_to_slot[owner] = -1;
+                a.cache_slot_owner[s] = -1;
+                a.slot_last_used[s] = 0ULL;
+            }
         }
     }
 
@@ -969,22 +996,38 @@ __device__ __forceinline__ void moe_plan_and_publish_core(MoePlanArgs a, const f
 
     // 4. Parallel exact LRU victim selection for all `q` misses (0..256) in O(live_slots / 256).
     uint32_t actual_q = 0u;
+    uint32_t new_empty_cur = empty_cur;
     if (q > 0u) {
-        // Pass 1: Collect empty slots (`own < 0`) in exact ascending slot order while tracking
-        // min/max timestamp and single oldest eligible occupied slot.
-        uint64_t loc_min_ts = 0xFFFFFFFFFFFFFFFFULL;
-        uint32_t loc_min_sl = 0xFFFFFFFFu;
-        uint64_t loc_max_ts = 0ULL;
-        uint32_t loc_occ_cnt = 0u;
+        // Fast ascending empty-slot harvest starting from `empty_cur & ~255u` (O(1) chunk on cold warmup!).
+        if (empty_cur < live_slots) {
+            for (uint32_t base = empty_cur & ~255u; base < live_slots && actual_q < q; base += 256u) {
+                uint32_t s = base + tid;
+                uint32_t is_empty = (s < live_slots && a.cache_slot_owner[s] < 0) ? 1u : 0u;
+                uint32_t chunk_empty = 0u;
+                uint32_t e_off = block_excl_scan_256(is_empty, s_warp_tot, chunk_empty);
+                if (is_empty != 0u && actual_q + e_off < q) {
+                    fetch_slots[actual_q + e_off] = s;
+                }
+                actual_q += (actual_q + chunk_empty <= q) ? chunk_empty : (q - actual_q);
+            }
+            __syncthreads();
+            if (actual_q == q) {
+                new_empty_cur = fetch_slots[actual_q - 1u] + 1u;
+            } else {
+                new_empty_cur = live_slots;
+            }
+        }
 
-        for (uint32_t base = 0u; base < live_slots && actual_q < q; base += 256u) {
-            uint32_t s = base + tid;
-            uint32_t is_empty = 0u;
-            if (s < live_slots) {
+        uint32_t need = q - actual_q;
+        if (need > 0u) {
+            // Barrier-free steady-state scan tracking min/max timestamp + occupied count across all live slots.
+            uint64_t loc_min_ts = 0xFFFFFFFFFFFFFFFFULL;
+            uint32_t loc_min_sl = 0xFFFFFFFFu;
+            uint64_t loc_max_ts = 0ULL;
+            uint32_t loc_occ_cnt = 0u;
+            for (uint32_t s = tid; s < live_slots; s += 256u) {
                 int32_t own = a.cache_slot_owner[s];
-                if (own < 0) {
-                    is_empty = 1u;
-                } else {
+                if (own >= 0) {
                     bool active = (own >= static_cast<int32_t>(layer_base_gid) &&
                                    own < static_cast<int32_t>(layer_base_gid + QWEN4_NUM_EXPERTS) &&
                                    s_layer_experts_active[own - static_cast<int32_t>(layer_base_gid)] != 0u);
@@ -1001,17 +1044,6 @@ __device__ __forceinline__ void moe_plan_and_publish_core(MoePlanArgs a, const f
                     }
                 }
             }
-            uint32_t chunk_empty = 0u;
-            uint32_t e_off = block_excl_scan_256(is_empty, s_warp_tot, chunk_empty);
-            if (is_empty != 0u && actual_q + e_off < q) {
-                fetch_slots[actual_q + e_off] = s;
-            }
-            actual_q += (actual_q + chunk_empty <= q) ? chunk_empty : (q - actual_q);
-        }
-        __syncthreads();
-
-        uint32_t need = q - actual_q;
-        if (need > 0u) {
             uint64_t w_min_ts = loc_min_ts;
             uint32_t w_min_sl = loc_min_sl;
 #pragma unroll
@@ -1301,6 +1333,7 @@ __device__ __forceinline__ void moe_plan_and_publish_core(MoePlanArgs a, const f
     clk += static_cast<uint64_t>(actual_q);
     if (tid == 0u) {
         a.lru_clock[0] = clk;
+        a.lru_clock[1] = (static_cast<uint64_t>(new_empty_cur) << 32u) | (static_cast<uint64_t>(live_slots) + 1ULL);
         if (a.write_dma_plan != 0u) {
             a.mb_dma_plan[0] = (1ULL << 32) | static_cast<uint64_t>(actual_q);
         }

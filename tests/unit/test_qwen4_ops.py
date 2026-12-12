@@ -35,8 +35,10 @@ HC_LOWRANK = 256
 MOE_INTER = 512
 NUM_EXPERTS = 256
 TOP_K = 8
-MAX_TOKENS = 256
+MAX_TOKENS = 512
 MAX_ASSIGN = MAX_TOKENS * TOP_K
+CPU_PLAN_BYTES = 57408
+GPU_PLAN_BYTES = 59456
 EXPERT_BYTES = 1769472
 OFF_GATE_W = 0
 OFF_GATE_S = 524288
@@ -134,7 +136,7 @@ def build_cpu_plan_bytes(
     topk_slots: list[int],
     tok_weights: list[float],
 ) -> bytes:
-    buf = bytearray(30784)
+    buf = bytearray(CPU_PLAN_BYTES)
     struct.pack_into("<IIII", buf, 0, layer, tokens, len(tasks), len(tok_ids))
     off = 16
     for i, (eid, a_off, a_cnt) in enumerate(tasks):
@@ -767,8 +769,13 @@ def test_gpu_qsa_ops(cu: CudaDriver, rng: np.random.Generator) -> None:
     qn_w = round_bf16(rng.normal(0.2, 0.1, size=(256,)).astype(np.float32))
     kn_w = round_bf16(rng.normal(0.2, 0.1, size=(256,)).astype(np.float32))
 
-    kv_bytes = (max_ctx // 16) * 2 * 16 * 2 * 256 * 2
+    kv_page_bytes = 2 * 16 * 2 * 256 * 2  # num_qsa=1 -> 32768 B/page
+    num_pages = max_ctx // 16
+    kv_bytes = num_pages * kv_page_bytes
     d_kv = cu.alloc(kv_bytes)
+    d_kv_host = cu.alloc(kv_bytes)
+    d_kv_cap = cu.alloc(8)
+    cu.copy_htod(d_kv_cap, struct.pack("<Q", kv_bytes))
     d_qg = cu.alloc(qg.size * 2)
     d_kin = cu.alloc(k_in.size * 2)
     d_vin = cu.alloc(v_in.size * 2)
@@ -792,11 +799,11 @@ def test_gpu_qsa_ops(cu: CudaDriver, rng: np.random.Generator) -> None:
 
     launch_pack(
         cu, "qwen4_qsa", "qsa_qk_norm_rope_cache", (t_len, 18, 1), (256, 1, 1),
-        struct.pack("<QQQQQQQQQQQQIIIIII", d_qg, d_kin, d_vin, d_qnw, d_knw, d_cos, d_sin, d_pos, d_slot, d_kv, d_qout, d_gout, 0, 1, t_len, max_ctx, 0, 0),
+        struct.pack("<QQQQQQQQQQQQIIIIII", d_qg, d_kin, d_vin, d_qnw, d_knw, d_pos, d_slot, d_kv, d_kv_host, d_kv_cap, d_qout, d_gout, 0, 1, t_len, max_ctx, 0, 0),
     )
     launch_pack(
         cu, "qwen4_qsa", "qsa_sparse_gqa_attn_and_gate", (t_len, 16, 1), (256, 1, 1),
-        struct.pack("<QQQQQQQQIIII", d_qout, d_gout, d_kv, d_pos, d_slot, d_tk_g, d_tk_c, d_aout, 0, 1, t_len, max_ctx),
+        struct.pack("<QQQQQQQQQQIIII", d_qout, d_gout, d_kv, d_kv_host, d_kv_cap, d_pos, d_slot, d_tk_g, d_tk_c, d_aout, 0, 1, t_len, max_ctx),
     )
     cu.synchronize()
     got_attn = bf16_u16_to_f32(np.frombuffer(cu.copy_dtoh(d_aout, t_len * 16 * 256 * 2), dtype=np.uint16).reshape(t_len, 16, 256))
@@ -813,13 +820,36 @@ def test_gpu_qsa_ops(cu: CudaDriver, rng: np.random.Generator) -> None:
         cu, "qwen4_qsa", "qsa_qk_norm_rope_cache", (t_len, 18, 1), (256, 1, 1),
         struct.pack(
             "<QQQQQQQQQQQQIIIIII",
-            d_qcat, d_qcat + 8192 * 2, d_qcat + 8704 * 2, d_qnw, d_knw, d_cos, d_sin, d_pos, d_slot, d_kv, d_qout2, d_gout2,
+            d_qcat, d_qcat + 8192 * 2, d_qcat + 8704 * 2, d_qnw, d_knw, d_pos, d_slot, d_kv, d_kv_host, d_kv_cap, d_qout2, d_gout2,
             0, 1, t_len, max_ctx, 9856, 9856,
         ),
     )
     cu.synchronize()
     assert cu.copy_dtoh(d_qout2, t_len * 16 * 256 * 2) == cu.copy_dtoh(d_qout, t_len * 16 * 256 * 2), "QSA strided Q mismatch!"
     assert cu.copy_dtoh(d_gout2, t_len * 16 * 256 * 2) == cu.copy_dtoh(d_gout, t_len * 16 * 256 * 2), "QSA strided gate mismatch!"
+
+    # Verify on-the-fly RoPE at 1M context positions (0, 40959, 131071, 1048575) matches FP64 reference!
+    hi_pos = np.array([0, 40959, 131071, 524287, 1048575], dtype=np.int32)
+    cu.copy_htod(d_pos, hi_pos.tobytes())
+    d_slot0 = cu.alloc(4)
+    cu.copy_htod(d_slot0, struct.pack("<i", 0))
+    launch_pack(
+        cu, "qwen4_qsa", "qsa_qk_norm_rope_cache", (t_len, 18, 1), (256, 1, 1),
+        struct.pack("<QQQQQQQQQQQQIIIIII", d_qg, d_kin, d_vin, d_qnw, d_knw, d_pos, d_slot0, d_kv, d_kv_host, d_kv_cap, d_qout2, d_gout2, 0, 1, t_len, 1048576, 0, 0),
+    )
+    cu.synchronize()
+    got_q_hi = bf16_u16_to_f32(np.frombuffer(cu.copy_dtoh(d_qout2, t_len * 16 * 256 * 2), dtype=np.uint16).reshape(t_len, 16, 256))
+    inv_f64 = np.exp2(-(2.0 * np.arange(32, dtype=np.float64) / 64.0) * np.log2(10000000.0))
+    ang_hi = hi_pos.astype(np.float64)[:, None] * inv_f64[None, :]
+    c_hi = np.cos(ang_hi).astype(np.float32)[:, None, :]
+    s_hi = np.sin(ang_hi).astype(np.float32)[:, None, :]
+    qn_hi = round_bf16(rms_norm_gemma(qg[:, :, :256], qn_w))
+    q_hi_ref = qn_hi.copy()
+    q_hi_ref[..., :32] = qn_hi[..., :32] * c_hi - qn_hi[..., 32:64] * s_hi
+    q_hi_ref[..., 32:64] = qn_hi[..., 32:64] * c_hi + qn_hi[..., :32] * s_hi
+    err_rope_1m = float(np.max(np.abs(got_q_hi - round_bf16(q_hi_ref))))
+    assert err_rope_1m < 1.5e-2, f"1M on-the-fly RoPE Q mismatch: max_err={err_rope_1m}"
+    cu.copy_htod(d_pos, np.arange(t_len, dtype=np.int32).tobytes())
 
     # Pure-NumPy reference
     q_ref = round_bf16(apply_partial_rope(round_bf16(rms_norm_gemma(qg[:, :, :256], qn_w)), np.arange(t_len)))
@@ -839,38 +869,59 @@ def test_gpu_qsa_ops(cu: CudaDriver, rng: np.random.Generator) -> None:
     assert err_dense < 2e-2, f"QSA dense attn mismatch: max_err={err_dense}"
 
     # Part B: Sparse QSA Indexer top-512 radix select at q_pos = 2201 (complete_groups = 550 > 512)
+    # Test BOTH 100% VRAM AND dual-tier VRAM+host spill (live_idx_pages=64 -> groups 256..559 in idx_host!)
     n_groups = 560
     comp_k = round_bf16(rng.normal(0.0, 0.3, size=(n_groups, 128)).astype(np.float32))
     idx_qk = round_bf16(rng.normal(0.0, 0.4, size=(1, 640)).astype(np.float32))
     iq_nw = round_bf16(rng.normal(0.1, 0.1, size=(128,)).astype(np.float32))
-    rec_stride = max_groups * 128 * 2 + 4 * 128 * 2 + 4096
-    d_rec = cu.alloc(2 * rec_stride)
-    cu.copy_htod(d_rec + rec_stride, f32_to_bf16_u16(comp_k).tobytes())
+    idx_page_bytes = 4 * 128 * 2  # num_qsa=1 -> 1024 B/page
+    idx_total_bytes = num_pages * idx_page_bytes
+    d_idx_vram = cu.alloc(idx_total_bytes)
+    d_idx_host = cu.alloc(idx_total_bytes)
+    d_idx_cap = cu.alloc(8)
+    cu.copy_htod(d_idx_vram, f32_to_bf16_u16(comp_k).tobytes())
+    cu.copy_htod(d_idx_cap, struct.pack("<Q", idx_total_bytes))
     d_iqk = cu.alloc(640 * 2)
     d_iqnw = cu.alloc(128 * 2)
-    d_scws = cu.alloc(max_groups * 4)
+    d_scws = cu.alloc(8 * max_groups * 4)
     cu.copy_htod(d_iqk, f32_to_bf16_u16(idx_qk).tobytes())
     cu.copy_htod(d_iqnw, f32_to_bf16_u16(iq_nw).tobytes())
     q_pos_sparse = 2201
     cu.copy_htod(d_pos, struct.pack("<i", q_pos_sparse))
     launch_pack(
         cu, "qwen4_qsa", "qsa_indexer_score_topk", (1, 1, 1), (256, 1, 1),
-        struct.pack("<QQQQQQQQQQQQIIII", d_iqk, d_iqnw, d_cos, d_sin, d_pos, d_slot, d_rec, d_scws, d_tk_g, d_tk_c, rec_stride, 0, 0, max_groups, 1, 0),
+        struct.pack("<QQQQQQQQQQIIIIII", d_iqk, d_iqnw, d_pos, d_slot, d_idx_vram, d_idx_host, d_idx_cap, d_scws, d_tk_g, d_tk_c, 0, 1, max_groups, 1, 0, 0),
     )
     cu.synchronize()
     got_cnt = struct.unpack("<i", cu.copy_dtoh(d_tk_c, 4))[0]
     assert got_cnt == 512
-    got_groups = set(np.frombuffer(cu.copy_dtoh(d_tk_g, 512 * 4), dtype=np.int32).tolist())
+    got_groups_bytes = cu.copy_dtoh(d_tk_g, 512 * 4)
+    got_groups = set(np.frombuffer(got_groups_bytes, dtype=np.int32).tolist())
     got_scores = np.frombuffer(cu.copy_dtoh(d_scws, 550 * 4), dtype=np.float32)
     ref_order = np.argsort(-got_scores, kind="stable")[:512]
     assert got_groups == set(ref_order.tolist()), "QSA indexer radix top-512 mismatch!"
 
+    # Split `comp_k` across VRAM (pages 0..63 = groups 0..255) and host (pages 64..159 = groups 256..559)!
+    live_idx_pages = 64
+    cu.copy_htod(d_idx_vram, bytes(idx_total_bytes))
+    cu.copy_htod(d_idx_host, bytes(idx_total_bytes))
+    cu.copy_htod(d_idx_vram, f32_to_bf16_u16(comp_k[: live_idx_pages * 4]).tobytes())
+    cu.copy_htod(d_idx_host, f32_to_bf16_u16(comp_k[live_idx_pages * 4 :]).tobytes())
+    cu.copy_htod(d_idx_cap, struct.pack("<Q", live_idx_pages * idx_page_bytes))
+    launch_pack(
+        cu, "qwen4_qsa", "qsa_indexer_score_topk", (1, 1, 1), (256, 1, 1),
+        struct.pack("<QQQQQQQQQQIIIIII", d_iqk, d_iqnw, d_pos, d_slot, d_idx_vram, d_idx_host, d_idx_cap, d_scws, d_tk_g, d_tk_c, 0, 1, max_groups, 1, 0, 0),
+    )
+    cu.synchronize()
+    assert cu.copy_dtoh(d_tk_g, 512 * 4) == got_groups_bytes, "Dual-tier idx_cache+idx_host top-512 mismatch!"
+
     # Part C: Split-SM BF16 MMA indexer (`qsa_indexer_score_split` + `qsa_indexer_radix_topk`)
-    # Covers dense fast-exit (cg<=512), tokens=1, tokens=8, and tokens=12 (multi-x grid) + ascending sort!
+    # AND fixed `[8, max_groups]` long-context chunked prefill fallback (`qsa_indexer_score_topk_chunked`)!
+    # Keep dual-tier `live_idx_pages=64` active so split-SM and chunked MMA both test VRAM+host spill!
     n_tok_idx = 12
     idx_qk12 = round_bf16(rng.normal(0.0, 0.4, size=(n_tok_idx, 640)).astype(np.float32))
     d_iqk12 = cu.alloc(idx_qk12.size * 2)
-    d_scws12 = cu.alloc(n_tok_idx * max_groups * 4)
+    d_scws12 = cu.alloc(8 * max_groups * 4)  # Fixed [8, max_groups] matching manifest!
     d_tkg12 = cu.alloc(n_tok_idx * 512 * 4)
     d_tkc12 = cu.alloc(n_tok_idx * 4)
     d_pos12 = cu.alloc(n_tok_idx * 4)
@@ -880,36 +931,55 @@ def test_gpu_qsa_ops(cu: CudaDriver, rng: np.random.Generator) -> None:
         pos_i = np.arange(base_p - tok_i + 1, base_p + 1, dtype=np.int32)
         cu.copy_htod(d_pos12, pos_i.tobytes())
         pack_i = struct.pack(
-            "<QQQQQQQQQQQQIIII",
-            d_iqk12, d_iqnw, d_cos, d_sin, d_pos12, d_slot, d_rec, d_scws12, d_tkg12, d_tkc12,
-            rec_stride, 0, 0, max_groups, tok_i, 0,
+            "<QQQQQQQQQQIIIIII",
+            d_iqk12, d_iqnw, d_pos12, d_slot, d_idx_vram, d_idx_host, d_idx_cap, d_scws12, d_tkg12, d_tkc12,
+            0, 1, max_groups, tok_i, 0, 0,
         )
         grid_s1 = (1, 128, 1) if tok_i <= 8 else ((tok_i + 7) // 8, 8, 1)
         launch_pack(cu, "qwen4_qsa", "qsa_indexer_score_split", grid_s1, (128, 1, 1), pack_i)
         launch_pack(cu, "qwen4_qsa", "qsa_indexer_radix_topk", (tok_i, 1, 1), (512, 1, 1), pack_i)
+        if tok_i >= 9:
+            launch_pack(cu, "qwen4_qsa", "qsa_indexer_score_topk_chunked", (64, 1, 1), (256, 1, 1), pack_i)
         cu.synchronize()
         got_c = np.frombuffer(cu.copy_dtoh(d_tkc12, tok_i * 4), dtype=np.int32)
         if base_p <= 2050:
             assert np.all(got_c == 0), f"dense fast-exit failed: {got_c}"
         else:
             assert np.all(got_c == 512), f"sparse count failed: {got_c}"
-            got_sc = np.frombuffer(cu.copy_dtoh(d_scws12, tok_i * max_groups * 4), dtype=np.float32).reshape(tok_i, max_groups)
             got_g = np.frombuffer(cu.copy_dtoh(d_tkg12, tok_i * 512 * 4), dtype=np.int32).reshape(tok_i, 512)
             for ti in range(tok_i):
                 cg = (int(pos_i[ti]) + 1) // 4
-                ref_g = np.sort(np.argsort(-got_sc[ti, :cg], kind="stable")[:512]).astype(np.int32)
-                assert np.array_equal(got_g[ti], ref_g), f"split-SM indexer top-512 mismatch tok={tok_i} ti={ti}"
-                # Also cross-check scores against pure-NumPy FP64 reference!
                 q_h = idx_qk12[ti, :512].reshape(4, 128)
                 q_n = round_bf16(rms_norm_gemma(q_h, iq_nw))
                 q_r = round_bf16(apply_partial_rope(q_n[None, :, :], np.array([pos_i[ti]]))[0])
                 dots = comp_k[:cg].astype(np.float64) @ q_r.astype(np.float64).T
                 ref_sc = (np.sum(np.maximum(dots, 0.0), axis=-1) / np.sqrt(128.0)).astype(np.float32)
-                assert float(np.max(np.abs(got_sc[ti, :cg] - ref_sc))) < 1e-3, "split-SM indexer score drift vs FP64"
+                ref_g = np.sort(np.argsort(-ref_sc, kind="stable")[:512]).astype(np.int32)
+                if tok_i <= 8:
+                    got_sc = np.frombuffer(cu.copy_dtoh(d_scws12, tok_i * max_groups * 4), dtype=np.float32).reshape(tok_i, max_groups)
+                    assert float(np.max(np.abs(got_sc[ti, :cg] - ref_sc))) < 1e-3, "split-SM indexer score drift vs FP64"
+                    ref_g_exact = np.sort(np.argsort(-got_sc[ti, :cg], kind="stable")[:512]).astype(np.int32)
+                    assert np.array_equal(got_g[ti], ref_g_exact), f"split-SM indexer top-512 mismatch tok={tok_i} ti={ti}"
+                else:
+                    # tok_i=12 with max_groups=640 (12*556 > 8*640) exercises `qsa_indexer_score_topk_chunked`!
+                    # Cross-check BIT-EXACT against single-token `qsa_indexer_score_split` + `qsa_indexer_radix_topk`!
+                    d_tkg1 = cu.alloc(512 * 4)
+                    d_tkc1 = cu.alloc(4)
+                    cu.copy_htod(d_pos, np.array([pos_i[ti]], dtype=np.int32).tobytes())
+                    pack_1 = struct.pack(
+                        "<QQQQQQQQQQIIIIII",
+                        d_iqk12 + ti * 640 * 2, d_iqnw, d_pos, d_slot, d_idx_vram, d_idx_host, d_idx_cap,
+                        d_scws, d_tkg1, d_tkc1, 0, 1, max_groups, 1, 0, 0,
+                    )
+                    launch_pack(cu, "qwen4_qsa", "qsa_indexer_score_split", (1, 128, 1), (128, 1, 1), pack_1)
+                    launch_pack(cu, "qwen4_qsa", "qsa_indexer_radix_topk", (1, 1, 1), (512, 1, 1), pack_1)
+                    cu.synchronize()
+                    ref_1 = np.frombuffer(cu.copy_dtoh(d_tkg1, 512 * 4), dtype=np.int32)
+                    assert np.array_equal(got_g[ti], ref_1), f"chunked long-ctx prefill indexer not bit-exact at ti={ti}!"
 
     # Part D: GQA 8:1 BF16 MMA attention (`qsa_sparse_gqa_attn_mma` + `qsa_sparse_gqa_reduce_gate` +
-    # `qsa_sparse_gqa_prefill_mma`): dense pos=0..4, split_k=1/8/32, sparse union & chunk invariance (8 vs 4+4),
-    # and null-slot immutability!
+    # `qsa_sparse_gqa_prefill_mma`): dense pos=0..4, split_k=1/8/32, sparse union, dual-tier KV spill,
+    # and bit-exact chunk invariance (8 vs 4+4)!
     d_pacc = cu.alloc(64 * 16 * 256 * 4)
     d_pml = cu.alloc(64 * 16 * 2 * 4)
     d_aout_mma = cu.alloc(t_len * 16 * 256 * 2)
@@ -917,8 +987,8 @@ def test_gpu_qsa_ops(cu: CudaDriver, rng: np.random.Generator) -> None:
     cu.copy_htod(d_tk_c, np.zeros(t_len, dtype=np.int32).tobytes())
     for sk in (1, 8):
         pack_m = struct.pack(
-            "<QQQQQQQQQQIIII",
-            d_qout, d_gout, d_kv, d_pos, d_slot, d_tk_g, d_tk_c, d_aout_mma, d_pacc, d_pml,
+            "<QQQQQQQQQQQQIIII",
+            d_qout, d_gout, d_kv, d_kv_host, d_kv_cap, d_pos, d_slot, d_tk_g, d_tk_c, d_aout_mma, d_pacc, d_pml,
             0, 1, t_len, max_ctx,
         )
         launch_pack(cu, "qwen4_qsa", "qsa_sparse_gqa_attn_mma", (t_len, 2, sk), (128, 1, 1), pack_m)
@@ -935,8 +1005,8 @@ def test_gpu_qsa_ops(cu: CudaDriver, rng: np.random.Generator) -> None:
     # Verify decode split_k=32 on token 4 (pos=4)
     cu.copy_htod(d_pos, np.array([4], dtype=np.int32).tobytes())
     pack_d1 = struct.pack(
-        "<QQQQQQQQQQIIII",
-        d_qout + 4 * 16 * 256 * 2, d_gout + 4 * 16 * 256 * 2, d_kv, d_pos, d_slot, d_tk_g, d_tk_c, d_aout_mma, d_pacc, d_pml,
+        "<QQQQQQQQQQQQIIII",
+        d_qout + 4 * 16 * 256 * 2, d_gout + 4 * 16 * 256 * 2, d_kv, d_kv_host, d_kv_cap, d_pos, d_slot, d_tk_g, d_tk_c, d_aout_mma, d_pacc, d_pml,
         0, 1, 1, max_ctx,
     )
     launch_pack(cu, "qwen4_qsa", "qsa_sparse_gqa_attn_mma", (1, 2, 32), (128, 1, 1), pack_d1)
@@ -949,15 +1019,17 @@ def test_gpu_qsa_ops(cu: CudaDriver, rng: np.random.Generator) -> None:
     assert float(np.max(np.abs(got_d1 - ref_attn[4]))) < 2e-2, "QSA MMA decode split_k=32 mismatch"
 
     # Verify 4-token shared-KV prefill kernel on dense + mixed dense/sparse + sparse union (tokens=10)
+    # AND dual-tier VRAM+host KV spill (`live_kv_pages=64`, spilling pages 64..159 to `kv_host`)
     # AND bit-exact chunk invariance (tokens=8 vs 4+4 under split_k=8)!
     t_pf = 10
-    kv_pf = f32_to_bf16_u16(rng.normal(0.0, 0.3, size=(max_ctx // 16, 2, 16, 2, 256)).astype(np.float32))
+    kv_pf = f32_to_bf16_u16(rng.normal(0.0, 0.3, size=(num_pages, 2, 16, 2, 256)).astype(np.float32))
     q_pf = f32_to_bf16_u16(rng.normal(0.0, 0.5, size=(t_pf, 16, 256)).astype(np.float32))
     g_pf = f32_to_bf16_u16(rng.normal(0.0, 0.5, size=(t_pf, 16, 256)).astype(np.float32))
     cu.copy_htod(d_kv, kv_pf.tobytes())
+    cu.copy_htod(d_kv_cap, struct.pack("<Q", kv_bytes))
     d_qpf = cu.alloc(q_pf.nbytes); cu.copy_htod(d_qpf, q_pf.tobytes())
     d_gpf = cu.alloc(g_pf.nbytes); cu.copy_htod(d_gpf, g_pf.tobytes())
-    d_opf1 = cu.alloc(q_pf.nbytes); d_opf2 = cu.alloc(q_pf.nbytes)
+    d_opf1 = cu.alloc(q_pf.nbytes); d_opf2 = cu.alloc(q_pf.nbytes); d_opf3 = cu.alloc(q_pf.nbytes)
     pos_mix = np.arange(2046, 2046 + t_pf, dtype=np.int32)
     cnt_mix = np.array([0 if (int(p) + 1) // 4 <= 512 else 512 for p in pos_mix], dtype=np.int32)
     grp_mix = np.array([np.sort(rng.choice(513, 512, replace=False)) for _ in range(t_pf)], dtype=np.int32)
@@ -966,22 +1038,44 @@ def test_gpu_qsa_ops(cu: CudaDriver, rng: np.random.Generator) -> None:
     cu.copy_htod(d_tkg12, grp_mix.tobytes())
     launch_pack(
         cu, "qwen4_qsa", "qsa_sparse_gqa_attn_and_gate", (t_pf, 16, 1), (256, 1, 1),
-        struct.pack("<QQQQQQQQIIII", d_qpf, d_gpf, d_kv, d_pos12, d_slot, d_tkg12, d_tkc12, d_opf1, 0, 1, t_pf, max_ctx),
+        struct.pack("<QQQQQQQQQQIIII", d_qpf, d_gpf, d_kv, d_kv_host, d_kv_cap, d_pos12, d_slot, d_tkg12, d_tkc12, d_opf1, 0, 1, t_pf, max_ctx),
     )
     launch_pack(
         cu, "qwen4_qsa", "qsa_sparse_gqa_prefill_mma", ((t_pf + 3) // 4, 2, 1), (128, 1, 1),
-        struct.pack("<QQQQQQQQQQIIII", d_qpf, d_gpf, d_kv, d_pos12, d_slot, d_tkg12, d_tkc12, d_opf2, d_pacc, d_pml, 0, 1, t_pf, max_ctx),
+        struct.pack("<QQQQQQQQQQQQIIII", d_qpf, d_gpf, d_kv, d_kv_host, d_kv_cap, d_pos12, d_slot, d_tkg12, d_tkc12, d_opf2, d_pacc, d_pml, 0, 1, t_pf, max_ctx),
     )
     cu.synchronize()
-    o_ref_pf = bf16_u16_to_f32(np.frombuffer(cu.copy_dtoh(d_opf1, q_pf.nbytes), dtype=np.uint16))
-    o_got_pf = bf16_u16_to_f32(np.frombuffer(cu.copy_dtoh(d_opf2, q_pf.nbytes), dtype=np.uint16))
+    o_ref_pf_bytes = cu.copy_dtoh(d_opf1, q_pf.nbytes)
+    o_got_pf_bytes = cu.copy_dtoh(d_opf2, q_pf.nbytes)
+    o_ref_pf = bf16_u16_to_f32(np.frombuffer(o_ref_pf_bytes, dtype=np.uint16))
+    o_got_pf = bf16_u16_to_f32(np.frombuffer(o_got_pf_bytes, dtype=np.uint16))
     cos_pf = float(np.dot(o_ref_pf, o_got_pf) / (np.linalg.norm(o_ref_pf) * np.linalg.norm(o_got_pf) + 1e-12))
     assert cos_pf > 0.9999 and float(np.max(np.abs(o_ref_pf - o_got_pf))) < 2e-2, f"QSA prefill MMA mismatch cos={cos_pf}"
 
-    # Bit-exact chunk invariance: tokens=8 vs 4+4 under split_k=8
+    # Now split KV across VRAM (pages 0..63) + host (pages 64..159) and assert BIT-EXACT match on BOTH kernels!
+    live_kv_pages = 64
+    cu.copy_htod(d_kv, bytes(kv_bytes))
+    cu.copy_htod(d_kv_host, bytes(kv_bytes))
+    cu.copy_htod(d_kv, kv_pf[:live_kv_pages].tobytes())
+    cu.copy_htod(d_kv_host, kv_pf[live_kv_pages:].tobytes())
+    cu.copy_htod(d_kv_cap, struct.pack("<Q", live_kv_pages * kv_page_bytes))
+    launch_pack(
+        cu, "qwen4_qsa", "qsa_sparse_gqa_attn_and_gate", (t_pf, 16, 1), (256, 1, 1),
+        struct.pack("<QQQQQQQQQQIIII", d_qpf, d_gpf, d_kv, d_kv_host, d_kv_cap, d_pos12, d_slot, d_tkg12, d_tkc12, d_opf3, 0, 1, t_pf, max_ctx),
+    )
+    cu.synchronize()
+    assert cu.copy_dtoh(d_opf3, q_pf.nbytes) == o_ref_pf_bytes, "Dual-tier KV spill mismatch on attn_and_gate!"
+    launch_pack(
+        cu, "qwen4_qsa", "qsa_sparse_gqa_prefill_mma", ((t_pf + 3) // 4, 2, 1), (128, 1, 1),
+        struct.pack("<QQQQQQQQQQQQIIII", d_qpf, d_gpf, d_kv, d_kv_host, d_kv_cap, d_pos12, d_slot, d_tkg12, d_tkc12, d_opf3, d_pacc, d_pml, 0, 1, t_pf, max_ctx),
+    )
+    cu.synchronize()
+    assert cu.copy_dtoh(d_opf3, q_pf.nbytes) == o_got_pf_bytes, "Dual-tier KV spill mismatch on prefill_mma!"
+
+    # Bit-exact chunk invariance under dual-tier KV spill: tokens=8 vs 4+4 under split_k=8!
     pack_8 = struct.pack(
-        "<QQQQQQQQQQIIII",
-        d_qpf, d_gpf, d_kv, d_pos12, d_slot, d_tkg12, d_tkc12, d_opf1, d_pacc, d_pml, 0, 1, 8, max_ctx,
+        "<QQQQQQQQQQQQIIII",
+        d_qpf, d_gpf, d_kv, d_kv_host, d_kv_cap, d_pos12, d_slot, d_tkg12, d_tkc12, d_opf1, d_pacc, d_pml, 0, 1, 8, max_ctx,
     )
     launch_pack(cu, "qwen4_qsa", "qsa_sparse_gqa_attn_mma", (8, 2, 8), (128, 1, 1), pack_8)
     launch_pack(
@@ -993,8 +1087,8 @@ def test_gpu_qsa_ops(cu: CudaDriver, rng: np.random.Generator) -> None:
     chunks_4 = []
     for off_t in (0, 4):
         pack_4 = struct.pack(
-            "<QQQQQQQQQQIIII",
-            d_qpf + off_t * 16 * 256 * 2, d_gpf + off_t * 16 * 256 * 2, d_kv,
+            "<QQQQQQQQQQQQIIII",
+            d_qpf + off_t * 16 * 256 * 2, d_gpf + off_t * 16 * 256 * 2, d_kv, d_kv_host, d_kv_cap,
             d_pos12 + off_t * 4, d_slot, d_tkg12 + off_t * 512 * 4, d_tkc12 + off_t * 4,
             d_opf2, d_pacc, d_pml, 0, 1, 4, max_ctx,
         )
@@ -1006,7 +1100,85 @@ def test_gpu_qsa_ops(cu: CudaDriver, rng: np.random.Generator) -> None:
         cu.synchronize()
         chunks_4.append(cu.copy_dtoh(d_opf2, 4 * 16 * 256 * 2))
     assert b"".join(chunks_4) == out_8_bytes, "QSA MMA chunk invariance (8 vs 4+4) failed!"
-    print(f"L0 GPU qwen4_qsa (QK-norm/RoPE/KV + split-SM MMA idx + GQA MMA split-K/prefill): PASS (max_err={err_dense:.2e}, cos_pf={cos_pf:.6f})")
+
+    # Part E: FP8 E4M3FN KV cache (`qsa_qk_norm_rope_cache_fp8`, `qsa_sparse_gqa_attn_mma_fp8`,
+    # `qsa_sparse_gqa_prefill_mma_fp8`) accuracy vs FP64 reference + dual-tier VRAM/host spill parity!
+    fp8_page_bytes = 2 * (16 * 2 * 256 + 16 * 2 * 8 * 2)  # 17,408 B for 1 QSA layer
+    d_kv_fp8 = cu.alloc(2 * fp8_page_bytes)
+    d_kv_fp8_host = cu.alloc(2 * fp8_page_bytes)
+    d_kv_fp8_cap = cu.alloc(8)
+    cu.copy_htod(d_kv_fp8, bytes(2 * fp8_page_bytes))
+    cu.copy_htod(d_kv_fp8_host, bytes(2 * fp8_page_bytes))
+    cu.copy_htod(d_kv_fp8_cap, struct.pack("<Q", 2 * fp8_page_bytes))
+    d_qout_fp8 = cu.alloc(t_len * 16 * 256 * 2)
+    d_gout_fp8 = cu.alloc(t_len * 16 * 256 * 2)
+    d_aout_fp8 = cu.alloc(t_len * 16 * 256 * 2)
+    cu.copy_htod(d_pos, np.arange(t_len, dtype=np.int32).tobytes())
+    cu.copy_htod(d_tk_c, np.zeros(t_len, dtype=np.int32).tobytes())
+    launch_pack(
+        cu, "qwen4_qsa", "qsa_qk_norm_rope_cache_fp8", (t_len, 18, 1), (256, 1, 1),
+        struct.pack(
+            "<QQQQQQQQQQQQIIIIII",
+            d_qg, d_kin, d_vin, d_qnw, d_knw, d_pos, d_slot, d_kv_fp8, d_kv_fp8_host, d_kv_fp8_cap,
+            d_qout_fp8, d_gout_fp8, 0, 1, t_len, max_ctx, 0, 0,
+        ),
+    )
+    for sk in (1, 8):
+        launch_pack(
+            cu, "qwen4_qsa", "qsa_sparse_gqa_attn_mma_fp8", (t_len, 2, sk), (128, 1, 1),
+            struct.pack(
+                "<QQQQQQQQQQQQIIII",
+                d_qout_fp8, d_gout_fp8, d_kv_fp8, d_kv_fp8_host, d_kv_fp8_cap, d_pos, d_slot, d_tk_g, d_tk_c,
+                d_aout_fp8, d_pacc, d_pml, 0, 1, t_len, max_ctx,
+            ),
+        )
+        if sk > 1:
+            launch_pack(
+                cu, "qwen4_qsa", "qsa_sparse_gqa_reduce_gate", (t_len, 16, 1), (256, 1, 1),
+                struct.pack("<QQQQII", d_pacc, d_pml, d_gout_fp8, d_aout_fp8, t_len, sk),
+            )
+        cu.synchronize()
+        got_fp8 = bf16_u16_to_f32(np.frombuffer(cu.copy_dtoh(d_aout_fp8, t_len * 16 * 256 * 2), dtype=np.uint16).reshape(t_len, 16, 256))
+        cos_fp8 = float(np.dot(got_fp8.ravel(), ref_attn.ravel()) / (np.linalg.norm(got_fp8) * np.linalg.norm(ref_attn) + 1e-12))
+        assert cos_fp8 > 0.998, f"FP8 KV MMA (sk={sk}) cosine too low: {cos_fp8}"
+
+    launch_pack(
+        cu, "qwen4_qsa", "qsa_sparse_gqa_prefill_mma_fp8", ((t_len + 3) // 4, 2, 1), (128, 1, 1),
+        struct.pack(
+            "<QQQQQQQQQQQQIIII",
+            d_qout_fp8, d_gout_fp8, d_kv_fp8, d_kv_fp8_host, d_kv_fp8_cap, d_pos, d_slot, d_tk_g, d_tk_c,
+            d_aout_fp8, d_pacc, d_pml, 0, 1, t_len, max_ctx,
+        ),
+    )
+    cu.synchronize()
+    fp8_pf_vram_bytes = cu.copy_dtoh(d_aout_fp8, t_len * 16 * 256 * 2)
+    got_fp8_pf = bf16_u16_to_f32(np.frombuffer(fp8_pf_vram_bytes, dtype=np.uint16).reshape(t_len, 16, 256))
+    cos_fp8_pf = float(np.dot(got_fp8_pf.ravel(), ref_attn.ravel()) / (np.linalg.norm(got_fp8_pf) * np.linalg.norm(ref_attn) + 1e-12))
+    assert cos_fp8_pf > 0.998, f"FP8 KV prefill MMA cosine too low: {cos_fp8_pf}"
+
+    cu.copy_htod(d_kv_fp8, bytes(2 * fp8_page_bytes))
+    cu.copy_htod(d_kv_fp8_host, bytes(2 * fp8_page_bytes))
+    cu.copy_htod(d_kv_fp8_cap, struct.pack("<Q", 0))  # 0 VRAM pages -> force 100% host spill!
+    launch_pack(
+        cu, "qwen4_qsa", "qsa_qk_norm_rope_cache_fp8", (t_len, 18, 1), (256, 1, 1),
+        struct.pack(
+            "<QQQQQQQQQQQQIIIIII",
+            d_qg, d_kin, d_vin, d_qnw, d_knw, d_pos, d_slot, d_kv_fp8, d_kv_fp8_host, d_kv_fp8_cap,
+            d_qout_fp8, d_gout_fp8, 0, 1, t_len, max_ctx, 0, 0,
+        ),
+    )
+    launch_pack(
+        cu, "qwen4_qsa", "qsa_sparse_gqa_prefill_mma_fp8", ((t_len + 3) // 4, 2, 1), (128, 1, 1),
+        struct.pack(
+            "<QQQQQQQQQQQQIIII",
+            d_qout_fp8, d_gout_fp8, d_kv_fp8, d_kv_fp8_host, d_kv_fp8_cap, d_pos, d_slot, d_tk_g, d_tk_c,
+            d_aout_fp8, d_pacc, d_pml, 0, 1, t_len, max_ctx,
+        ),
+    )
+    cu.synchronize()
+    assert cu.copy_dtoh(d_aout_fp8, t_len * 16 * 256 * 2) == fp8_pf_vram_bytes, "FP8 KV dual-tier spill not bit-exact!"
+
+    print(f"L0 GPU qwen4_qsa (1M on-the-fly RoPE + dual-tier KV/idx spill + chunked MMA idx + GQA MMA + FP8 KV): PASS (max_err={err_dense:.2e}, cos_pf={cos_pf:.6f}, cos_fp8={cos_fp8_pf:.6f})")
 
 
 def test_gpu_moe_and_cpu_parity(cu: CudaDriver, kernels_dir: Path, rng: np.random.Generator) -> None:
@@ -1070,9 +1242,9 @@ def test_gpu_moe_and_cpu_parity(cu: CudaDriver, kernels_dir: Path, rng: np.rando
     d_owner = cu.alloc(max_slots * 4)
     d_e2s = cu.alloc(NUM_EXPERTS * 4)
     d_ts = cu.alloc(max_slots * 8)
-    d_clk = cu.alloc(8)
-    d_gplan = cu.alloc(32832)
-    d_cplan = cu.alloc(30784)
+    d_clk = cu.alloc(16)
+    d_gplan = cu.alloc(GPU_PLAN_BYTES)
+    d_cplan = cu.alloc(CPU_PLAN_BYTES)
     d_iox = cu.alloc(tokens * HIDDEN * 2)
     d_cdone = cu.alloc(8)
     d_cready = cu.alloc(8)
@@ -1170,7 +1342,7 @@ def test_gpu_moe_and_cpu_parity(cu: CudaDriver, kernels_dir: Path, rng: np.rando
         ),
     )
     cu.synchronize()
-    cplan_bytes = cu.copy_dtoh(d_cplan, 30784)
+    cplan_bytes = cu.copy_dtoh(d_cplan, CPU_PLAN_BYTES)
     watch_v = struct.unpack("<Q", cu.copy_dtoh(d_cready, 8))[0]
     assert watch_v == ((1 << 32) | tokens)
 
@@ -1307,15 +1479,15 @@ def test_gpu_fused_gemm_and_moe_ops(cu: CudaDriver, rng: np.random.Generator) ->
     d_own1 = cu.alloc(max_slots * 4)
     d_e2s1 = cu.alloc(NUM_EXPERTS * 4)
     d_ts1 = cu.alloc(max_slots * 8)
-    d_clk1 = cu.alloc(8)
-    d_gp1 = cu.alloc(36928)
-    d_cp1 = cu.alloc(30784)
+    d_clk1 = cu.alloc(16)
+    d_gp1 = cu.alloc(GPU_PLAN_BYTES)
+    d_cp1 = cu.alloc(CPU_PLAN_BYTES)
     d_own2 = cu.alloc(max_slots * 4)
     d_e2s2 = cu.alloc(NUM_EXPERTS * 4)
     d_ts2 = cu.alloc(max_slots * 8)
-    d_clk2 = cu.alloc(8)
-    d_gp2 = cu.alloc(36928)
-    d_cp2 = cu.alloc(30784)
+    d_clk2 = cu.alloc(16)
+    d_gp2 = cu.alloc(GPU_PLAN_BYTES)
+    d_cp2 = cu.alloc(CPU_PLAN_BYTES)
     d_iox = cu.alloc(tokens * HIDDEN * 2)
     d_cd1 = cu.alloc(8)
     d_cr1 = cu.alloc(8)
@@ -1338,10 +1510,10 @@ def test_gpu_fused_gemm_and_moe_ops(cu: CudaDriver, rng: np.random.Generator) ->
             struct.pack("<QQQQQQQQQQQQQQQIIII", d_xrt, d_rlog, 0, d_cap, d_pol, d_own2, d_e2s2, d_ts2, d_clk2, d_gp2, d_cp2, d_iox, d_cd2, d_cr2, d_dp, 0, tokens, max_slots, 0),
         )
         cu.synchronize()
-        assert cu.copy_dtoh(d_gp1, 36928) == cu.copy_dtoh(d_gp2, 36928), f"gpu_plan mismatch (cap={cap_val})"
+        assert cu.copy_dtoh(d_gp1, GPU_PLAN_BYTES) == cu.copy_dtoh(d_gp2, GPU_PLAN_BYTES), f"gpu_plan mismatch (cap={cap_val})"
         assert cu.copy_dtoh(d_cd1, 8) == cu.copy_dtoh(d_cd2, 8), f"cpu_done mismatch (cap={cap_val})"
         if cap_val == 0:
-            assert cu.copy_dtoh(d_cp1, 30784) == cu.copy_dtoh(d_cp2, 30784), "cpu_plan mismatch"
+            assert cu.copy_dtoh(d_cp1, CPU_PLAN_BYTES) == cu.copy_dtoh(d_cp2, CPU_PLAN_BYTES), "cpu_plan mismatch"
 
     # 4. moe_combine_shared_hc BIT-EXACT parity with moe_combine_shared + hc_combine
     sh_out = round_bf16(rng.normal(0.0, 0.3, size=(tokens, HIDDEN)).astype(np.float32))

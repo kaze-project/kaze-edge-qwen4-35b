@@ -33,6 +33,53 @@ constexpr uint32_t kQsaIdxDim = 128u;
 constexpr uint32_t kQsaRopeDim = 64u;
 constexpr uint32_t kQsaRopeHalf = 32u;
 constexpr uint32_t kQsaCompressRatio = 4u;
+constexpr uint32_t kQsaPageTokens = 16u;
+
+// Exact IEEE-754 FP64 inverse frequencies `10000000^(-2*i/rope_dim)` (0 exp2 ops).
+__constant__ double kDflashInvFreq[kDflashRopeHalf] = {
+    0x1.0000000000000p+0,  0x1.8e02ca0bdbf3ap-1,  0x1.3566562253c7ep-1,  0x1.e10878e71fb73p-2,  0x1.75f034d79e965p-2,
+    0x1.22afc2943f44dp-2,  0x1.c3f06b4e265cfp-3,  0x1.5f5259b27d46dp-3,  0x1.111aedafb9a9dp-3,  0x1.a89ad748f4606p-4,
+    0x1.4a12ad8379eb8p-4,  0x1.00965134e4f13p-4,  0x1.8eec7def5d56ep-5,  0x1.361c023e1aa21p-5,  0x1.e222ec75094e1p-6,
+    0x1.76cbc634d8da6p-6,  0x1.235a71c5ee5ccp-6,  0x1.c4f9c989791cep-7,  0x1.6020a364b1287p-7,  0x1.11bb4a18f18abp-7,
+    0x1.a99428b3d26b3p-8,  0x1.4ad47d2940d66p-8,  0x1.012cfaad0da14p-8,  0x1.8fd6bb0c683c6p-9,  0x1.36d219065ac0ep-9,
+    0x1.e33e05dc40f85p-10, 0x1.77a7d87ee61b5p-10, 0x1.2405853069441p-10, 0x1.c603c39630444p-11, 0x1.60ef66378364ep-11,
+    0x1.125c04ab2d71fp-11, 0x1.aa8e0c837b5aap-12, 0x1.4b96be9c2da2dp-12, 0x1.01c3fc9c4d794p-12, 0x1.90c181b38fe26p-13,
+    0x1.37889ab9b70a2p-13, 0x1.e459c57e28a4dp-14, 0x1.78846c017a01cp-14, 0x1.24b0fd0e890d3p-14, 0x1.c70e59cfc9f1ep-15,
+    0x1.61bea2721385fp-15, 0x1.12fd1d9db7462p-15, 0x1.ab88830de4ad7p-16, 0x1.4c59721f129e6p-16, 0x1.025b57369650ep-16,
+    0x1.91acd23596d6cp-17, 0x1.383f8796f72adp-17, 0x1.e5762bbc5b720p-18, 0x1.7961810874aa5p-18, 0x1.255cd99b49584p-18,
+    0x1.c8198c91f9fd6p-19, 0x1.628e585baad81p-19, 0x1.139e9527f9655p-19, 0x1.ac838ca9365c7p-20, 0x1.4d1c97f4e952bp-20,
+    0x1.02f30aaff87f6p-20, 0x1.9298ace36f12ap-21, 0x1.38f6dfdd07ac5p-21, 0x1.e69338f8adcd1p-22, 0x1.7a3f17dfe2be8p-22,
+    0x1.26091b11c8665p-22, 0x1.c9255c38aa148p-23, 0x1.635e883bbc818p-23, 0x1.14406b817eb5fp-23,
+};
+
+// Fast 0-spill on-the-fly RoPE: exact FP64 Cody-Waite quadrant reduction (4 FP64 ops, 0 exp2) + FP32 degree-7/8 Taylor
+// (<3e-7 err at 1M). Note: `kQsaInvFreq[i] == kDflashInvFreq[2*i]` identically since `2*i/64 == 2*(2*i)/128`!
+__device__ __forceinline__ void rope_cos_sin_f64(uint32_t pos, uint32_t pair_idx, uint32_t rope_dim, float& c_out,
+                                                 float& s_out) {
+    uint32_t tbl_idx = (rope_dim == kQsaRopeDim) ? (pair_idx << 1u) : pair_idx;
+    double angle = static_cast<double>(pos) * kDflashInvFreq[tbl_idx];
+
+    constexpr double kInvHalfPi = 0.63661977236758134307553505349006;
+    constexpr double kHalfPiHi = 1.57079632679489655799898173427209;
+    constexpr double kHalfPiLo = 6.12323399573676603586882014729198e-17;
+    double qd = rint(angle * kInvHalfPi);
+    int64_t q = static_cast<int64_t>(qd);
+    float r = static_cast<float>(fma(-qd, kHalfPiLo, fma(-qd, kHalfPiHi, angle)));
+    float r2 = r * r;
+
+    float s = fmaf(r2, -1.98412698e-4f, 8.33333377e-3f);
+    s = fmaf(r2, s, -1.66666672e-1f);
+    s = fmaf(r * r2, s, r);
+
+    float c = fmaf(r2, 2.48015876e-5f, -1.38888892e-3f);
+    c = fmaf(r2, c, 4.16666679e-2f);
+    c = fmaf(r2, c, -0.5f);
+    c = fmaf(r2, c, 1.0f);
+
+    uint32_t quad = static_cast<uint32_t>(q) & 3u;
+    c_out = (quad == 0u) ? c : ((quad == 1u) ? -s : ((quad == 2u) ? -c : s));
+    s_out = (quad == 0u) ? s : ((quad == 1u) ? c : ((quad == 2u) ? -s : -c));
+}
 
 __device__ __forceinline__ float2 u32_to_bf16x2_f32(uint32_t u) {
     __nv_bfloat162 b2;
@@ -221,14 +268,12 @@ __device__ __forceinline__ uint64_t draft_kv_offset(uint32_t layer, uint32_t is_
 
 extern "C" {
 
-// Packed launch struct for `dflash_block_qk_norm_rope` (88 B).
+// Packed launch struct for `dflash_block_qk_norm_rope` (72 B).
 struct DflashQkNormArgs {
     const __nv_bfloat16* q_in;     // [8, q_stride] (default 2048 = 16*128)
     const __nv_bfloat16* k_in;     // [8, k_stride] (default 256 = 2*128)
     const __nv_bfloat16* q_norm_w; // [128] (standard `w` RMSNorm, use_gemma_norm=false)
     const __nv_bfloat16* k_norm_w; // [128]
-    const float* rope_cos;         // [max_context, 64]
-    const float* rope_sin;         // [max_context, 64]
     const int32_t* position;       // [8]
     __nv_bfloat16* q_out;          // [8, 16, 128]
     __nv_bfloat16* k_out;          // [8, 2, 128]
@@ -237,7 +282,7 @@ struct DflashQkNormArgs {
     uint32_t q_stride; // 0 => 2048; 2560 => fused df_qkv
     uint32_t k_stride; // 0 => 256; 2560 => fused df_qkv
 };
-static_assert(sizeof(DflashQkNormArgs) == 88u, "DflashQkNormArgs size mismatch");
+static_assert(sizeof(DflashQkNormArgs) == 72u, "DflashQkNormArgs size mismatch");
 
 // Packed launch struct for `dflash_sliding_gqa_attn` (88 B).
 struct DflashAttnArgs {
@@ -277,13 +322,11 @@ struct DflashAttnGqa8Args {
 };
 static_assert(sizeof(DflashAttnGqa8Args) == 104u, "DflashAttnGqa8Args size mismatch");
 
-// Packed launch struct for `dflash_ctx_kv_store` (104 B).
+// Packed launch struct for `dflash_ctx_kv_store` (88 B).
 struct DflashCtxKvArgs {
     const __nv_bfloat16* k_in;     // [max_rows, kv_stride] (default 256 = 2*128)
     const __nv_bfloat16* v_in;     // [max_rows, kv_stride] (default 256 = 2*128)
     const __nv_bfloat16* k_norm_w; // [128]
-    const float* rope_cos;         // [max_context, 64]
-    const float* rope_sin;         // [max_context, 64]
     const int32_t* position;       // [max_rows]
     const int32_t* slot;           // [1]
     const int32_t* limit_ptr;      // optional [1] device count (`accepted_count`); nullptr => use `static_tokens`
@@ -295,7 +338,7 @@ struct DflashCtxKvArgs {
     uint32_t max_context;
     uint32_t kv_stride; // 0 => 256; 512 => fused df_ctx_kv
 };
-static_assert(sizeof(DflashCtxKvArgs) == 104u, "DflashCtxKvArgs size mismatch");
+static_assert(sizeof(DflashCtxKvArgs) == 88u, "DflashCtxKvArgs size mismatch");
 
 // Packed launch struct for `dflash_selector_walk` (64 B).
 struct DflashSelectArgs {
@@ -360,14 +403,14 @@ static_assert(sizeof(DflashCommitGdnSsmArgs) == 96u, "DflashCommitGdnSsmArgs siz
 struct DflashCommitQsaArgs {
     const __nv_bfloat16* idx_qk_all; // [num_qsa_layers, 8, 640]
     const __nv_bfloat16* k_norm_all; // [num_qsa_layers, 128]
-    const float* rope_cos;           // [max_context, 32]
-    const float* rope_sin;           // [max_context, 32]
     const int32_t* position;         // [8]
     const int32_t* slot;             // [1]
     const int32_t* accepted_count;   // [1]
-    uint8_t* rec_state;              // per_seq state base
+    uint8_t* rec_state;              // per_seq state base (for tail_k only)
+    __nv_bfloat16* idx_cache;        // paged_tokens idx_cache vram_vmm base
+    __nv_bfloat16* idx_host;         // paged_tokens idx_host ram_pool base
+    const uint64_t* idx_cap;         // [1] live idx_cache VRAM bytes
     uint64_t rec_slot_stride;
-    uint64_t off_qsa_idx;
     uint64_t off_qsa_tail;
     uint32_t num_qsa_layers;
     uint32_t max_comp_groups;
@@ -540,6 +583,8 @@ __global__ void dflash_grouped_conv(__nv_bfloat16* __restrict__ x, const __nv_bf
 // Grid: (8, 18, 1), Block: (128, 1, 1).
 __global__ void dflash_block_qk_norm_rope(DflashQkNormArgs a) {
     __shared__ float smem[128];
+    __shared__ float s_cos[kDflashRopeHalf];
+    __shared__ float s_sin[kDflashRopeHalf];
     __shared__ float red[4];
     uint32_t t = blockIdx.x;
     uint32_t h_blk = blockIdx.y;
@@ -554,6 +599,13 @@ __global__ void dflash_block_qk_norm_rope(DflashQkNormArgs a) {
     }
     if (static_cast<uint32_t>(p) >= a.max_context) {
         p = static_cast<int32_t>(a.max_context - 1u);
+    }
+
+    if (d < kDflashRopeHalf) {
+        float c, s;
+        rope_cos_sin_f64(static_cast<uint32_t>(p), d, kDflashHeadDim, c, s);
+        s_cos[d] = c;
+        s_sin[d] = s;
     }
 
     const bool is_q = (h_blk < kDflashQHeads);
@@ -571,17 +623,10 @@ __global__ void dflash_block_qk_norm_rope(DflashQkNormArgs a) {
     smem[d] = vn;
     __syncthreads();
 
-    float out_v;
-    if (d < kDflashRopeHalf) {
-        float c = a.rope_cos[static_cast<uint64_t>(p) * kDflashRopeHalf + d];
-        float s = a.rope_sin[static_cast<uint64_t>(p) * kDflashRopeHalf + d];
-        out_v = vn * c - smem[d + kDflashRopeHalf] * s;
-    } else {
-        uint32_t idx = d - kDflashRopeHalf;
-        float c = a.rope_cos[static_cast<uint64_t>(p) * kDflashRopeHalf + idx];
-        float s = a.rope_sin[static_cast<uint64_t>(p) * kDflashRopeHalf + idx];
-        out_v = vn * c + smem[idx] * s;
-    }
+    uint32_t pair_idx = (d < kDflashRopeHalf) ? d : (d - kDflashRopeHalf);
+    float c = s_cos[pair_idx];
+    float s = s_sin[pair_idx];
+    float out_v = (d < kDflashRopeHalf) ? (vn * c - smem[d + kDflashRopeHalf] * s) : (vn * c + smem[pair_idx] * s);
 
     if (is_q) {
         a.q_out[out_off] = __float2bfloat16(out_v);
@@ -1110,6 +1155,8 @@ __global__ void __launch_bounds__(256, 2) dflash_sliding_gqa_attn_gqa8(DflashAtt
 // Grid: (max_rows, 2, 1), Block: (128, 1, 1). Null-slot (`slot <= 0`) immutable!
 __global__ void dflash_ctx_kv_store(DflashCtxKvArgs a) {
     __shared__ float smem[128];
+    __shared__ float s_cos[kDflashRopeHalf];
+    __shared__ float s_sin[kDflashRopeHalf];
     __shared__ float red[4];
     uint32_t t = blockIdx.x;
     uint32_t kh = blockIdx.y;
@@ -1148,19 +1195,18 @@ __global__ void dflash_ctx_kv_store(DflashCtxKvArgs a) {
     float inv_rms = rsqrtf(sum_sq * (1.0f / static_cast<float>(kDflashHeadDim)) + 1e-6f);
     float kn = __bfloat162float(__float2bfloat16(kv * inv_rms * __bfloat162float(a.k_norm_w[d])));
     smem[d] = kn;
+    if (d < kDflashRopeHalf) {
+        float c, s;
+        rope_cos_sin_f64(static_cast<uint32_t>(p), d, kDflashHeadDim, c, s);
+        s_cos[d] = c;
+        s_sin[d] = s;
+    }
     __syncthreads();
 
-    float out_k;
-    if (d < kDflashRopeHalf) {
-        float c = a.rope_cos[static_cast<uint64_t>(p) * kDflashRopeHalf + d];
-        float s = a.rope_sin[static_cast<uint64_t>(p) * kDflashRopeHalf + d];
-        out_k = kn * c - smem[d + kDflashRopeHalf] * s;
-    } else {
-        uint32_t idx = d - kDflashRopeHalf;
-        float c = a.rope_cos[static_cast<uint64_t>(p) * kDflashRopeHalf + idx];
-        float s = a.rope_sin[static_cast<uint64_t>(p) * kDflashRopeHalf + idx];
-        out_k = kn * c + smem[idx] * s;
-    }
+    uint32_t pair_idx = (d < kDflashRopeHalf) ? d : (d - kDflashRopeHalf);
+    float c = s_cos[pair_idx];
+    float s = s_sin[pair_idx];
+    float out_k = (d < kDflashRopeHalf) ? (kn * c - smem[d + kDflashRopeHalf] * s) : (kn * c + smem[pair_idx] * s);
 
     __nv_bfloat16* kv_ring =
         reinterpret_cast<__nv_bfloat16*>(a.rec_state + static_cast<uint64_t>(sl) * a.rec_slot_stride + a.off_dflash_kv);
@@ -1837,6 +1883,8 @@ __global__ __launch_bounds__(512, 2) void dflash_commit_gdn_ssm_all(DflashCommit
 // Grid: (num_qsa_layers, 1, 1), Block: (128, 1, 1). Null-slot immutable!
 __global__ void dflash_commit_qsa_idx_all(DflashCommitQsaArgs a) {
     __shared__ float smem[128];
+    __shared__ float s_cos[kQsaRopeHalf];
+    __shared__ float s_sin[kQsaRopeHalf];
     __shared__ float red[4];
     uint32_t ql = blockIdx.x;
     uint32_t d = threadIdx.x;
@@ -1856,17 +1904,20 @@ __global__ void dflash_commit_qsa_idx_all(DflashCommitQsaArgs a) {
     }
 
     uint8_t* slot_base = a.rec_state + static_cast<uint64_t>(sl) * a.rec_slot_stride;
-    __nv_bfloat16* comp_k = reinterpret_cast<__nv_bfloat16*>(slot_base + a.off_qsa_idx) +
-                            static_cast<uint64_t>(ql) * a.max_comp_groups * kQsaIdxDim;
     __nv_bfloat16* tail_k = reinterpret_cast<__nv_bfloat16*>(slot_base + a.off_qsa_tail) +
                             static_cast<uint64_t>(ql) * kQsaCompressRatio * kQsaIdxDim;
 
+    constexpr uint64_t kIdxGroupsPerPage = kQsaPageTokens / kQsaCompressRatio; // 4
+    uint64_t idx_page_stride = static_cast<uint64_t>(a.num_qsa_layers) * kIdxGroupsPerPage * kQsaIdxDim;
+    uint64_t idx_page_bytes = idx_page_stride * sizeof(__nv_bfloat16);
+    uint64_t live_idx_pages = (a.idx_cap != nullptr) ? (a.idx_cap[0] / idx_page_bytes) : 0xFFFFFFFFFFFFFFFFULL;
+    uint64_t idx_layer_off = static_cast<uint64_t>(ql) * kIdxGroupsPerPage * kQsaIdxDim;
+
     int32_t pos0 = a.position[0];
-    float tail[kQsaCompressRatio];
-#pragma unroll
-    for (uint32_t j = 0u; j < kQsaCompressRatio; ++j) {
-        tail[j] = (pos0 > 0) ? __bfloat162float(tail_k[j * kQsaIdxDim + d]) : 0.0f;
-    }
+    float t0 = (pos0 > 0) ? __bfloat162float(tail_k[0u * kQsaIdxDim + d]) : 0.0f;
+    float t1 = (pos0 > 0) ? __bfloat162float(tail_k[1u * kQsaIdxDim + d]) : 0.0f;
+    float t2 = (pos0 > 0) ? __bfloat162float(tail_k[2u * kQsaIdxDim + d]) : 0.0f;
+    float t3 = (pos0 > 0) ? __bfloat162float(tail_k[3u * kQsaIdxDim + d]) : 0.0f;
 
     float k_norm_w = 1.0f + __bfloat162float(a.k_norm_all[static_cast<uint64_t>(ql) * kQsaIdxDim + d]);
     const __nv_bfloat16* idx_qk = a.idx_qk_all + static_cast<uint64_t>(ql) * kDflashBlock * 640u;
@@ -1878,40 +1929,52 @@ __global__ void dflash_commit_qsa_idx_all(DflashCommitQsaArgs a) {
         }
         uint32_t slot_in_grp = static_cast<uint32_t>(p) & 3u;
         float kv = __bfloat162float(idx_qk[static_cast<uint64_t>(t) * 640u + 512u + d]);
-        tail[slot_in_grp] = kv;
-
-        if (slot_in_grp == 3u) {
+        if (slot_in_grp == 0u) {
+            t0 = kv;
+        } else if (slot_in_grp == 1u) {
+            t1 = kv;
+        } else if (slot_in_grp == 2u) {
+            t2 = kv;
+        } else {
+            t3 = kv;
             uint32_t g = static_cast<uint32_t>(p) >> 2u;
             if (g < a.max_comp_groups) {
-                float mean_k = __bfloat162float(__float2bfloat16(0.25f * (tail[0] + tail[1] + tail[2] + tail[3])));
+                float mean_k = __bfloat162float(__float2bfloat16(0.25f * (((t0 + t1) + t2) + t3)));
                 float sum_sq = block_reduce_sum_128(mean_k * mean_k, red);
                 float inv_rms = rsqrtf(sum_sq * (1.0f / static_cast<float>(kQsaIdxDim)) + 1e-6f);
                 float kn = __bfloat162float(__float2bfloat16(mean_k * inv_rms * k_norm_w));
                 smem[d] = kn;
+                uint32_t p_start = g * kQsaCompressRatio;
+                if (d < kQsaRopeHalf) {
+                    float c, s;
+                    rope_cos_sin_f64(p_start, d, kQsaRopeDim, c, s);
+                    s_cos[d] = c;
+                    s_sin[d] = s;
+                }
                 __syncthreads();
 
-                uint32_t p_start = g * kQsaCompressRatio;
                 float out_k = kn;
-                if (d < kQsaRopeHalf) {
-                    float c = a.rope_cos[static_cast<uint64_t>(p_start) * kQsaRopeHalf + d];
-                    float s = a.rope_sin[static_cast<uint64_t>(p_start) * kQsaRopeHalf + d];
-                    out_k = kn * c - smem[d + kQsaRopeHalf] * s;
-                } else if (d < kQsaRopeDim) {
-                    uint32_t idx = d - kQsaRopeHalf;
-                    float c = a.rope_cos[static_cast<uint64_t>(p_start) * kQsaRopeHalf + idx];
-                    float s = a.rope_sin[static_cast<uint64_t>(p_start) * kQsaRopeHalf + idx];
-                    out_k = kn * c + smem[idx] * s;
+                if (d < kQsaRopeDim) {
+                    uint32_t pair_idx = (d < kQsaRopeHalf) ? d : (d - kQsaRopeHalf);
+                    float c = s_cos[pair_idx];
+                    float s = s_sin[pair_idx];
+                    out_k = (d < kQsaRopeHalf) ? (kn * c - smem[d + kQsaRopeHalf] * s) : (kn * c + smem[pair_idx] * s);
                 }
-                comp_k[static_cast<uint64_t>(g) * kQsaIdxDim + d] = __float2bfloat16(out_k);
+                uint64_t page = static_cast<uint64_t>(g) >> 2u;
+                uint64_t sub_g = static_cast<uint64_t>(g) & 3u;
+                __nv_bfloat16* idx_base = (page < live_idx_pages)
+                                              ? (a.idx_cache + page * idx_page_stride)
+                                              : (a.idx_host + (page - live_idx_pages) * idx_page_stride);
+                idx_base[idx_layer_off + sub_g * kQsaIdxDim + d] = __float2bfloat16(out_k);
                 __syncthreads();
             }
         }
     }
 
-#pragma unroll
-    for (uint32_t j = 0u; j < kQsaCompressRatio; ++j) {
-        tail_k[j * kQsaIdxDim + d] = __float2bfloat16(tail[j]);
-    }
+    tail_k[0u * kQsaIdxDim + d] = __float2bfloat16(t0);
+    tail_k[1u * kQsaIdxDim + d] = __float2bfloat16(t1);
+    tail_k[2u * kQsaIdxDim + d] = __float2bfloat16(t2);
+    tail_k[3u * kQsaIdxDim + d] = __float2bfloat16(t3);
 }
 
 } // extern "C"

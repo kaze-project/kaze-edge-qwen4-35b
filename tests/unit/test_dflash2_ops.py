@@ -239,7 +239,7 @@ def test_dflash_sliding_attn_and_ring_wrap(cu: CudaDriver, rng: np.random.Genera
             "dflash_ctx_kv_store",
             (cnt, D_KV_HEADS, 1),
             (D_HEAD_DIM, 1, 1),
-            struct.pack("<QQQQQQQQQQQIIII", d_ck, d_cv, d_knw, d_cos, d_sin, d_cp, d_slot, 0, d_rec, rec_stride, 0, layer_id, cnt, max_ctx, 0),
+            struct.pack("<QQQQQQQQQIIII", d_ck, d_cv, d_knw, d_cp, d_slot, 0, d_rec, rec_stride, 0, layer_id, cnt, max_ctx, 0),
         )
 
     # Also test null-slot immutability on slot=0!
@@ -251,7 +251,7 @@ def test_dflash_sliding_attn_and_ring_wrap(cu: CudaDriver, rng: np.random.Genera
         "dflash_ctx_kv_store",
         (8, D_KV_HEADS, 1),
         (D_HEAD_DIM, 1, 1),
-        struct.pack("<QQQQQQQQQQQIIII", d_ck, d_cv, d_knw, d_cos, d_sin, d_cp, d_slot0, 0, d_rec, rec_stride, 0, layer_id, 8, max_ctx, 0),
+        struct.pack("<QQQQQQQQQIIII", d_ck, d_cv, d_knw, d_cp, d_slot0, 0, d_rec, rec_stride, 0, layer_id, 8, max_ctx, 0),
     )
     cu.synchronize()
     assert not np.any(np.frombuffer(cu.copy_dtoh(d_rec, rec_stride), dtype=np.uint8)), "slot=0 mutated by dflash_ctx_kv_store!"
@@ -271,7 +271,7 @@ def test_dflash_sliding_attn_and_ring_wrap(cu: CudaDriver, rng: np.random.Genera
         "dflash_block_qk_norm_rope",
         (BLOCK, D_Q_HEADS + D_KV_HEADS, 1),
         (D_HEAD_DIM, 1, 1),
-        struct.pack("<QQQQQQQQQIIII", d_bq, d_bk, d_qnw, d_knw, d_cos, d_sin, d_bp, d_bqo, d_bko, BLOCK, max_ctx, 0, 0),
+        struct.pack("<QQQQQQQIIII", d_bq, d_bk, d_qnw, d_knw, d_bp, d_bqo, d_bko, BLOCK, max_ctx, 0, 0),
     )
     launch_pack(
         cu,
@@ -296,8 +296,8 @@ def test_dflash_sliding_attn_and_ring_wrap(cu: CudaDriver, rng: np.random.Genera
         (BLOCK, D_Q_HEADS + D_KV_HEADS, 1),
         (D_HEAD_DIM, 1, 1),
         struct.pack(
-            "<QQQQQQQQQIIII",
-            d_bqkv, d_bqkv + 2048 * 2, d_qnw, d_knw, d_cos, d_sin, d_bp, d_bqo, d_bko, BLOCK, max_ctx, 2560, 2560,
+            "<QQQQQQQIIII",
+            d_bqkv, d_bqkv + 2048 * 2, d_qnw, d_knw, d_bp, d_bqo, d_bko, BLOCK, max_ctx, 2560, 2560,
         ),
     )
     launch_pack(
@@ -481,18 +481,27 @@ def test_rollback_invariance_all_nacc(cu: CudaDriver, rng: np.random.Generator) 
     )
     cu.synchronize()
 
-    # Unified rec_state layout matching scripts/gen.py
+    # Unified rec_state layout matching scripts/gen.py (qsa_idx_comp_k now lives in paged idx_cache + idx_host!)
     off_gdn_ssm = 0
     off_gdn_conv = num_gdn * 32 * 128 * 128 * 4
     off_ple_conv = off_gdn_conv + num_gdn * 3 * 8192 * 2
     off_ple_ngram = off_ple_conv + 9 * HC_HIDDEN * 2
-    off_qsa_idx = off_ple_ngram + 64
-    off_qsa_tail = off_qsa_idx + num_qsa * max_groups * 128 * 2
+    off_qsa_tail = off_ple_ngram + 64
     off_df_kv = off_qsa_tail + num_qsa * 4 * 128 * 2
     rec_stride = off_df_kv + 2 * 2 * D_RING_SLOTS * D_KV_HEADS * D_HEAD_DIM * 2  # 2 draft layers for unit test
 
-    # Seed non-zero initial state at pos0 = 5 (simulating post-prefill state!)
-    pos0 = 5
+    # Dual-tier paged idx_cache (1 VRAM page = 16 toks = 4 groups, spill pages 1.. into idx_host!)
+    idx_page_bytes = num_qsa * 4 * 128 * 2
+    idx_total_pages = max_ctx // 16
+    idx_total_bytes = idx_total_pages * idx_page_bytes
+    live_idx_pages = 1  # pos0=15 crosses page 0 -> page 1 (VRAM -> host spill!)
+    pos0 = 15
+    d_idx_v_spec = cu.alloc(idx_total_bytes)
+    d_idx_h_spec = cu.alloc(idx_total_bytes)
+    d_idx_v_seq = cu.alloc(idx_total_bytes)
+    d_idx_h_seq = cu.alloc(idx_total_bytes)
+    d_idx_cap = cu.alloc(8)
+    cu.copy_htod(d_idx_cap, struct.pack("<Q", live_idx_pages * idx_page_bytes))
     init_state = rng.integers(0, 255, size=(rec_stride,), dtype=np.uint8)
     # Keep FP32 GDN SSM finite small floats and BF16 regions valid finite BF16!
     init_state[:] = 0
@@ -573,9 +582,13 @@ def test_rollback_invariance_all_nacc(cu: CudaDriver, rng: np.random.Generator) 
     d_dfkn = cu.alloc(df_kn.nbytes); cu.copy_htod(d_dfkn, df_kn.tobytes())
 
     for nacc in range(1, BLOCK + 1):
-        # Reset both rec_state slot 0 (zeros) and slot 1 (init_bytes)
+        # Reset both rec_state slot 0 (zeros) and slot 1 (init_bytes) and dual-tier idx buffers
         cu.copy_htod(d_rec_spec, bytes(rec_stride) + bytes(init_bytes))
         cu.copy_htod(d_rec_seq, bytes(rec_stride) + bytes(init_bytes))
+        cu.copy_htod(d_idx_v_spec, bytes(idx_total_bytes))
+        cu.copy_htod(d_idx_h_spec, bytes(idx_total_bytes))
+        cu.copy_htod(d_idx_v_seq, bytes(idx_total_bytes))
+        cu.copy_htod(d_idx_h_seq, bytes(idx_total_bytes))
         cu.copy_htod(d_nacc, struct.pack("<i", nacc))
 
         # --- Path A: Speculative verify (`commit_state = 0` on 8 tokens) + exact `nacc` commit ---
@@ -599,7 +612,7 @@ def test_rollback_invariance_all_nacc(cu: CudaDriver, rng: np.random.Generator) 
         for ql in range(num_qsa):
             launch_pack(
                 cu, "qwen4_qsa", "qsa_indexer_update_k", (1, 1, 1), (128, 1, 1),
-                struct.pack("<QQQQQQQQQQQIIIIII", d_qiqk + ql * BLOCK * 640 * 2, d_qkn + ql * 128 * 2, d_cos_qsa, d_sin_qsa, d_pos, d_slot1, d_rec_spec, 0, rec_stride, off_qsa_idx, off_qsa_tail, ql, max_groups, BLOCK, 0, 0, 0),
+                struct.pack("<QQQQQQQQQQQIIIIII", d_qiqk + ql * BLOCK * 640 * 2, d_qkn + ql * 128 * 2, d_pos, d_slot1, d_rec_spec, d_idx_v_spec, d_idx_h_spec, d_idx_cap, 0, rec_stride, off_qsa_tail, ql, num_qsa, max_groups, BLOCK, 0, 0),
             )
 
         # Now commit exact `nacc` tokens on slot 1 + verify slot 0 immutability!
@@ -618,11 +631,11 @@ def test_rollback_invariance_all_nacc(cu: CudaDriver, rng: np.random.Generator) 
             )
             launch_pack(
                 cu, "qwen4_dflash2", "dflash_commit_qsa_idx_all", (num_qsa, 1, 1), (128, 1, 1),
-                struct.pack("<QQQQQQQQQQQII", d_qiqk, d_qkn, d_cos_qsa, d_sin_qsa, d_pos, d_sl, d_nacc, d_rec_spec, rec_stride, off_qsa_idx, off_qsa_tail, num_qsa, max_groups),
+                struct.pack("<QQQQQQQQQQQII", d_qiqk, d_qkn, d_pos, d_sl, d_nacc, d_rec_spec, d_idx_v_spec, d_idx_h_spec, d_idx_cap, rec_stride, off_qsa_tail, num_qsa, max_groups),
             )
             launch_pack(
                 cu, "qwen4_dflash2", "dflash_ctx_kv_store", (BLOCK, D_KV_HEADS, 1), (D_HEAD_DIM, 1, 1),
-                struct.pack("<QQQQQQQQQQQIIII", d_dfk, d_dfv, d_dfkn, d_cos_df, d_sin_df, d_pos, d_sl, d_nacc, d_rec_spec, rec_stride, off_df_kv, 0, BLOCK, max_ctx, 0),
+                struct.pack("<QQQQQQQQQIIII", d_dfk, d_dfv, d_dfkn, d_pos, d_sl, d_nacc, d_rec_spec, rec_stride, off_df_kv, 0, BLOCK, max_ctx, 0),
             )
 
         # --- Path B: Reference sequential commit of exact `nacc` tokens (`commit_state = 1`) ---
@@ -646,11 +659,11 @@ def test_rollback_invariance_all_nacc(cu: CudaDriver, rng: np.random.Generator) 
         for ql in range(num_qsa):
             launch_pack(
                 cu, "qwen4_qsa", "qsa_indexer_update_k", (1, 1, 1), (128, 1, 1),
-                struct.pack("<QQQQQQQQQQQIIIIII", d_qiqk + ql * BLOCK * 640 * 2, d_qkn + ql * 128 * 2, d_cos_qsa, d_sin_qsa, d_pos, d_slot1, d_rec_seq, 0, rec_stride, off_qsa_idx, off_qsa_tail, ql, max_groups, nacc, 1, 0, 0),
+                struct.pack("<QQQQQQQQQQQIIIIII", d_qiqk + ql * BLOCK * 640 * 2, d_qkn + ql * 128 * 2, d_pos, d_slot1, d_rec_seq, d_idx_v_seq, d_idx_h_seq, d_idx_cap, 0, rec_stride, off_qsa_tail, ql, num_qsa, max_groups, nacc, 1, 0),
             )
         launch_pack(
             cu, "qwen4_dflash2", "dflash_ctx_kv_store", (nacc, D_KV_HEADS, 1), (D_HEAD_DIM, 1, 1),
-            struct.pack("<QQQQQQQQQQQIIII", d_dfk, d_dfv, d_dfkn, d_cos_df, d_sin_df, d_pos, d_slot1, 0, d_rec_seq, rec_stride, off_df_kv, 0, nacc, max_ctx, 0),
+            struct.pack("<QQQQQQQQQIIII", d_dfk, d_dfv, d_dfkn, d_pos, d_slot1, 0, d_rec_seq, rec_stride, off_df_kv, 0, nacc, max_ctx, 0),
         )
         cu.synchronize()
 
@@ -664,15 +677,25 @@ def test_rollback_invariance_all_nacc(cu: CudaDriver, rng: np.random.Generator) 
         assert got_s1[off_gdn_ssm:off_gdn_conv] == ref_s1[off_gdn_ssm:off_gdn_conv], f"GDN SSM mismatch at nacc={nacc}"
         assert got_s1[off_gdn_conv:off_ple_conv] == ref_s1[off_gdn_conv:off_ple_conv], f"GDN conv mismatch at nacc={nacc}"
         assert got_s1[off_ple_conv:off_ple_ngram] == ref_s1[off_ple_conv:off_ple_ngram], f"PLE conv mismatch at nacc={nacc}"
-        assert got_s1[off_ple_ngram:off_qsa_idx] == ref_s1[off_ple_ngram:off_qsa_idx], f"PLE ngram mismatch at nacc={nacc}"
+        assert got_s1[off_ple_ngram:off_qsa_tail] == ref_s1[off_ple_ngram:off_qsa_tail], f"PLE ngram mismatch at nacc={nacc}"
         assert got_s1[off_qsa_tail:off_df_kv] == ref_s1[off_qsa_tail:off_df_kv], f"QSA tail mismatch at nacc={nacc}"
         assert got_s1[off_df_kv:] == ref_s1[off_df_kv:], f"DFlash2 KV ring mismatch at nacc={nacc}"
-        # QSA comp_k: all valid completed groups `0 .. (pos0 + nacc)//4 - 1` must be BIT-EXACT per layer!
+        # QSA comp_k in dual-tier paged idx_cache + idx_host: all valid completed groups must be BIT-EXACT!
+        got_idx_v = cu.copy_dtoh(d_idx_v_spec, idx_total_bytes)
+        got_idx_h = cu.copy_dtoh(d_idx_h_spec, idx_total_bytes)
+        ref_idx_v = cu.copy_dtoh(d_idx_v_seq, idx_total_bytes)
+        ref_idx_h = cu.copy_dtoh(d_idx_h_seq, idx_total_bytes)
         valid_groups = (int(pos_arr[0]) + nacc) // 4
-        for ql in range(num_qsa):
-            g_base = off_qsa_idx + ql * max_groups * 128 * 2
-            g_end = g_base + valid_groups * 128 * 2
-            assert got_s1[g_base:g_end] == ref_s1[g_base:g_end], f"QSA comp_k valid groups mismatch at nacc={nacc}, ql={ql}"
+        for g in range(valid_groups):
+            pg = g >> 2
+            sub_g = g & 3
+            for ql in range(num_qsa):
+                if pg < live_idx_pages:
+                    off = pg * idx_page_bytes + (ql * 4 + sub_g) * 128 * 2
+                    assert got_idx_v[off : off + 256] == ref_idx_v[off : off + 256], f"VRAM idx_cache mismatch nacc={nacc} g={g} ql={ql}"
+                else:
+                    off = (pg - live_idx_pages) * idx_page_bytes + (ql * 4 + sub_g) * 128 * 2
+                    assert got_idx_h[off : off + 256] == ref_idx_h[off : off + 256], f"Host idx_host mismatch nacc={nacc} g={g} ql={ql}"
 
     print("L0 GPU dflash2 rollback/commit BIT-EXACT invariance (nacc=1..8) + slot=0 immutability: PASS")
 

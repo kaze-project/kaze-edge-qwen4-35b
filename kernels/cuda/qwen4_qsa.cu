@@ -1,6 +1,7 @@
 #include "qwen4_moe_common.h"
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <math.h>
 #include <stdint.h>
 #include <string.h>
@@ -18,9 +19,135 @@ constexpr uint32_t kQsaIdxDim = 128u;
 constexpr uint32_t kQsaCompressRatio = 4u;
 constexpr uint32_t kQsaGroupBudget = 512u; // 2048 tokens / 4
 constexpr uint32_t kQsaRadixCandCap = 2048u;
+constexpr uint32_t kQsaFp8GrpSize = 32u;
+constexpr uint32_t kQsaFp8NumGrps = kQsaHeadDim / kQsaFp8GrpSize;                                         // 8
+constexpr uint64_t kFp8DataPageBytes = static_cast<uint64_t>(kQsaPageTokens) * kQsaKvHeads * kQsaHeadDim; // 8,192 B
+constexpr uint64_t kFp8ScalePageBytes =
+    static_cast<uint64_t>(kQsaPageTokens) * kQsaKvHeads * kQsaFp8NumGrps * sizeof(__half); // 512 B
+constexpr uint64_t kFp8HalfPageBytes = kFp8DataPageBytes + kFp8ScalePageBytes;             // 8,704 B
+
+__device__ __forceinline__ uint8_t f32_to_fp8_e4m3_dev(float x) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    uint16_t packed;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(packed) : "f"(0.0f), "f"(x));
+    return static_cast<uint8_t>(packed & 0xFFu);
+#else
+    uint32_t bits = __float_as_uint(x);
+    uint32_t sign = (bits >> 24u) & 0x80u;
+    float ax = fabsf(x);
+    if (ax >= 448.0f) {
+        return static_cast<uint8_t>(sign | 0x7Eu);
+    }
+    if (ax < 0.0009765625f) {
+        return static_cast<uint8_t>(sign);
+    }
+    uint32_t ab = __float_as_uint(ax);
+    int exp = static_cast<int>((ab >> 23u) & 0xFFu) - 127;
+    uint32_t mant = ab & 0x7FFFFFu;
+    if (exp < -6) {
+        uint32_t sig = (0x800000u | mant) >> static_cast<uint32_t>(-6 - exp);
+        uint32_t q = (sig + 0x400000u) >> 23u;
+        return static_cast<uint8_t>(sign | (q & 0x7Fu));
+    }
+    uint32_t e_f = static_cast<uint32_t>(exp + 7);
+    uint32_t round_bit = (mant >> 19u) & 1u;
+    uint32_t sticky = (mant & 0x7FFFFu) != 0u ? 1u : 0u;
+    uint32_t m_f = mant >> 20u;
+    if (round_bit && (sticky || (m_f & 1u))) {
+        m_f += 1u;
+        if (m_f == 8u) {
+            m_f = 0u;
+            e_f += 1u;
+        }
+    }
+    uint32_t res = (e_f << 3u) | m_f;
+    if (res > 0x7Eu) {
+        res = 0x7Eu;
+    }
+    return static_cast<uint8_t>(sign | res);
+#endif
+}
+
+__device__ __forceinline__ float2 fp8x2_to_f32x2_dev(uint16_t packed) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    uint32_t h2_bits;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2_bits) : "h"(packed));
+    __half2 h2;
+    memcpy(&h2, &h2_bits, sizeof(h2));
+    return __half22float2(h2);
+#else
+    auto dec = [](uint8_t v) -> float {
+        float s = (v & 0x80u) ? -1.0f : 1.0f;
+        uint32_t e = (v >> 3u) & 0xFu;
+        uint32_t m = v & 0x7u;
+        if (e == 0u) {
+            return s * (static_cast<float>(m) * 0.001953125f);
+        }
+        if (e == 15u && m == 7u) {
+            return 0.0f;
+        }
+        return s * ldexpf(1.0f + static_cast<float>(m) * 0.125f, static_cast<int>(e) - 7);
+    };
+    return make_float2(dec(static_cast<uint8_t>(packed & 0xFFu)), dec(static_cast<uint8_t>(packed >> 8u)));
+#endif
+}
+
+__device__ __forceinline__ uint4 unpack_fp8x8_to_bf16x8(uint2 raw, float sc) {
+    float2 f0 = fp8x2_to_f32x2_dev(static_cast<uint16_t>(raw.x & 0xFFFFu));
+    float2 f1 = fp8x2_to_f32x2_dev(static_cast<uint16_t>(raw.x >> 16u));
+    float2 f2 = fp8x2_to_f32x2_dev(static_cast<uint16_t>(raw.y & 0xFFFFu));
+    float2 f3 = fp8x2_to_f32x2_dev(static_cast<uint16_t>(raw.y >> 16u));
+    __nv_bfloat162 b0 = __floats2bfloat162_rn(f0.x * sc, f0.y * sc);
+    __nv_bfloat162 b1 = __floats2bfloat162_rn(f1.x * sc, f1.y * sc);
+    __nv_bfloat162 b2 = __floats2bfloat162_rn(f2.x * sc, f2.y * sc);
+    __nv_bfloat162 b3 = __floats2bfloat162_rn(f3.x * sc, f3.y * sc);
+    uint4 out;
+    memcpy(&out.x, &b0, sizeof(b0));
+    memcpy(&out.y, &b1, sizeof(b1));
+    memcpy(&out.z, &b2, sizeof(b2));
+    memcpy(&out.w, &b3, sizeof(b3));
+    return out;
+}
 
 __device__ __forceinline__ float sigmoid_dev(float x) {
     return 1.0f / (1.0f + expf(-x));
+}
+
+// Exact IEEE-754 FP64 inverse frequencies `10000000^(-2*i/64)` for QSA partial RoPE (0 exp2 ops).
+__constant__ double kQsaInvFreq[kQsaRopeHalf] = {
+    0x1.0000000000000p+0,  0x1.3566562253c7ep-1,  0x1.75f034d79e965p-2,  0x1.c3f06b4e265cfp-3,  0x1.111aedafb9a9dp-3,
+    0x1.4a12ad8379eb8p-4,  0x1.8eec7def5d56ep-5,  0x1.e222ec75094e1p-6,  0x1.235a71c5ee5ccp-6,  0x1.6020a364b1287p-7,
+    0x1.a99428b3d26b3p-8,  0x1.012cfaad0da14p-8,  0x1.36d219065ac0ep-9,  0x1.77a7d87ee61b5p-10, 0x1.c603c39630444p-11,
+    0x1.125c04ab2d71fp-11, 0x1.4b96be9c2da2dp-12, 0x1.90c181b38fe26p-13, 0x1.e459c57e28a4dp-14, 0x1.24b0fd0e890d3p-14,
+    0x1.61bea2721385fp-15, 0x1.ab88830de4ad7p-16, 0x1.025b57369650ep-16, 0x1.383f8796f72adp-17, 0x1.7961810874aa5p-18,
+    0x1.c8198c91f9fd6p-19, 0x1.139e9527f9655p-19, 0x1.4d1c97f4e952bp-20, 0x1.9298ace36f12ap-21, 0x1.e69338f8adcd1p-22,
+    0x1.26091b11c8665p-22, 0x1.635e883bbc818p-23,
+};
+
+// Fast 0-spill on-the-fly RoPE: exact FP64 Cody-Waite quadrant reduction (4 FP64 ops, 0 exp2) + FP32 degree-7/8 Taylor
+// (<3e-7 err at 1M).
+__device__ __forceinline__ void rope_cos_sin_qsa_f64(uint32_t pos, uint32_t pair_idx, float& c_out, float& s_out) {
+    double angle = static_cast<double>(pos) * kQsaInvFreq[pair_idx];
+    constexpr double kInvHalfPi = 0.63661977236758134307553505349006;
+    constexpr double kHalfPiHi = 1.57079632679489655799898173427209;
+    constexpr double kHalfPiLo = 6.12323399573676603586882014729198e-17;
+    double qd = rint(angle * kInvHalfPi);
+    int64_t q = static_cast<int64_t>(qd);
+    float r = static_cast<float>(fma(-qd, kHalfPiLo, fma(-qd, kHalfPiHi, angle)));
+    float r2 = r * r;
+
+    float s = fmaf(r2, -1.98412698e-4f, 8.33333377e-3f);
+    s = fmaf(r2, s, -1.66666672e-1f);
+    s = fmaf(r * r2, s, r);
+
+    float c = fmaf(r2, 2.48015876e-5f, -1.38888892e-3f);
+    c = fmaf(r2, c, 4.16666679e-2f);
+    c = fmaf(r2, c, -0.5f);
+    c = fmaf(r2, c, 1.0f);
+
+    uint32_t quad = static_cast<uint32_t>(q) & 3u;
+    c_out = (quad == 0u) ? c : ((quad == 1u) ? -s : ((quad == 2u) ? -c : s));
+    s_out = (quad == 0u) ? s : ((quad == 1u) ? c : ((quad == 2u) ? -s : -c));
 }
 
 __device__ __forceinline__ float2 bf16x2_u32_to_float2(uint32_t raw) {
@@ -392,11 +519,11 @@ struct QsaPrepArgs {
     const __nv_bfloat16* v_in;       // [tokens, kv_stride] (default 512 = 2*256)
     const __nv_bfloat16* q_norm_w;   // [256]
     const __nv_bfloat16* k_norm_w;   // [256]
-    const float* rope_cos;           // [max_context, 32]
-    const float* rope_sin;           // [max_context, 32]
     const int32_t* position;         // [tokens]
     const int32_t* slot;             // [1]
-    __nv_bfloat16* kv_cache;         // paged_tokens state base
+    void* kv_cache;                  // paged_tokens vram_vmm state base
+    void* kv_host;                   // paged_tokens host_pinned backing base
+    const uint64_t* kv_cap;          // [1] live kv_cache VRAM bytes (fill: state_capacity)
     __nv_bfloat16* q_out;            // [tokens, 16, 256]
     __nv_bfloat16* gate_out;         // [tokens, 16, 256]
     uint32_t qsa_layer_idx;
@@ -412,80 +539,84 @@ static_assert(sizeof(QsaPrepArgs) == 120u, "QsaPrepArgs size mismatch");
 struct QsaIdxUpdateArgs {
     const __nv_bfloat16* idx_qk;    // [tokens, idx_stride] (512 Q + 128 K at offset 0)
     const __nv_bfloat16* k_norm_w;  // [128]
-    const float* rope_cos;          // [max_context, 32]
-    const float* rope_sin;          // [max_context, 32]
     const int32_t* position;        // [tokens]
     const int32_t* slot;            // [1]
-    uint8_t* rec_state;             // per_seq state base
+    uint8_t* rec_state;             // per_seq state base (for tail_k only)
+    __nv_bfloat16* idx_cache;       // paged_tokens idx_cache vram_vmm base
+    __nv_bfloat16* idx_host;        // paged_tokens idx_host ram_pool base
+    const uint64_t* idx_cap;        // [1] live idx_cache VRAM bytes (fill: state_capacity)
     __nv_bfloat16* spec_qsa_idx_qk; // optional [num_qsa, 8, 640] (nullptr when not staging)
     uint64_t rec_slot_stride;
-    uint64_t off_idx_comp_k;
     uint64_t off_idx_tail_k;
     uint32_t qsa_layer_idx;
+    uint32_t num_qsa_layers;
     uint32_t max_comp_groups;
     uint32_t tokens;
     uint32_t commit_state;
     uint32_t idx_stride; // 0 => 640; 9856 => fused qsa_qkv_idx
-    uint32_t pad;
 };
 static_assert(sizeof(QsaIdxUpdateArgs) == 112u, "QsaIdxUpdateArgs size mismatch");
 
-// Packed launch struct for `qsa_indexer_score_topk` (112 B).
+// Packed launch struct for `qsa_indexer_score_*` (104 B).
 struct QsaIdxScoreArgs {
-    const __nv_bfloat16* idx_qk;   // [tokens, idx_stride]
-    const __nv_bfloat16* q_norm_w; // [128]
-    const float* rope_cos;         // [max_context, 32]
-    const float* rope_sin;         // [max_context, 32]
-    const int32_t* position;       // [tokens]
-    const int32_t* slot;           // [1]
-    const uint8_t* rec_state;      // per_seq state base
-    float* scores_ws;              // [tokens, max_comp_groups] FP32
-    int32_t* topk_groups;          // [tokens, 512]
-    int32_t* topk_counts;          // [tokens] (0 => dense causal, 512 => sparse)
-    uint64_t rec_slot_stride;
-    uint64_t off_idx_comp_k;
+    const __nv_bfloat16* idx_qk;    // [tokens, idx_stride]
+    const __nv_bfloat16* q_norm_w;  // [128]
+    const int32_t* position;        // [tokens]
+    const int32_t* slot;            // [1]
+    const __nv_bfloat16* idx_cache; // paged_tokens idx_cache vram_vmm base
+    const __nv_bfloat16* idx_host;  // paged_tokens idx_host ram_pool base
+    const uint64_t* idx_cap;        // [1] live idx_cache VRAM bytes (fill: state_capacity)
+    float* scores_ws;               // [8, max_comp_groups] FP32
+    int32_t* topk_groups;           // [tokens, 512]
+    int32_t* topk_counts;           // [tokens] (0 => dense causal, 512 => sparse)
     uint32_t qsa_layer_idx;
+    uint32_t num_qsa_layers;
     uint32_t max_comp_groups;
     uint32_t tokens;
     uint32_t idx_stride; // 0 => 640; 9856 => fused qsa_qkv_idx
+    uint32_t pad;
 };
-static_assert(sizeof(QsaIdxScoreArgs) == 112u, "QsaIdxScoreArgs size mismatch");
+static_assert(sizeof(QsaIdxScoreArgs) == 104u, "QsaIdxScoreArgs size mismatch");
 
-// Packed launch struct for `qsa_sparse_gqa_attn_and_gate` (80 B).
+// Packed launch struct for `qsa_sparse_gqa_attn_and_gate` (96 B).
 struct QsaAttnArgs {
-    const __nv_bfloat16* q_in;     // [tokens, 16, 256]
-    const __nv_bfloat16* gate_in;  // [tokens, 16, 256]
-    const __nv_bfloat16* kv_cache; // paged_tokens state base
-    const int32_t* position;       // [tokens]
-    const int32_t* slot;           // [1]
-    const int32_t* topk_groups;    // [tokens, 512]
-    const int32_t* topk_counts;    // [tokens]
-    __nv_bfloat16* attn_out;       // [tokens, 16, 256]
+    const __nv_bfloat16* q_in;    // [tokens, 16, 256]
+    const __nv_bfloat16* gate_in; // [tokens, 16, 256]
+    const void* kv_cache;         // paged_tokens kv_cache vram_vmm base
+    const void* kv_host;          // paged_tokens kv_host ram_pool base
+    const uint64_t* kv_cap;       // [1] live kv_cache VRAM bytes
+    const int32_t* position;      // [tokens]
+    const int32_t* slot;          // [1]
+    const int32_t* topk_groups;   // [tokens, 512]
+    const int32_t* topk_counts;   // [tokens]
+    __nv_bfloat16* attn_out;      // [tokens, 16, 256]
     uint32_t qsa_layer_idx;
     uint32_t num_qsa_layers;
     uint32_t tokens;
     uint32_t max_context;
 };
-static_assert(sizeof(QsaAttnArgs) == 80u, "QsaAttnArgs size mismatch");
+static_assert(sizeof(QsaAttnArgs) == 96u, "QsaAttnArgs size mismatch");
 
-// Packed launch struct for `qsa_sparse_gqa_attn_mma` (96 B).
+// Packed launch struct for `qsa_sparse_gqa_attn_mma` & `qsa_sparse_gqa_prefill_mma` (112 B).
 struct QsaAttnMmaArgs {
-    const __nv_bfloat16* q_in;     // [tokens, 16, 256]
-    const __nv_bfloat16* gate_in;  // [tokens, 16, 256]
-    const __nv_bfloat16* kv_cache; // paged_tokens state base
-    const int32_t* position;       // [tokens]
-    const int32_t* slot;           // [1]
-    const int32_t* topk_groups;    // [tokens, 512]
-    const int32_t* topk_counts;    // [tokens]
-    __nv_bfloat16* attn_out;       // [tokens, 16, 256]
-    float* partial_acc;            // [tokens * split_k, 16, 256] (used when gridDim.z > 1)
-    float* partial_ml;             // [tokens * split_k, 16, 2]   (used when gridDim.z > 1)
+    const __nv_bfloat16* q_in;    // [tokens, 16, 256]
+    const __nv_bfloat16* gate_in; // [tokens, 16, 256]
+    const void* kv_cache;         // paged_tokens kv_cache vram_vmm base
+    const void* kv_host;          // paged_tokens kv_host ram_pool base
+    const uint64_t* kv_cap;       // [1] live kv_cache VRAM bytes
+    const int32_t* position;      // [tokens]
+    const int32_t* slot;          // [1]
+    const int32_t* topk_groups;   // [tokens, 512]
+    const int32_t* topk_counts;   // [tokens]
+    __nv_bfloat16* attn_out;      // [tokens, 16, 256]
+    float* partial_acc;           // [tokens * split_k, 16, 256] (used when gridDim.z > 1)
+    float* partial_ml;            // [tokens * split_k, 16, 2]   (used when gridDim.z > 1)
     uint32_t qsa_layer_idx;
     uint32_t num_qsa_layers;
     uint32_t tokens;
     uint32_t max_context;
 };
-static_assert(sizeof(QsaAttnMmaArgs) == 96u, "QsaAttnMmaArgs size mismatch");
+static_assert(sizeof(QsaAttnMmaArgs) == 112u, "QsaAttnMmaArgs size mismatch");
 
 // Packed launch struct for `qsa_sparse_gqa_reduce_gate` (40 B).
 struct QsaReduceGateArgs {
@@ -498,10 +629,12 @@ struct QsaReduceGateArgs {
 };
 static_assert(sizeof(QsaReduceGateArgs) == 40u, "QsaReduceGateArgs size mismatch");
 
-// Fused Q/gate split, (1+w) QK RMSNorm, partial RoPE (64/256), and paged BF16 KV cache append.
-// Grid: (tokens, 18, 1), Block: (256, 1, 1).
-__global__ void qsa_qk_norm_rope_cache(QsaPrepArgs a) {
+} // extern "C"
+
+template <bool FP8_KV> __device__ __forceinline__ void qsa_qk_norm_rope_cache_impl(QsaPrepArgs a) {
     __shared__ float smem[256];
+    __shared__ float s_cos[kQsaRopeHalf];
+    __shared__ float s_sin[kQsaRopeHalf];
     __shared__ float red[8];
     uint32_t t = blockIdx.x;
     uint32_t h_blk = blockIdx.y;
@@ -516,6 +649,13 @@ __global__ void qsa_qk_norm_rope_cache(QsaPrepArgs a) {
     }
     if (static_cast<uint32_t>(p) >= a.max_context) {
         p = static_cast<int32_t>(a.max_context - 1u);
+    }
+
+    if (d < kQsaRopeHalf) {
+        float c, s;
+        rope_cos_sin_qsa_f64(static_cast<uint32_t>(p), d, c, s);
+        s_cos[d] = c;
+        s_sin[d] = s;
     }
 
     if (h_blk < kQsaQHeads) {
@@ -533,15 +673,11 @@ __global__ void qsa_qk_norm_rope_cache(QsaPrepArgs a) {
         __syncthreads();
 
         float out_v = qn;
-        if (d < kQsaRopeHalf) {
-            float c = a.rope_cos[static_cast<uint64_t>(p) * kQsaRopeHalf + d];
-            float s = a.rope_sin[static_cast<uint64_t>(p) * kQsaRopeHalf + d];
-            out_v = qn * c - smem[d + kQsaRopeHalf] * s;
-        } else if (d < kQsaRopeDim) {
-            uint32_t idx = d - kQsaRopeHalf;
-            float c = a.rope_cos[static_cast<uint64_t>(p) * kQsaRopeHalf + idx];
-            float s = a.rope_sin[static_cast<uint64_t>(p) * kQsaRopeHalf + idx];
-            out_v = qn * c + smem[idx] * s;
+        if (d < kQsaRopeDim) {
+            uint32_t pair_idx = (d < kQsaRopeHalf) ? d : (d - kQsaRopeHalf);
+            float c = s_cos[pair_idx];
+            float s = s_sin[pair_idx];
+            out_v = (d < kQsaRopeHalf) ? (qn * c - smem[d + kQsaRopeHalf] * s) : (qn * c + smem[pair_idx] * s);
         }
         a.q_out[(static_cast<uint64_t>(t) * kQsaQHeads + h) * kQsaHeadDim + d] = __float2bfloat16(out_v);
     } else {
@@ -558,35 +694,100 @@ __global__ void qsa_qk_norm_rope_cache(QsaPrepArgs a) {
         __syncthreads();
 
         float out_k = kn;
-        if (d < kQsaRopeHalf) {
-            float c = a.rope_cos[static_cast<uint64_t>(p) * kQsaRopeHalf + d];
-            float s = a.rope_sin[static_cast<uint64_t>(p) * kQsaRopeHalf + d];
-            out_k = kn * c - smem[d + kQsaRopeHalf] * s;
-        } else if (d < kQsaRopeDim) {
-            uint32_t idx = d - kQsaRopeHalf;
-            float c = a.rope_cos[static_cast<uint64_t>(p) * kQsaRopeHalf + idx];
-            float s = a.rope_sin[static_cast<uint64_t>(p) * kQsaRopeHalf + idx];
-            out_k = kn * c + smem[idx] * s;
+        if (d < kQsaRopeDim) {
+            uint32_t pair_idx = (d < kQsaRopeHalf) ? d : (d - kQsaRopeHalf);
+            float c = s_cos[pair_idx];
+            float s = s_sin[pair_idx];
+            out_k = (d < kQsaRopeHalf) ? (kn * c - smem[d + kQsaRopeHalf] * s) : (kn * c + smem[pair_idx] * s);
         }
 
         if (a.slot[0] > 0) {
             uint64_t page = static_cast<uint64_t>(p) >> 4u;
             uint64_t off = static_cast<uint64_t>(p) & 15u;
-            uint64_t page_base = (page * a.num_qsa_layers + a.qsa_layer_idx) * 2ULL;
-            uint64_t k_dst = (((page_base + 0ULL) * kQsaPageTokens + off) * kQsaKvHeads + kh) * kQsaHeadDim + d;
-            uint64_t v_dst = (((page_base + 1ULL) * kQsaPageTokens + off) * kQsaKvHeads + kh) * kQsaHeadDim + d;
-            a.kv_cache[k_dst] = __float2bfloat16(out_k);
-            a.kv_cache[v_dst] = vv;
+            if constexpr (!FP8_KV) {
+                constexpr uint64_t kVPageOffset = static_cast<uint64_t>(kQsaPageTokens) * kQsaKvHeads * kQsaHeadDim;
+                uint64_t page_stride = static_cast<uint64_t>(a.num_qsa_layers) * (2ULL * kVPageOffset);
+                uint64_t page_bytes = page_stride * sizeof(__nv_bfloat16);
+                uint64_t live_vram_pages = (a.kv_cap != nullptr) ? (a.kv_cap[0] / page_bytes) : 0xFFFFFFFFFFFFFFFFULL;
+                __nv_bfloat16* kv_tier =
+                    (page < live_vram_pages)
+                        ? (reinterpret_cast<__nv_bfloat16*>(a.kv_cache) + page * page_stride)
+                        : (reinterpret_cast<__nv_bfloat16*>(a.kv_host) + (page - live_vram_pages) * page_stride);
+                uint64_t layer_off = static_cast<uint64_t>(a.qsa_layer_idx) * (2ULL * kVPageOffset);
+                uint64_t elem_in_kv = (off * kQsaKvHeads + kh) * kQsaHeadDim + d;
+                kv_tier[layer_off + elem_in_kv] = __float2bfloat16(out_k);
+                kv_tier[layer_off + kVPageOffset + elem_in_kv] = vv;
+            } else {
+                // Per-32-dim group FP8 E4M3FN quantization with FP16 group scales (each warp == 1 exact 32-dim group!).
+                uint32_t grp = d >> 5u;
+                uint32_t lane = d & 31u;
+                float kf = __bfloat162float(__float2bfloat16(out_k));
+                float vf = __bfloat162float(vv);
+                float k_max = fabsf(kf);
+                float v_max = fabsf(vf);
+#pragma unroll
+                for (int offset = 16; offset > 0; offset >>= 1) {
+                    k_max = fmaxf(k_max, __shfl_xor_sync(0xFFFFFFFFu, k_max, offset));
+                    v_max = fmaxf(v_max, __shfl_xor_sync(0xFFFFFFFFu, v_max, offset));
+                }
+                __half k_sc_h = __float2half_rn(k_max * (1.0f / 448.0f));
+                __half v_sc_h = __float2half_rn(v_max * (1.0f / 448.0f));
+                float k_sc_f = __half2float(k_sc_h);
+                float v_sc_f = __half2float(v_sc_h);
+                if (k_max > 0.0f && k_sc_f == 0.0f) {
+                    k_sc_h = __ushort_as_half(1u);
+                    k_sc_f = __half2float(k_sc_h);
+                }
+                if (v_max > 0.0f && v_sc_f == 0.0f) {
+                    v_sc_h = __ushort_as_half(1u);
+                    v_sc_f = __half2float(v_sc_h);
+                }
+                float k_inv = (k_sc_f > 0.0f) ? (1.0f / k_sc_f) : 0.0f;
+                float v_inv = (v_sc_f > 0.0f) ? (1.0f / v_sc_f) : 0.0f;
+                uint8_t k_q = f32_to_fp8_e4m3_dev(kf * k_inv);
+                uint8_t v_q = f32_to_fp8_e4m3_dev(vf * v_inv);
+
+                uint64_t page_bytes = static_cast<uint64_t>(a.num_qsa_layers) * (2ULL * kFp8HalfPageBytes);
+                uint64_t live_vram_pages = (a.kv_cap != nullptr) ? (a.kv_cap[0] / page_bytes) : 0xFFFFFFFFFFFFFFFFULL;
+                uint8_t* kv_tier =
+                    (page < live_vram_pages)
+                        ? (reinterpret_cast<uint8_t*>(a.kv_cache) + page * page_bytes)
+                        : (reinterpret_cast<uint8_t*>(a.kv_host) + (page - live_vram_pages) * page_bytes);
+                uint8_t* layer_base = kv_tier + static_cast<uint64_t>(a.qsa_layer_idx) * (2ULL * kFp8HalfPageBytes);
+                uint64_t row_idx = off * kQsaKvHeads + kh;
+                layer_base[row_idx * kQsaHeadDim + d] = k_q;
+                layer_base[kFp8HalfPageBytes + row_idx * kQsaHeadDim + d] = v_q;
+                if (lane == 0u) {
+                    reinterpret_cast<__half*>(layer_base + kFp8DataPageBytes)[row_idx * kQsaFp8NumGrps + grp] = k_sc_h;
+                    reinterpret_cast<__half*>(layer_base + kFp8HalfPageBytes +
+                                              kFp8DataPageBytes)[row_idx * kQsaFp8NumGrps + grp] = v_sc_h;
+                }
+            }
         }
     }
 }
 
+extern "C" {
+
+// Fused Q/gate split, (1+w) QK RMSNorm, partial RoPE (64/256), and paged BF16 KV cache append.
+// Grid: (tokens, 18, 1), Block: (256, 1, 1).
+__global__ void qsa_qk_norm_rope_cache(QsaPrepArgs a) {
+    qsa_qk_norm_rope_cache_impl<false>(a);
+}
+
+// Fused Q/gate split, (1+w) QK RMSNorm, partial RoPE (64/256), and paged FP8 E4M3FN KV cache append.
+// Grid: (tokens, 18, 1), Block: (256, 1, 1).
+__global__ void qsa_qk_norm_rope_cache_fp8(QsaPrepArgs a) {
+    qsa_qk_norm_rope_cache_impl<true>(a);
+}
+
 // Update QSA compressed 4-token key groups (mean -> k_layernorm -> partial RoPE at group start) and tail.
+// Stores compressed keys into dual-tier paged `idx_cache` (VRAM) / `idx_host` (host_pinned UVA).
 // Grid: (1, 1, 1), Block: (128, 1, 1).
-// Uses a 4-warp parallel group fast path (1 warp = 1 full 128-dim group, 0 barriers, bit-exact with
-// `dflash_commit_qsa_idx_all`) whenever contiguous 4-aligned groups are present.
 __global__ void qsa_indexer_update_k(QsaIdxUpdateArgs a) {
     __shared__ float smem[128];
+    __shared__ float s_cos[kQsaRopeHalf];
+    __shared__ float s_sin[kQsaRopeHalf];
     __shared__ float red[4];
     __shared__ uint32_t s_contig_ok;
     uint32_t d = threadIdx.x;
@@ -605,18 +806,29 @@ __global__ void qsa_indexer_update_k(QsaIdxUpdateArgs a) {
     }
 
     uint8_t* slot_base = a.rec_state + static_cast<uint64_t>(sl) * a.rec_slot_stride;
-    __nv_bfloat16* comp_k = reinterpret_cast<__nv_bfloat16*>(slot_base + a.off_idx_comp_k) +
-                            static_cast<uint64_t>(a.qsa_layer_idx) * a.max_comp_groups * kQsaIdxDim;
     __nv_bfloat16* tail_k = reinterpret_cast<__nv_bfloat16*>(slot_base + a.off_idx_tail_k) +
                             static_cast<uint64_t>(a.qsa_layer_idx) * kQsaCompressRatio * kQsaIdxDim;
 
+    constexpr uint64_t kIdxGroupsPerPage = kQsaPageTokens / kQsaCompressRatio; // 4
+    uint64_t idx_page_stride = static_cast<uint64_t>(a.num_qsa_layers) * kIdxGroupsPerPage * kQsaIdxDim;
+    uint64_t idx_page_bytes = idx_page_stride * sizeof(__nv_bfloat16);
+    uint64_t live_idx_pages = (a.idx_cap != nullptr) ? (a.idx_cap[0] / idx_page_bytes) : 0xFFFFFFFFFFFFFFFFULL;
+    uint64_t idx_layer_off = static_cast<uint64_t>(a.qsa_layer_idx) * kIdxGroupsPerPage * kQsaIdxDim;
+
+    auto idx_group_dst = [&](uint32_t g) -> __nv_bfloat16* {
+        uint64_t page = static_cast<uint64_t>(g) >> 2u;
+        uint64_t sub_g = static_cast<uint64_t>(g) & 3u;
+        __nv_bfloat16* base = (page < live_idx_pages) ? (a.idx_cache + page * idx_page_stride)
+                                                      : (a.idx_host + (page - live_idx_pages) * idx_page_stride);
+        return base + idx_layer_off + sub_g * kQsaIdxDim;
+    };
+
     float k_norm_w = 1.0f + __bfloat162float(a.k_norm_w[d]);
-    float tail[4];
     int32_t pos0 = a.position[0];
-#pragma unroll
-    for (uint32_t i = 0u; i < 4u; ++i) {
-        tail[i] = (pos0 > 0) ? __bfloat162float(tail_k[i * kQsaIdxDim + d]) : 0.0f;
-    }
+    float t0 = (pos0 > 0) ? __bfloat162float(tail_k[0u * kQsaIdxDim + d]) : 0.0f;
+    float t1 = (pos0 > 0) ? __bfloat162float(tail_k[1u * kQsaIdxDim + d]) : 0.0f;
+    float t2 = (pos0 > 0) ? __bfloat162float(tail_k[2u * kQsaIdxDim + d]) : 0.0f;
+    float t3 = (pos0 > 0) ? __bfloat162float(tail_k[3u * kQsaIdxDim + d]) : 0.0f;
 
     auto process_scalar_token = [&](uint32_t t) {
         int32_t p = a.position[t];
@@ -625,31 +837,38 @@ __global__ void qsa_indexer_update_k(QsaIdxUpdateArgs a) {
         }
         uint32_t slot_in_grp = static_cast<uint32_t>(p) & 3u;
         float raw_k = __bfloat162float(a.idx_qk[static_cast<uint64_t>(t) * stride + 512u + d]);
-        tail[slot_in_grp] = raw_k;
-
-        if (slot_in_grp == 3u) {
+        if (slot_in_grp == 0u) {
+            t0 = raw_k;
+        } else if (slot_in_grp == 1u) {
+            t1 = raw_k;
+        } else if (slot_in_grp == 2u) {
+            t2 = raw_k;
+        } else {
+            t3 = raw_k;
             uint32_t g = static_cast<uint32_t>(p) >> 2u;
             if (g < a.max_comp_groups) {
-                float mean_k = __bfloat162float(__float2bfloat16(0.25f * (tail[0] + tail[1] + tail[2] + tail[3])));
+                float mean_k = __bfloat162float(__float2bfloat16(0.25f * (((t0 + t1) + t2) + t3)));
                 float sum_sq = block_reduce_sum_128(mean_k * mean_k, red);
                 float inv_rms = rsqrtf(sum_sq * (1.0f / static_cast<float>(kQsaIdxDim)) + 1e-6f);
                 float kn = __bfloat162float(__float2bfloat16(mean_k * inv_rms * k_norm_w));
                 smem[d] = kn;
+                uint32_t p_start = g * kQsaCompressRatio;
+                if (d < kQsaRopeHalf) {
+                    float c, s;
+                    rope_cos_sin_qsa_f64(p_start, d, c, s);
+                    s_cos[d] = c;
+                    s_sin[d] = s;
+                }
                 __syncthreads();
 
-                uint32_t p_start = g * kQsaCompressRatio;
                 float out_k = kn;
-                if (d < kQsaRopeHalf) {
-                    float c = a.rope_cos[static_cast<uint64_t>(p_start) * kQsaRopeHalf + d];
-                    float s = a.rope_sin[static_cast<uint64_t>(p_start) * kQsaRopeHalf + d];
-                    out_k = kn * c - smem[d + kQsaRopeHalf] * s;
-                } else if (d < kQsaRopeDim) {
-                    uint32_t idx = d - kQsaRopeHalf;
-                    float c = a.rope_cos[static_cast<uint64_t>(p_start) * kQsaRopeHalf + idx];
-                    float s = a.rope_sin[static_cast<uint64_t>(p_start) * kQsaRopeHalf + idx];
-                    out_k = kn * c + smem[idx] * s;
+                if (d < kQsaRopeDim) {
+                    uint32_t pair_idx = (d < kQsaRopeHalf) ? d : (d - kQsaRopeHalf);
+                    float c = s_cos[pair_idx];
+                    float s = s_sin[pair_idx];
+                    out_k = (d < kQsaRopeHalf) ? (kn * c - smem[d + kQsaRopeHalf] * s) : (kn * c + smem[pair_idx] * s);
                 }
-                comp_k[static_cast<uint64_t>(g) * kQsaIdxDim + d] = __float2bfloat16(out_k);
+                idx_group_dst(g)[d] = __float2bfloat16(out_k);
                 __syncthreads();
             }
         }
@@ -732,12 +951,12 @@ __global__ void qsa_indexer_update_k(QsaIdxUpdateArgs a) {
                     float kn3 = __bfloat162float(__float2bfloat16(m3 * inv_rms * w3));
 
                     uint32_t p_start = g * kQsaCompressRatio;
-                    float c = a.rope_cos[static_cast<uint64_t>(p_start) * kQsaRopeHalf + lane];
-                    float s = a.rope_sin[static_cast<uint64_t>(p_start) * kQsaRopeHalf + lane];
+                    float c, s;
+                    rope_cos_sin_qsa_f64(p_start, lane, c, s);
                     float out0 = kn0 * c - kn1 * s;
                     float out1 = kn1 * c + kn0 * s;
 
-                    __nv_bfloat16* dst_g = comp_k + static_cast<uint64_t>(g) * kQsaIdxDim;
+                    __nv_bfloat16* dst_g = idx_group_dst(g);
                     dst_g[0u + lane] = __float2bfloat16(out0);
                     dst_g[32u + lane] = __float2bfloat16(out1);
                     dst_g[64u + lane] = __float2bfloat16(kn2);
@@ -745,12 +964,12 @@ __global__ void qsa_indexer_update_k(QsaIdxUpdateArgs a) {
                 }
             }
 
-            // Refresh `tail[0..3]` to the last fast group's raw keys for exact `tail_k` state parity.
+            // Refresh `t0..t3` to the last fast group's raw keys for exact `tail_k` state parity.
             uint32_t tb_last = t + fast_toks - 4u;
-#pragma unroll
-            for (uint32_t i = 0u; i < 4u; ++i) {
-                tail[i] = __bfloat162float(a.idx_qk[static_cast<uint64_t>(tb_last + i) * stride + 512u + d]);
-            }
+            t0 = __bfloat162float(a.idx_qk[static_cast<uint64_t>(tb_last + 0u) * stride + 512u + d]);
+            t1 = __bfloat162float(a.idx_qk[static_cast<uint64_t>(tb_last + 1u) * stride + 512u + d]);
+            t2 = __bfloat162float(a.idx_qk[static_cast<uint64_t>(tb_last + 2u) * stride + 512u + d]);
+            t3 = __bfloat162float(a.idx_qk[static_cast<uint64_t>(tb_last + 3u) * stride + 512u + d]);
             t += fast_toks;
             __syncthreads();
         }
@@ -761,17 +980,319 @@ __global__ void qsa_indexer_update_k(QsaIdxUpdateArgs a) {
     }
 
     if (a.commit_state != 0u) {
-#pragma unroll
-        for (uint32_t i = 0u; i < 4u; ++i) {
-            tail_k[i * kQsaIdxDim + d] = __float2bfloat16(tail[i]);
+        tail_k[0u * kQsaIdxDim + d] = __float2bfloat16(t0);
+        tail_k[1u * kQsaIdxDim + d] = __float2bfloat16(t1);
+        tail_k[2u * kQsaIdxDim + d] = __float2bfloat16(t2);
+        tail_k[3u * kQsaIdxDim + d] = __float2bfloat16(t3);
+    }
+}
+
+// Helper to determine dynamic row stride and whether `scores_ws` (`[8, max_comp_groups]`) fits all `tokens` rows.
+__device__ __forceinline__ void compute_idx_scores_layout(const QsaIdxScoreArgs& a, uint32_t& row_stride,
+                                                          bool& fits_ws) {
+    if (a.tokens <= 8u) {
+        row_stride = a.max_comp_groups;
+        fits_ws = true;
+        return;
+    }
+    uint32_t max_cg = 0u;
+    for (uint32_t i = 0u; i < a.tokens; ++i) {
+        int32_t p = a.position[i];
+        uint32_t cg = (p >= 0) ? (static_cast<uint32_t>(p + 1) >> 2u) : 0u;
+        if (cg > a.max_comp_groups) {
+            cg = a.max_comp_groups;
+        }
+        if (cg > max_cg) {
+            max_cg = cg;
         }
     }
+    if (max_cg <= kQsaGroupBudget) {
+        row_stride = max_cg;
+        fits_ws = true;
+        return;
+    }
+    row_stride = (max_cg + 3u) & ~3u;
+    if (row_stride > a.max_comp_groups) {
+        row_stride = a.max_comp_groups;
+    }
+    uint64_t cap_floats = 8ULL * static_cast<uint64_t>(a.max_comp_groups);
+    fits_ws = (static_cast<uint64_t>(a.tokens) * static_cast<uint64_t>(row_stride) <= cap_floats);
+}
+
+// Shared 256-thread 11-11-10 radix top-512 + ascending bitonic sort epilogue over `sc_row[0..complete_groups-1]`
+// given live Pass-1 histogram in `s_hist[0..2047]`.
+__device__ __forceinline__ void radix_topk_256_epilogue(const float* sc_row, uint32_t complete_groups, uint32_t* s_hist,
+                                                        uint32_t* s_cand_key, uint32_t* s_cand_idx, int32_t* s_dst,
+                                                        uint32_t* s_warp_buf, uint32_t* s_found_b, uint32_t* s_found_c,
+                                                        uint32_t* s_rem_k, uint32_t* s_write_cnt, uint32_t* s_cand_cnt,
+                                                        int32_t* topk_groups, int32_t* topk_counts, uint32_t t,
+                                                        uint32_t tid) {
+    uint32_t warp_id = tid >> 5u;
+    uint32_t lane = tid & 31u;
+
+    radix_find_bucket_256(s_hist, 2048u, kQsaGroupBudget, s_warp_buf, s_found_b, s_found_c, s_rem_k);
+    uint32_t b1 = *s_found_b;
+    uint32_t c1 = *s_found_c;
+    uint32_t rem1 = *s_rem_k;
+    uint32_t pref1 = b1 << 21u;
+
+    if (tid == 0u) {
+        *s_write_cnt = 0u;
+        *s_cand_cnt = 0u;
+        topk_counts[t] = static_cast<int32_t>(kQsaGroupBudget);
+    }
+#pragma unroll
+    for (uint32_t i = tid; i < 2048u; i += 256u) {
+        s_hist[i] = 0u;
+    }
+    __syncthreads();
+
+    bool aligned_sc = ((reinterpret_cast<uintptr_t>(sc_row) & 15u) == 0u);
+    auto pass1_item = [&](uint32_t g, float sc) {
+        uint32_t key = float_to_sortable_u32(sc);
+        uint32_t top11 = key >> 21u;
+        if (top11 > b1 || (top11 == b1 && c1 == rem1)) {
+            uint32_t pos = atomicAdd(s_write_cnt, 1u);
+            if (pos < kQsaGroupBudget) {
+                s_dst[pos] = static_cast<int32_t>(g);
+            }
+        } else if (top11 == b1) {
+            uint32_t mid11 = (key >> 10u) & 0x7FFu;
+            atomicAdd(&s_hist[mid11], 1u);
+            if (c1 <= kQsaRadixCandCap) {
+                uint32_t cp = atomicAdd(s_cand_cnt, 1u);
+                if (cp < kQsaRadixCandCap) {
+                    s_cand_key[cp] = key;
+                    s_cand_idx[cp] = g;
+                }
+            }
+        }
+    };
+
+    if (aligned_sc) {
+        uint32_t vec_n = complete_groups >> 2u;
+        const float4* sc4 = reinterpret_cast<const float4*>(sc_row);
+        for (uint32_t vi = tid; vi < vec_n; vi += 256u) {
+            float4 v = sc4[vi];
+            uint32_t g0 = vi << 2u;
+            pass1_item(g0 + 0u, v.x);
+            pass1_item(g0 + 1u, v.y);
+            pass1_item(g0 + 2u, v.z);
+            pass1_item(g0 + 3u, v.w);
+        }
+        uint32_t tail_g = (vec_n << 2u) + tid;
+        if (tail_g < complete_groups) {
+            pass1_item(tail_g, sc_row[tail_g]);
+        }
+    } else {
+        for (uint32_t g = tid; g < complete_groups; g += 256u) {
+            pass1_item(g, sc_row[g]);
+        }
+    }
+    __syncthreads();
+
+    bool done = (c1 == rem1);
+    uint32_t thresh = 0u;
+
+    if (!done) {
+        radix_find_bucket_256(s_hist, 2048u, rem1, s_warp_buf, s_found_b, s_found_c, s_rem_k);
+        uint32_t b2 = *s_found_b;
+        uint32_t c2 = *s_found_c;
+        uint32_t rem2 = *s_rem_k;
+        uint32_t pref2 = pref1 | (b2 << 10u);
+
+#pragma unroll
+        for (uint32_t i = tid; i < 1024u; i += 256u) {
+            s_hist[i] = 0u;
+        }
+        __syncthreads();
+
+        if (c1 <= kQsaRadixCandCap) {
+            uint32_t n_cand = *s_cand_cnt;
+            for (uint32_t i = tid; i < n_cand; i += 256u) {
+                uint32_t key = s_cand_key[i];
+                uint32_t mid11 = (key >> 10u) & 0x7FFu;
+                if (mid11 > b2 || (mid11 == b2 && c2 == rem2)) {
+                    uint32_t pos = atomicAdd(s_write_cnt, 1u);
+                    if (pos < kQsaGroupBudget) {
+                        s_dst[pos] = static_cast<int32_t>(s_cand_idx[i]);
+                    }
+                } else if (mid11 == b2) {
+                    atomicAdd(&s_hist[key & 0x3FFu], 1u);
+                }
+            }
+            __syncthreads();
+
+            if (c2 == rem2) {
+                done = true;
+            } else {
+                radix_find_bucket_256(s_hist, 1024u, rem2, s_warp_buf, s_found_b, s_found_c, s_rem_k);
+                uint32_t b3 = *s_found_b;
+                uint32_t c3 = *s_found_c;
+                uint32_t rem3 = *s_rem_k;
+                thresh = pref2 | b3;
+
+                for (uint32_t i = tid; i < n_cand; i += 256u) {
+                    uint32_t key = s_cand_key[i];
+                    if ((key >> 10u) == (pref2 >> 10u)) {
+                        if (key > thresh || (key == thresh && c3 == rem3)) {
+                            uint32_t pos = atomicAdd(s_write_cnt, 1u);
+                            if (pos < kQsaGroupBudget) {
+                                s_dst[pos] = static_cast<int32_t>(s_cand_idx[i]);
+                            }
+                        }
+                    }
+                }
+                __syncthreads();
+                done = (c3 == rem3);
+            }
+        } else {
+            auto pass2_item = [&](uint32_t g, float sc) {
+                uint32_t key = float_to_sortable_u32(sc);
+                if ((key >> 21u) == b1) {
+                    uint32_t mid11 = (key >> 10u) & 0x7FFu;
+                    if (mid11 > b2 || (mid11 == b2 && c2 == rem2)) {
+                        uint32_t pos = atomicAdd(s_write_cnt, 1u);
+                        if (pos < kQsaGroupBudget) {
+                            s_dst[pos] = static_cast<int32_t>(g);
+                        }
+                    } else if (mid11 == b2) {
+                        atomicAdd(&s_hist[key & 0x3FFu], 1u);
+                    }
+                }
+            };
+            if (aligned_sc) {
+                uint32_t vec_n = complete_groups >> 2u;
+                const float4* sc4 = reinterpret_cast<const float4*>(sc_row);
+                for (uint32_t vi = tid; vi < vec_n; vi += 256u) {
+                    float4 v = sc4[vi];
+                    uint32_t g0 = vi << 2u;
+                    pass2_item(g0 + 0u, v.x);
+                    pass2_item(g0 + 1u, v.y);
+                    pass2_item(g0 + 2u, v.z);
+                    pass2_item(g0 + 3u, v.w);
+                }
+                uint32_t tail_g = (vec_n << 2u) + tid;
+                if (tail_g < complete_groups) {
+                    pass2_item(tail_g, sc_row[tail_g]);
+                }
+            } else {
+                for (uint32_t g = tid; g < complete_groups; g += 256u) {
+                    pass2_item(g, sc_row[g]);
+                }
+            }
+            __syncthreads();
+
+            if (c2 == rem2) {
+                done = true;
+            } else {
+                radix_find_bucket_256(s_hist, 1024u, rem2, s_warp_buf, s_found_b, s_found_c, s_rem_k);
+                uint32_t b3 = *s_found_b;
+                uint32_t c3 = *s_found_c;
+                uint32_t rem3 = *s_rem_k;
+                thresh = pref2 | b3;
+
+                auto pass3_item = [&](uint32_t g, float sc) {
+                    uint32_t key = float_to_sortable_u32(sc);
+                    if ((key >> 10u) == (pref2 >> 10u)) {
+                        if (key > thresh || (key == thresh && c3 == rem3)) {
+                            uint32_t pos = atomicAdd(s_write_cnt, 1u);
+                            if (pos < kQsaGroupBudget) {
+                                s_dst[pos] = static_cast<int32_t>(g);
+                            }
+                        }
+                    }
+                };
+                if (aligned_sc) {
+                    uint32_t vec_n = complete_groups >> 2u;
+                    const float4* sc4 = reinterpret_cast<const float4*>(sc_row);
+                    for (uint32_t vi = tid; vi < vec_n; vi += 256u) {
+                        float4 v = sc4[vi];
+                        uint32_t g0 = vi << 2u;
+                        pass3_item(g0 + 0u, v.x);
+                        pass3_item(g0 + 1u, v.y);
+                        pass3_item(g0 + 2u, v.z);
+                        pass3_item(g0 + 3u, v.w);
+                    }
+                    uint32_t tail_g = (vec_n << 2u) + tid;
+                    if (tail_g < complete_groups) {
+                        pass3_item(tail_g, sc_row[tail_g]);
+                    }
+                } else {
+                    for (uint32_t g = tid; g < complete_groups; g += 256u) {
+                        pass3_item(g, sc_row[g]);
+                    }
+                }
+                __syncthreads();
+                done = (c3 == rem3);
+            }
+        }
+    }
+
+    if (!done) {
+        uint32_t wpos = *s_write_cnt;
+        for (uint32_t g_base = 0u; g_base < complete_groups && wpos < kQsaGroupBudget; g_base += 256u) {
+            uint32_t g = g_base + tid;
+            bool match = (g < complete_groups) && (float_to_sortable_u32(sc_row[g]) == thresh);
+            uint32_t mask = __ballot_sync(0xFFFFFFFFu, match);
+            uint32_t lane_off = __popc(mask & ((1u << lane) - 1u));
+            uint32_t warp_cnt = __popc(mask);
+            if (lane == 0u) {
+                s_warp_buf[warp_id] = warp_cnt;
+            }
+            __syncthreads();
+
+            uint32_t warp_off = 0u;
+            uint32_t blk_cnt = 0u;
+#pragma unroll
+            for (uint32_t w = 0u; w < 8u; ++w) {
+                if (w < warp_id) {
+                    warp_off += s_warp_buf[w];
+                }
+                blk_cnt += s_warp_buf[w];
+            }
+            if (match) {
+                uint32_t out_i = wpos + warp_off + lane_off;
+                if (out_i < kQsaGroupBudget) {
+                    s_dst[out_i] = static_cast<int32_t>(g);
+                }
+            }
+            wpos += blk_cnt;
+            __syncthreads();
+        }
+    }
+
+#pragma unroll 1
+    for (uint32_t k = 2u; k <= kQsaGroupBudget; k <<= 1u) {
+#pragma unroll 1
+        for (uint32_t j = k >> 1u; j > 0u; j >>= 1u) {
+            uint32_t i = ((tid & ~(j - 1u)) << 1u) | (tid & (j - 1u));
+            uint32_t ixj = i | j;
+            int32_t a_v = s_dst[i];
+            int32_t b_v = s_dst[ixj];
+            bool asc = ((i & k) == 0u);
+            if ((a_v > b_v) == asc) {
+                s_dst[i] = b_v;
+                s_dst[ixj] = a_v;
+            }
+            if (j >= 32u) {
+                __syncthreads();
+            } else {
+                __syncwarp();
+            }
+        }
+        if (k >= 32u) {
+            __syncthreads();
+        }
+    }
+
+    int32_t* dst = topk_groups + static_cast<uint64_t>(t) * kQsaGroupBudget;
+    dst[tid] = s_dst[tid];
+    dst[tid + 256u] = s_dst[tid + 256u];
 }
 
 // Score compressed key groups and select deterministic top-512 groups via fused 11-11-10 radix select.
 // Grid: (tokens, 1, 1), Block: (256, 1, 1).
-// Uses quarter-warp scoring (8 lanes x 2 uint4 = 128 dims -> 32 groups/wave, 3-step SHFL),
-// 2-stage software-pipelined LDG.128 across iterations, and warp-aggregated `__match_any_sync` histogram.
 __global__ void __launch_bounds__(256, 2) qsa_indexer_score_topk(QsaIdxScoreArgs a) {
     alignas(16) __shared__ __nv_bfloat16 s_q_bf16[kQsaIdxHeads][kQsaIdxDim];
     __shared__ uint32_t s_hist[2048];
@@ -798,7 +1319,6 @@ __global__ void __launch_bounds__(256, 2) qsa_indexer_score_topk(QsaIdxScoreArgs
         complete_groups = a.max_comp_groups;
     }
 
-    // Fast path: <= 512 complete groups (context <= 2051) -> attend to all causal tokens.
     if (sl <= 0 || complete_groups <= kQsaGroupBudget) {
         if (tid == 0u) {
             a.topk_counts[t] = 0;
@@ -809,7 +1329,6 @@ __global__ void __launch_bounds__(256, 2) qsa_indexer_score_topk(QsaIdxScoreArgs
     uint32_t warp_id = tid >> 5u;
     uint32_t lane = tid & 31u;
 
-    // Zero 2048-bin Pass-1 histogram while warps 0..3 normalize + partial-RoPE all 4 Q heads in parallel.
 #pragma unroll
     for (uint32_t i = tid; i < 2048u; i += 256u) {
         s_hist[i] = 0u;
@@ -841,8 +1360,8 @@ __global__ void __launch_bounds__(256, 2) qsa_indexer_score_topk(QsaIdxScoreArgs
         float qn2 = __bfloat162float(__float2bfloat16(q2 * inv_rms * w2));
         float qn3 = __bfloat162float(__float2bfloat16(q3 * inv_rms * w3));
 
-        float c = a.rope_cos[static_cast<uint64_t>(p) * kQsaRopeHalf + lane];
-        float s = a.rope_sin[static_cast<uint64_t>(p) * kQsaRopeHalf + lane];
+        float c, s;
+        rope_cos_sin_qsa_f64(static_cast<uint32_t>(p), lane, c, s);
         float out0 = qn0 * c - qn1 * s;
         float out1 = qn1 * c + qn0 * s;
 
@@ -853,10 +1372,8 @@ __global__ void __launch_bounds__(256, 2) qsa_indexer_score_topk(QsaIdxScoreArgs
     }
     __syncthreads();
 
-    // Step 2: Quarter-warp scoring (8 lanes x 2 uint4 = 128 dims -> 32 groups/wave),
-    // 2-stage software-pipelined across loop iterations with warp-aggregated Pass-1 histogram.
-    uint32_t qw_id = tid >> 3u; // 0..31 quarter-warps per block
-    uint32_t ql = tid & 7u;     // 0..7 lane within quarter-warp (16 dims/lane = 2 uint4)
+    uint32_t qw_id = tid >> 3u;
+    uint32_t ql = tid & 7u;
     uint32_t d_off = ql * 16u;
 
     float q0[16];
@@ -898,14 +1415,29 @@ __global__ void __launch_bounds__(256, 2) qsa_indexer_score_topk(QsaIdxScoreArgs
         load_q_head(3u, q3);
     }
 
-    const __nv_bfloat16* comp_k = reinterpret_cast<const __nv_bfloat16*>(
-                                      a.rec_state + static_cast<uint64_t>(sl) * a.rec_slot_stride + a.off_idx_comp_k) +
-                                  static_cast<uint64_t>(a.qsa_layer_idx) * a.max_comp_groups * kQsaIdxDim;
+    constexpr uint64_t kIdxGroupsPerPage = kQsaPageTokens / kQsaCompressRatio; // 4
+    uint64_t idx_page_stride = static_cast<uint64_t>(a.num_qsa_layers) * kIdxGroupsPerPage * kQsaIdxDim;
+    uint64_t idx_page_bytes = idx_page_stride * sizeof(__nv_bfloat16);
+    uint64_t live_idx_pages = (a.idx_cap != nullptr) ? (a.idx_cap[0] / idx_page_bytes) : 0xFFFFFFFFFFFFFFFFULL;
+    const __nv_bfloat16* idx_vram_layer =
+        a.idx_cache + static_cast<uint64_t>(a.qsa_layer_idx) * kIdxGroupsPerPage * kQsaIdxDim;
+    const __nv_bfloat16* idx_host_layer =
+        a.idx_host + static_cast<uint64_t>(a.qsa_layer_idx) * kIdxGroupsPerPage * kQsaIdxDim;
+
+    auto idx_group_src = [&](uint32_t g) -> const __nv_bfloat16* {
+        uint64_t page = static_cast<uint64_t>(g) >> 2u;
+        uint64_t sub_g = static_cast<uint64_t>(g) & 3u;
+        const __nv_bfloat16* base = (page < live_idx_pages)
+                                        ? (idx_vram_layer + page * idx_page_stride)
+                                        : (idx_host_layer + (page - live_idx_pages) * idx_page_stride);
+        return base + sub_g * kQsaIdxDim;
+    };
+
     float* sc_row = a.scores_ws + static_cast<uint64_t>(t) * a.max_comp_groups;
 
     uint32_t n_full32 = complete_groups & ~31u;
     if (n_full32 > 0u) {
-        const __nv_bfloat16* kp = comp_k + static_cast<uint64_t>(qw_id) * kQsaIdxDim + d_off;
+        const __nv_bfloat16* kp = idx_group_src(qw_id) + d_off;
         uint4 cur_lo = *reinterpret_cast<const uint4*>(kp);
         uint4 cur_hi = *reinterpret_cast<const uint4*>(kp + 8u);
 
@@ -913,7 +1445,7 @@ __global__ void __launch_bounds__(256, 2) qsa_indexer_score_topk(QsaIdxScoreArgs
             uint4 nxt_lo = make_uint4(0u, 0u, 0u, 0u);
             uint4 nxt_hi = make_uint4(0u, 0u, 0u, 0u);
             if (base + 32u < n_full32) {
-                const __nv_bfloat16* kp_nxt = kp + 32u * kQsaIdxDim;
+                const __nv_bfloat16* kp_nxt = idx_group_src(base + 32u + qw_id) + d_off;
                 nxt_lo = *reinterpret_cast<const uint4*>(kp_nxt);
                 nxt_hi = *reinterpret_cast<const uint4*>(kp_nxt + 8u);
             }
@@ -926,7 +1458,6 @@ __global__ void __launch_bounds__(256, 2) qsa_indexer_score_topk(QsaIdxScoreArgs
             }
             warp_agg_hist_add(s_hist, float_to_sortable_u32(sc) >> 21u, is_leader, lane);
 
-            kp += 32u * kQsaIdxDim;
             cur_lo = nxt_lo;
             cur_hi = nxt_hi;
         }
@@ -937,7 +1468,7 @@ __global__ void __launch_bounds__(256, 2) qsa_indexer_score_topk(QsaIdxScoreArgs
         uint4 klo = make_uint4(0u, 0u, 0u, 0u);
         uint4 khi = make_uint4(0u, 0u, 0u, 0u);
         if (valid_g) {
-            const __nv_bfloat16* kp = comp_k + static_cast<uint64_t>(g) * kQsaIdxDim + d_off;
+            const __nv_bfloat16* kp = idx_group_src(g) + d_off;
             klo = *reinterpret_cast<const uint4*>(kp);
             khi = *reinterpret_cast<const uint4*>(kp + 8u);
         }
@@ -950,275 +1481,212 @@ __global__ void __launch_bounds__(256, 2) qsa_indexer_score_topk(QsaIdxScoreArgs
     }
     __syncthreads();
 
-    // Step 3: Pass 1 (bits 31..21) parallel bucket selection over live 2048-bin histogram.
-    radix_find_bucket_256(s_hist, 2048u, kQsaGroupBudget, s_warp_buf, &s_found_b, &s_found_c, &s_rem_k);
-    uint32_t b1 = s_found_b;
-    uint32_t c1 = s_found_c;
-    uint32_t rem1 = s_rem_k;
-    uint32_t pref1 = b1 << 21u;
+    radix_topk_256_epilogue(sc_row, complete_groups, s_hist, s_cand_key, s_cand_idx, s_dst, s_warp_buf, &s_found_b,
+                            &s_found_c, &s_rem_k, &s_write_cnt, &s_cand_cnt, a.topk_groups, a.topk_counts, t, tid);
+}
 
-    if (tid == 0u) {
-        s_write_cnt = 0u;
-        s_cand_cnt = 0u;
-        a.topk_counts[t] = static_cast<int32_t>(kQsaGroupBudget);
-    }
-#pragma unroll
-    for (uint32_t i = tid; i < 2048u; i += 256u) {
-        s_hist[i] = 0u;
-    }
-    __syncthreads();
+// Long-context prefill fallback when `tokens * row_stride > 8 * max_comp_groups` (e.g. prefill beyond 16K..1M):
+// reuses the fixed `[8, max_comp_groups]` `scores_ws` buffer across `num_slots = min(gridDim.x, cap / row_stride) >= 8`
+// concurrent CTAs, using identical BF16 MMA scoring + 11-11-10 radix top-512 for 100% bit-exact chunk invariance!
+// Grid: `(64, 1, 1)` (`when tokens >= 9`), Block: `(256, 1, 1)`.
+__global__ void __launch_bounds__(256, 1) qsa_indexer_score_topk_chunked(QsaIdxScoreArgs a) {
+    alignas(16) __shared__ __nv_bfloat16 s_q[8][136]; // 2,176 B (rows 0..3 = 4 Q heads, rows 4..7 = 0)
+    __shared__ uint32_t s_hist[2048];                 // 8,192 B
+    __shared__ alignas(16) union {
+        __nv_bfloat16 k_tile[8][16][136]; // 34,816 B (8 warps x 16 groups x 136 BF16)
+        struct {
+            uint32_t cand_key[kQsaRadixCandCap]; // 8,192 B
+            uint32_t cand_idx[kQsaRadixCandCap]; // 8,192 B
+            int32_t dst[kQsaGroupBudget];        // 2,048 B
+        } radix;
+    } s_u;
+    __shared__ uint32_t s_warp_buf[8];
+    __shared__ uint32_t s_found_b;
+    __shared__ uint32_t s_found_c;
+    __shared__ uint32_t s_rem_k;
+    __shared__ uint32_t s_write_cnt;
+    __shared__ uint32_t s_cand_cnt;
 
-    // Single vectorized `float4` scan of `sc_row`: emit `top11 > b1` (or `== b1` if exact), collect `top11 == b1`
-    // candidates into SMEM (when c1 <= 2048), and build Pass-2 histogram (bits 20..10).
-    bool aligned_sc = ((reinterpret_cast<uintptr_t>(sc_row) & 15u) == 0u);
-    auto pass1_item = [&](uint32_t g, float sc) {
-        uint32_t key = float_to_sortable_u32(sc);
-        uint32_t top11 = key >> 21u;
-        if (top11 > b1 || (top11 == b1 && c1 == rem1)) {
-            uint32_t pos = atomicAdd(&s_write_cnt, 1u);
-            if (pos < kQsaGroupBudget) {
-                s_dst[pos] = static_cast<int32_t>(g);
+    uint32_t row_stride = 0u;
+    bool fits_ws = true;
+    compute_idx_scores_layout(a, row_stride, fits_ws);
+    if (fits_ws || row_stride == 0u) {
+        return;
+    }
+
+    uint64_t cap_floats = 8ULL * static_cast<uint64_t>(a.max_comp_groups);
+    uint32_t num_slots = static_cast<uint32_t>(cap_floats / static_cast<uint64_t>(row_stride));
+    if (num_slots == 0u) {
+        num_slots = 1u;
+    }
+    if (num_slots > gridDim.x) {
+        num_slots = gridDim.x;
+    }
+    if (blockIdx.x >= num_slots) {
+        return;
+    }
+
+    uint32_t tid = threadIdx.x;
+    uint32_t warp_id = tid >> 5u; // 0..7
+    uint32_t lane = tid & 31u;    // 0..31
+    int32_t sl = a.slot[0];
+    uint32_t max_p = a.max_comp_groups * kQsaCompressRatio - 1u;
+    float* sc_row = a.scores_ws + static_cast<uint64_t>(blockIdx.x) * row_stride;
+
+    constexpr uint64_t kIdxGroupsPerPage = kQsaPageTokens / kQsaCompressRatio; // 4
+    uint64_t idx_page_stride = static_cast<uint64_t>(a.num_qsa_layers) * kIdxGroupsPerPage * kQsaIdxDim;
+    uint64_t idx_page_bytes = idx_page_stride * sizeof(__nv_bfloat16);
+    uint64_t live_idx_pages = (a.idx_cap != nullptr) ? (a.idx_cap[0] / idx_page_bytes) : 0xFFFFFFFFFFFFFFFFULL;
+    const __nv_bfloat16* idx_vram_layer =
+        a.idx_cache + static_cast<uint64_t>(a.qsa_layer_idx) * kIdxGroupsPerPage * kQsaIdxDim;
+    const __nv_bfloat16* idx_host_layer =
+        a.idx_host + static_cast<uint64_t>(a.qsa_layer_idx) * kIdxGroupsPerPage * kQsaIdxDim;
+
+    uint32_t cp_r0 = lane >> 4u;
+    uint32_t cp_col = (lane & 15u) * 8u;
+    uint32_t ldsm_a_row = lane & 15u;
+    uint32_t ldsm_a_col = (lane >> 4u) * 8u;
+    uint32_t ldsm_b_row = lane & 7u;
+    uint32_t ldsm_b_col = ((lane >> 3u) & 1u) * 8u;
+    uint32_t group_id = lane >> 2u;  // 0..7
+    uint32_t tid_in_grp = lane & 3u; // 0..3
+    constexpr float kInvSqrt128 = 0.08838834764831845f;
+
+    float w0 = 1.0f + __bfloat162float(a.q_norm_w[0u + lane]);
+    float w1 = 1.0f + __bfloat162float(a.q_norm_w[32u + lane]);
+    float w2 = 1.0f + __bfloat162float(a.q_norm_w[64u + lane]);
+    float w3 = 1.0f + __bfloat162float(a.q_norm_w[96u + lane]);
+
+    for (uint32_t t = blockIdx.x; t < a.tokens; t += num_slots) {
+        int32_t p = a.position[t];
+        uint32_t complete_groups = (p >= 0) ? (static_cast<uint32_t>(p + 1) >> 2u) : 0u;
+        if (complete_groups > a.max_comp_groups) {
+            complete_groups = a.max_comp_groups;
+        }
+        if (sl <= 0 || complete_groups <= kQsaGroupBudget) {
+            if (tid == 0u) {
+                a.topk_counts[t] = 0;
             }
-        } else if (top11 == b1) {
-            uint32_t mid11 = (key >> 10u) & 0x7FFu;
-            atomicAdd(&s_hist[mid11], 1u);
-            if (c1 <= kQsaRadixCandCap) {
-                uint32_t cp = atomicAdd(&s_cand_cnt, 1u);
-                if (cp < kQsaRadixCandCap) {
-                    s_cand_key[cp] = key;
-                    s_cand_idx[cp] = g;
-                }
-            }
+            __syncthreads();
+            continue;
         }
-    };
-
-    if (aligned_sc) {
-        uint32_t vec_n = complete_groups >> 2u;
-        const float4* sc4 = reinterpret_cast<const float4*>(sc_row);
-        for (uint32_t vi = tid; vi < vec_n; vi += 256u) {
-            float4 v = sc4[vi];
-            uint32_t g0 = vi << 2u;
-            pass1_item(g0 + 0u, v.x);
-            pass1_item(g0 + 1u, v.y);
-            pass1_item(g0 + 2u, v.z);
-            pass1_item(g0 + 3u, v.w);
-        }
-        uint32_t tail_g = (vec_n << 2u) + tid;
-        if (tail_g < complete_groups) {
-            pass1_item(tail_g, sc_row[tail_g]);
-        }
-    } else {
-        for (uint32_t g = tid; g < complete_groups; g += 256u) {
-            pass1_item(g, sc_row[g]);
-        }
-    }
-    __syncthreads();
-
-    bool done = (c1 == rem1);
-    uint32_t thresh = 0u;
-
-    if (!done) {
-        // Pass 2 (bits 20..10) bucket selection.
-        radix_find_bucket_256(s_hist, 2048u, rem1, s_warp_buf, &s_found_b, &s_found_c, &s_rem_k);
-        uint32_t b2 = s_found_b;
-        uint32_t c2 = s_found_c;
-        uint32_t rem2 = s_rem_k;
-        uint32_t pref2 = pref1 | (b2 << 10u);
 
 #pragma unroll
-        for (uint32_t i = tid; i < 1024u; i += 256u) {
+        for (uint32_t i = tid; i < 2048u; i += 256u) {
             s_hist[i] = 0u;
+        }
+
+        if (warp_id < kQsaIdxHeads) {
+            uint32_t h = warp_id;
+            uint32_t idx_s = (a.idx_stride != 0u) ? a.idx_stride : 640u;
+            const __nv_bfloat16* qp = a.idx_qk + static_cast<uint64_t>(t) * idx_s + h * kQsaIdxDim;
+            float q0 = __bfloat162float(qp[0u + lane]);
+            float q1 = __bfloat162float(qp[32u + lane]);
+            float q2 = __bfloat162float(qp[64u + lane]);
+            float q3 = __bfloat162float(qp[96u + lane]);
+
+            float sq0 = warp_reduce_sum(q0 * q0);
+            float sq1 = warp_reduce_sum(q1 * q1);
+            float sq2 = warp_reduce_sum(q2 * q2);
+            float sq3 = warp_reduce_sum(q3 * q3);
+            float sum_sq = __shfl_sync(0xFFFFFFFFu, ((sq0 + sq1) + sq2) + sq3, 0);
+            float inv_rms = rsqrtf(sum_sq * (1.0f / static_cast<float>(kQsaIdxDim)) + 1e-6f);
+
+            float qn0 = __bfloat162float(__float2bfloat16(q0 * inv_rms * w0));
+            float qn1 = __bfloat162float(__float2bfloat16(q1 * inv_rms * w1));
+            float qn2 = __bfloat162float(__float2bfloat16(q2 * inv_rms * w2));
+            float qn3 = __bfloat162float(__float2bfloat16(q3 * inv_rms * w3));
+
+            uint32_t rp = static_cast<uint32_t>(p);
+            if (rp > max_p) {
+                rp = max_p;
+            }
+            float c, s;
+            rope_cos_sin_qsa_f64(rp, lane, c, s);
+            float out0 = qn0 * c - qn1 * s;
+            float out1 = qn1 * c + qn0 * s;
+
+            s_q[h][0u + lane] = __float2bfloat16(out0);
+            s_q[h][32u + lane] = __float2bfloat16(out1);
+            s_q[h][64u + lane] = __float2bfloat16(qn2);
+            s_q[h][96u + lane] = __float2bfloat16(qn3);
+        } else {
+            __nv_bfloat16 z = __float2bfloat16(0.0f);
+            s_q[warp_id][0u + lane] = z;
+            s_q[warp_id][32u + lane] = z;
+            s_q[warp_id][64u + lane] = z;
+            s_q[warp_id][96u + lane] = z;
         }
         __syncthreads();
 
-        if (c1 <= kQsaRadixCandCap) {
-            // Fast SMEM path: Pass 2 emit + Pass 3 histogram over <= 2048 candidates (0 global reads!).
-            uint32_t n_cand = s_cand_cnt;
-            for (uint32_t i = tid; i < n_cand; i += 256u) {
-                uint32_t key = s_cand_key[i];
-                uint32_t mid11 = (key >> 10u) & 0x7FFu;
-                if (mid11 > b2 || (mid11 == b2 && c2 == rem2)) {
-                    uint32_t pos = atomicAdd(&s_write_cnt, 1u);
-                    if (pos < kQsaGroupBudget) {
-                        s_dst[pos] = static_cast<int32_t>(s_cand_idx[i]);
-                    }
-                } else if (mid11 == b2) {
-                    atomicAdd(&s_hist[key & 0x3FFu], 1u);
-                }
-            }
-            __syncthreads();
-
-            if (c2 == rem2) {
-                done = true;
-            } else {
-                radix_find_bucket_256(s_hist, 1024u, rem2, s_warp_buf, &s_found_b, &s_found_c, &s_rem_k);
-                uint32_t b3 = s_found_b;
-                uint32_t c3 = s_found_c;
-                uint32_t rem3 = s_rem_k;
-                thresh = pref2 | b3;
-
-                for (uint32_t i = tid; i < n_cand; i += 256u) {
-                    uint32_t key = s_cand_key[i];
-                    if ((key >> 10u) == (pref2 >> 10u)) {
-                        if (key > thresh || (key == thresh && c3 == rem3)) {
-                            uint32_t pos = atomicAdd(&s_write_cnt, 1u);
-                            if (pos < kQsaGroupBudget) {
-                                s_dst[pos] = static_cast<int32_t>(s_cand_idx[i]);
-                            }
-                        }
-                    }
-                }
-                __syncthreads();
-                done = (c3 == rem3);
-            }
-        } else {
-            // Global fallback when > 2048 groups share the same 11-bit prefix (e.g. massive ties).
-            auto pass2_item = [&](uint32_t g, float sc) {
-                uint32_t key = float_to_sortable_u32(sc);
-                if ((key >> 21u) == b1) {
-                    uint32_t mid11 = (key >> 10u) & 0x7FFu;
-                    if (mid11 > b2 || (mid11 == b2 && c2 == rem2)) {
-                        uint32_t pos = atomicAdd(&s_write_cnt, 1u);
-                        if (pos < kQsaGroupBudget) {
-                            s_dst[pos] = static_cast<int32_t>(g);
-                        }
-                    } else if (mid11 == b2) {
-                        atomicAdd(&s_hist[key & 0x3FFu], 1u);
-                    }
-                }
-            };
-            if (aligned_sc) {
-                uint32_t vec_n = complete_groups >> 2u;
-                const float4* sc4 = reinterpret_cast<const float4*>(sc_row);
-                for (uint32_t vi = tid; vi < vec_n; vi += 256u) {
-                    float4 v = sc4[vi];
-                    uint32_t g0 = vi << 2u;
-                    pass2_item(g0 + 0u, v.x);
-                    pass2_item(g0 + 1u, v.y);
-                    pass2_item(g0 + 2u, v.z);
-                    pass2_item(g0 + 3u, v.w);
-                }
-                uint32_t tail_g = (vec_n << 2u) + tid;
-                if (tail_g < complete_groups) {
-                    pass2_item(tail_g, sc_row[tail_g]);
-                }
-            } else {
-                for (uint32_t g = tid; g < complete_groups; g += 256u) {
-                    pass2_item(g, sc_row[g]);
-                }
-            }
-            __syncthreads();
-
-            if (c2 == rem2) {
-                done = true;
-            } else {
-                radix_find_bucket_256(s_hist, 1024u, rem2, s_warp_buf, &s_found_b, &s_found_c, &s_rem_k);
-                uint32_t b3 = s_found_b;
-                uint32_t c3 = s_found_c;
-                uint32_t rem3 = s_rem_k;
-                thresh = pref2 | b3;
-
-                auto pass3_item = [&](uint32_t g, float sc) {
-                    uint32_t key = float_to_sortable_u32(sc);
-                    if ((key >> 10u) == (pref2 >> 10u)) {
-                        if (key > thresh || (key == thresh && c3 == rem3)) {
-                            uint32_t pos = atomicAdd(&s_write_cnt, 1u);
-                            if (pos < kQsaGroupBudget) {
-                                s_dst[pos] = static_cast<int32_t>(g);
-                            }
-                        }
-                    }
-                };
-                if (aligned_sc) {
-                    uint32_t vec_n = complete_groups >> 2u;
-                    const float4* sc4 = reinterpret_cast<const float4*>(sc_row);
-                    for (uint32_t vi = tid; vi < vec_n; vi += 256u) {
-                        float4 v = sc4[vi];
-                        uint32_t g0 = vi << 2u;
-                        pass3_item(g0 + 0u, v.x);
-                        pass3_item(g0 + 1u, v.y);
-                        pass3_item(g0 + 2u, v.z);
-                        pass3_item(g0 + 3u, v.w);
-                    }
-                    uint32_t tail_g = (vec_n << 2u) + tid;
-                    if (tail_g < complete_groups) {
-                        pass3_item(tail_g, sc_row[tail_g]);
+        uint32_t n_tiles = (complete_groups + 15u) >> 4u;
+        for (uint32_t ti = warp_id; ti < n_tiles; ti += 8u) {
+            uint32_t g_tile = ti << 4u;
+            uint4 z4 = {0u, 0u, 0u, 0u};
+#pragma unroll
+            for (uint32_t rb = 0u; rb < 16u; rb += 2u) {
+                uint32_t r = rb + cp_r0;
+                uint32_t g = g_tile + r;
+                if (g < complete_groups) {
+                    uint64_t page = static_cast<uint64_t>(g) >> 2u;
+                    uint64_t sub_g = static_cast<uint64_t>(g) & 3u;
+                    if (page < live_idx_pages) {
+                        const __nv_bfloat16* src =
+                            idx_vram_layer + page * idx_page_stride + sub_g * kQsaIdxDim + cp_col;
+                        cp_async_cg_16(&s_u.k_tile[warp_id][r][cp_col], src);
+                    } else {
+                        const __nv_bfloat16* src =
+                            idx_host_layer + (page - live_idx_pages) * idx_page_stride + sub_g * kQsaIdxDim + cp_col;
+                        *reinterpret_cast<uint4*>(&s_u.k_tile[warp_id][r][cp_col]) =
+                            *reinterpret_cast<const uint4*>(src);
                     }
                 } else {
-                    for (uint32_t g = tid; g < complete_groups; g += 256u) {
-                        pass3_item(g, sc_row[g]);
-                    }
+                    *reinterpret_cast<uint4*>(&s_u.k_tile[warp_id][r][cp_col]) = z4;
                 }
-                __syncthreads();
-                done = (c3 == rem3);
             }
-        }
-    }
+            cp_async_commit();
+            cp_async_wait_all();
+            __syncwarp();
 
-    // Parallel 256-thread exact ascending tie-break for `key == thresh` when genuine boundary ties exist.
-    if (!done) {
-        uint32_t wpos = s_write_cnt;
-        for (uint32_t g_base = 0u; g_base < complete_groups && wpos < kQsaGroupBudget; g_base += 256u) {
-            uint32_t g = g_base + tid;
-            bool match = (g < complete_groups) && (float_to_sortable_u32(sc_row[g]) == thresh);
-            uint32_t mask = __ballot_sync(0xFFFFFFFFu, match);
-            uint32_t lane_off = __popc(mask & ((1u << lane) - 1u));
-            uint32_t warp_cnt = __popc(mask);
-            if (lane == 0u) {
-                s_warp_buf[warp_id] = warp_cnt;
-            }
-            __syncthreads();
-
-            uint32_t warp_off = 0u;
-            uint32_t blk_cnt = 0u;
+            float d0 = 0.0f;
+            float d1 = 0.0f;
+            float d2 = 0.0f;
+            float d3 = 0.0f;
 #pragma unroll
-            for (uint32_t w = 0u; w < 8u; ++w) {
-                if (w < warp_id) {
-                    warp_off += s_warp_buf[w];
-                }
-                blk_cnt += s_warp_buf[w];
+            for (uint32_t k = 0u; k < kQsaIdxDim; k += 16u) {
+                uint32_t a0, a1, a2, a3;
+                uint32_t b0, b1;
+                ldmatrix_x4_b16(a0, a1, a2, a3, &s_u.k_tile[warp_id][ldsm_a_row][k + ldsm_a_col]);
+                ldmatrix_x2_b16(b0, b1, &s_q[ldsm_b_row][k + ldsm_b_col]);
+                mma_m16n8k16_bf16_acc(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
             }
-            if (match) {
-                uint32_t out_i = wpos + warp_off + lane_off;
-                if (out_i < kQsaGroupBudget) {
-                    s_dst[out_i] = static_cast<int32_t>(g);
-                }
-            }
-            wpos += blk_cnt;
-            __syncthreads();
-        }
-    }
 
-    // Deterministic ascending bitonic sort of s_dst[0..511].
-    // Intra-warp sub-stages (j <= 16) touch only [warp*64 .. warp*64+63], cutting block barriers from 45 to 15.
-#pragma unroll 1
-    for (uint32_t k = 2u; k <= kQsaGroupBudget; k <<= 1u) {
-#pragma unroll 1
-        for (uint32_t j = k >> 1u; j > 0u; j >>= 1u) {
-            uint32_t i = ((tid & ~(j - 1u)) << 1u) | (tid & (j - 1u));
-            uint32_t ixj = i | j;
-            int32_t a_v = s_dst[i];
-            int32_t b_v = s_dst[ixj];
-            bool asc = ((i & k) == 0u);
-            if ((a_v > b_v) == asc) {
-                s_dst[i] = b_v;
-                s_dst[ixj] = a_v;
-            }
-            if (j >= 32u) {
-                __syncthreads();
-            } else {
-                __syncwarp();
-            }
-        }
-        if (k >= 32u) {
-            __syncthreads();
-        }
-    }
+            float p0 = fmaxf(d0, 0.0f) + fmaxf(d1, 0.0f);
+            float p1 = fmaxf(d2, 0.0f) + fmaxf(d3, 0.0f);
+            float sc0 = (p0 + __shfl_xor_sync(0xFFFFFFFFu, p0, 1)) * kInvSqrt128;
+            float sc1 = (p1 + __shfl_xor_sync(0xFFFFFFFFu, p1, 1)) * kInvSqrt128;
 
-    // Coalesced write of sorted top-512 groups.
-    int32_t* dst = a.topk_groups + static_cast<uint64_t>(t) * kQsaGroupBudget;
-    dst[tid] = s_dst[tid];
-    dst[tid + 256u] = s_dst[tid + 256u];
+            uint32_t g0 = g_tile + group_id;
+            uint32_t g1 = g0 + 8u;
+            bool ok0 = (tid_in_grp == 0u && g0 < complete_groups);
+            bool ok1 = (tid_in_grp == 0u && g1 < complete_groups);
+            if (ok0) {
+                sc_row[g0] = sc0;
+            }
+            if (ok1) {
+                sc_row[g1] = sc1;
+            }
+            warp_agg_hist_add(s_hist, float_to_sortable_u32(sc0) >> 21u, ok0, lane);
+            warp_agg_hist_add(s_hist, float_to_sortable_u32(sc1) >> 21u, ok1, lane);
+            __syncwarp();
+        }
+        __syncthreads();
+
+        radix_topk_256_epilogue(sc_row, complete_groups, s_hist, s_u.radix.cand_key, s_u.radix.cand_idx, s_u.radix.dst,
+                                s_warp_buf, &s_found_b, &s_found_c, &s_rem_k, &s_write_cnt, &s_cand_cnt, a.topk_groups,
+                                a.topk_counts, t, tid);
+        __syncthreads();
+    }
 }
 
 // Stage 1 of split-SM QSA indexer: stream `comp_k` ONCE across all 128 SMs and score up to 8 tokens/CTA
@@ -1236,6 +1704,13 @@ __global__ void __launch_bounds__(128, 2) qsa_indexer_score_split(QsaIdxScoreArg
     int32_t sl = a.slot[0];
     uint32_t t_base = blockIdx.x * 8u;
     if (sl <= 0 || t_base >= a.tokens) {
+        return;
+    }
+
+    uint32_t row_stride = 0u;
+    bool fits_ws = true;
+    compute_idx_scores_layout(a, row_stride, fits_ws);
+    if (!fits_ws || row_stride == 0u) {
         return;
     }
 
@@ -1275,58 +1750,66 @@ __global__ void __launch_bounds__(128, 2) qsa_indexer_score_split(QsaIdxScoreArg
     }
 
     // Normalize + partial-RoPE all active tokens' 4 Q heads into `s_q[nt][0..7][0..127]` across 4 warps.
+    // Compute `(c, s)` ONCE per token (not 4x per head) and reuse across all 4 Q heads in registers!
     uint32_t n_nt = (n_tok_blk + 1u) >> 1u; // 1..4 N-tiles (each covers 2 tokens x 4 heads = 8 rows)
     uint32_t max_p = a.max_comp_groups * kQsaCompressRatio - 1u;
+    uint32_t idx_s = (a.idx_stride != 0u) ? a.idx_stride : 640u;
     float w0 = 1.0f + __bfloat162float(a.q_norm_w[0u + lane]);
     float w1 = 1.0f + __bfloat162float(a.q_norm_w[32u + lane]);
     float w2 = 1.0f + __bfloat162float(a.q_norm_w[64u + lane]);
     float w3 = 1.0f + __bfloat162float(a.q_norm_w[96u + lane]);
 
-    for (uint32_t qi = warp; qi < n_nt * 8u; qi += 4u) {
-        uint32_t nt = qi >> 3u;
-        uint32_t r = qi & 7u;
-        uint32_t lt = (nt << 1u) + (r >> 2u);
-        uint32_t h = r & 3u;
+    for (uint32_t lt = warp; lt < n_nt * 2u; lt += 4u) {
+        uint32_t nt = lt >> 1u;
+        uint32_t r_base = (lt & 1u) << 2u;
         if (lt < n_tok_blk && s_cg[lt] > kQsaGroupBudget) {
             uint32_t t = t_base + lt;
-            uint32_t idx_s = (a.idx_stride != 0u) ? a.idx_stride : 640u;
-            const __nv_bfloat16* qp = a.idx_qk + static_cast<uint64_t>(t) * idx_s + h * kQsaIdxDim;
-            float q0 = __bfloat162float(qp[0u + lane]);
-            float q1 = __bfloat162float(qp[32u + lane]);
-            float q2 = __bfloat162float(qp[64u + lane]);
-            float q3 = __bfloat162float(qp[96u + lane]);
-
-            float sq0 = warp_reduce_sum(q0 * q0);
-            float sq1 = warp_reduce_sum(q1 * q1);
-            float sq2 = warp_reduce_sum(q2 * q2);
-            float sq3 = warp_reduce_sum(q3 * q3);
-            float sum_sq = __shfl_sync(0xFFFFFFFFu, ((sq0 + sq1) + sq2) + sq3, 0);
-            float inv_rms = rsqrtf(sum_sq * (1.0f / static_cast<float>(kQsaIdxDim)) + 1e-6f);
-
-            float qn0 = __bfloat162float(__float2bfloat16(q0 * inv_rms * w0));
-            float qn1 = __bfloat162float(__float2bfloat16(q1 * inv_rms * w1));
-            float qn2 = __bfloat162float(__float2bfloat16(q2 * inv_rms * w2));
-            float qn3 = __bfloat162float(__float2bfloat16(q3 * inv_rms * w3));
-
             uint32_t rp = static_cast<uint32_t>(s_pos[lt]);
             if (rp > max_p) {
                 rp = max_p;
             }
-            float c = a.rope_cos[static_cast<uint64_t>(rp) * kQsaRopeHalf + lane];
-            float s = a.rope_sin[static_cast<uint64_t>(rp) * kQsaRopeHalf + lane];
-            float out0 = qn0 * c - qn1 * s;
-            float out1 = qn1 * c + qn0 * s;
+            float c, s;
+            rope_cos_sin_qsa_f64(rp, lane, c, s);
+            const __nv_bfloat16* qp_tok = a.idx_qk + static_cast<uint64_t>(t) * idx_s;
+#pragma unroll
+            for (uint32_t h = 0u; h < kQsaIdxHeads; ++h) {
+                const __nv_bfloat16* qp = qp_tok + h * kQsaIdxDim;
+                float q0 = __bfloat162float(qp[0u + lane]);
+                float q1 = __bfloat162float(qp[32u + lane]);
+                float q2 = __bfloat162float(qp[64u + lane]);
+                float q3 = __bfloat162float(qp[96u + lane]);
 
-            s_q[nt][r][0u + lane] = __float2bfloat16(out0);
-            s_q[nt][r][32u + lane] = __float2bfloat16(out1);
-            s_q[nt][r][64u + lane] = __float2bfloat16(qn2);
-            s_q[nt][r][96u + lane] = __float2bfloat16(qn3);
+                float sq0 = warp_reduce_sum(q0 * q0);
+                float sq1 = warp_reduce_sum(q1 * q1);
+                float sq2 = warp_reduce_sum(q2 * q2);
+                float sq3 = warp_reduce_sum(q3 * q3);
+                float sum_sq = __shfl_sync(0xFFFFFFFFu, ((sq0 + sq1) + sq2) + sq3, 0);
+                float inv_rms = rsqrtf(sum_sq * (1.0f / static_cast<float>(kQsaIdxDim)) + 1e-6f);
+
+                float qn0 = __bfloat162float(__float2bfloat16(q0 * inv_rms * w0));
+                float qn1 = __bfloat162float(__float2bfloat16(q1 * inv_rms * w1));
+                float qn2 = __bfloat162float(__float2bfloat16(q2 * inv_rms * w2));
+                float qn3 = __bfloat162float(__float2bfloat16(q3 * inv_rms * w3));
+
+                float out0 = qn0 * c - qn1 * s;
+                float out1 = qn1 * c + qn0 * s;
+
+                uint32_t r = r_base + h;
+                s_q[nt][r][0u + lane] = __float2bfloat16(out0);
+                s_q[nt][r][32u + lane] = __float2bfloat16(out1);
+                s_q[nt][r][64u + lane] = __float2bfloat16(qn2);
+                s_q[nt][r][96u + lane] = __float2bfloat16(qn3);
+            }
         } else {
             __nv_bfloat16 z = __float2bfloat16(0.0f);
-            s_q[nt][r][0u + lane] = z;
-            s_q[nt][r][32u + lane] = z;
-            s_q[nt][r][64u + lane] = z;
-            s_q[nt][r][96u + lane] = z;
+#pragma unroll
+            for (uint32_t h = 0u; h < kQsaIdxHeads; ++h) {
+                uint32_t r = r_base + h;
+                s_q[nt][r][0u + lane] = z;
+                s_q[nt][r][32u + lane] = z;
+                s_q[nt][r][64u + lane] = z;
+                s_q[nt][r][96u + lane] = z;
+            }
         }
     }
     __syncthreads();
@@ -1343,9 +1826,14 @@ __global__ void __launch_bounds__(128, 2) qsa_indexer_score_split(QsaIdxScoreArg
         return;
     }
 
-    const __nv_bfloat16* comp_k = reinterpret_cast<const __nv_bfloat16*>(
-                                      a.rec_state + static_cast<uint64_t>(sl) * a.rec_slot_stride + a.off_idx_comp_k) +
-                                  static_cast<uint64_t>(a.qsa_layer_idx) * a.max_comp_groups * kQsaIdxDim;
+    constexpr uint64_t kIdxGroupsPerPage = kQsaPageTokens / kQsaCompressRatio; // 4
+    uint64_t idx_page_stride = static_cast<uint64_t>(a.num_qsa_layers) * kIdxGroupsPerPage * kQsaIdxDim;
+    uint64_t idx_page_bytes = idx_page_stride * sizeof(__nv_bfloat16);
+    uint64_t live_idx_pages = (a.idx_cap != nullptr) ? (a.idx_cap[0] / idx_page_bytes) : 0xFFFFFFFFFFFFFFFFULL;
+    const __nv_bfloat16* idx_vram_layer =
+        a.idx_cache + static_cast<uint64_t>(a.qsa_layer_idx) * kIdxGroupsPerPage * kQsaIdxDim;
+    const __nv_bfloat16* idx_host_layer =
+        a.idx_host + static_cast<uint64_t>(a.qsa_layer_idx) * kIdxGroupsPerPage * kQsaIdxDim;
 
     uint32_t cp_r0 = lane >> 4u;         // 0..1 (2 rows per wave x 8 waves = 16 rows)
     uint32_t cp_col = (lane & 15u) * 8u; // 0, 8, ..., 120 (16B per lane -> 256B full row)
@@ -1359,15 +1847,37 @@ __global__ void __launch_bounds__(128, 2) qsa_indexer_score_split(QsaIdxScoreArg
 
     auto issue_k_tile = [&](uint32_t ti, uint32_t buf) {
         uint32_t g_base = ti << 4u;
-        uint4 z = {0u, 0u, 0u, 0u};
+        uint64_t page0 = static_cast<uint64_t>(g_base) >> 2u;
+        if (g_base + 16u <= max_cg && page0 + 4ULL <= live_idx_pages) {
 #pragma unroll
-        for (uint32_t rb = 0u; rb < 16u; rb += 2u) {
-            uint32_t r = rb + cp_r0;
-            uint32_t g = g_base + r;
-            if (g < max_cg) {
-                cp_async_cg_16(&s_k[warp][buf][r][cp_col], comp_k + static_cast<uint64_t>(g) * kQsaIdxDim + cp_col);
-            } else {
-                *reinterpret_cast<uint4*>(&s_k[warp][buf][r][cp_col]) = z;
+            for (uint32_t rb = 0u; rb < 16u; rb += 2u) {
+                uint32_t r = rb + cp_r0;
+                uint64_t page = page0 + (r >> 2u);
+                uint64_t sub_g = r & 3u;
+                const __nv_bfloat16* src = idx_vram_layer + page * idx_page_stride + sub_g * kQsaIdxDim + cp_col;
+                cp_async_cg_16(&s_k[warp][buf][r][cp_col], src);
+            }
+        } else {
+            uint4 z = {0u, 0u, 0u, 0u};
+#pragma unroll
+            for (uint32_t rb = 0u; rb < 16u; rb += 2u) {
+                uint32_t r = rb + cp_r0;
+                uint32_t g = g_base + r;
+                if (g < max_cg) {
+                    uint64_t page = static_cast<uint64_t>(g) >> 2u;
+                    uint64_t sub_g = static_cast<uint64_t>(g) & 3u;
+                    if (page < live_idx_pages) {
+                        const __nv_bfloat16* src =
+                            idx_vram_layer + page * idx_page_stride + sub_g * kQsaIdxDim + cp_col;
+                        cp_async_cg_16(&s_k[warp][buf][r][cp_col], src);
+                    } else {
+                        const __nv_bfloat16* src =
+                            idx_host_layer + (page - live_idx_pages) * idx_page_stride + sub_g * kQsaIdxDim + cp_col;
+                        *reinterpret_cast<uint4*>(&s_k[warp][buf][r][cp_col]) = *reinterpret_cast<const uint4*>(src);
+                    }
+                } else {
+                    *reinterpret_cast<uint4*>(&s_k[warp][buf][r][cp_col]) = z;
+                }
             }
         }
         cp_async_commit();
@@ -1423,7 +1933,7 @@ __global__ void __launch_bounds__(128, 2) qsa_indexer_score_split(QsaIdxScoreArg
             float sc1 = (p1 + __shfl_xor_sync(0xFFFFFFFFu, p1, 1)) * kInvSqrt128;
 
             if (tid_in_grp == 0u && act0) {
-                float* sc_row = a.scores_ws + static_cast<uint64_t>(t_base + lt0) * a.max_comp_groups;
+                float* sc_row = a.scores_ws + static_cast<uint64_t>(t_base + lt0) * row_stride;
                 if (g0 < cg0) {
                     sc_row[g0] = sc0;
                 }
@@ -1431,7 +1941,7 @@ __global__ void __launch_bounds__(128, 2) qsa_indexer_score_split(QsaIdxScoreArg
                     sc_row[g1] = sc1;
                 }
             } else if (tid_in_grp == 2u && act1) {
-                float* sc_row = a.scores_ws + static_cast<uint64_t>(t_base + lt1) * a.max_comp_groups;
+                float* sc_row = a.scores_ws + static_cast<uint64_t>(t_base + lt1) * row_stride;
                 if (g0 < cg1) {
                     sc_row[g0] = sc0;
                 }
@@ -1465,6 +1975,13 @@ __global__ void __launch_bounds__(512, 2) qsa_indexer_radix_topk(QsaIdxScoreArgs
         return;
     }
 
+    uint32_t row_stride = 0u;
+    bool fits_ws = true;
+    compute_idx_scores_layout(a, row_stride, fits_ws);
+    if (!fits_ws) {
+        return;
+    }
+
     int32_t p = a.position[t];
     int32_t sl = a.slot[0];
     uint32_t complete_groups = (p >= 0) ? (static_cast<uint32_t>(p + 1) >> 2u) : 0u;
@@ -1489,7 +2006,7 @@ __global__ void __launch_bounds__(512, 2) qsa_indexer_radix_topk(QsaIdxScoreArgs
     }
     __syncthreads();
 
-    const float* sc_row = a.scores_ws + static_cast<uint64_t>(t) * a.max_comp_groups;
+    const float* sc_row = a.scores_ws + static_cast<uint64_t>(t) * row_stride;
     bool aligned_sc = ((reinterpret_cast<uintptr_t>(sc_row) & 15u) == 0u);
 
     // Step 1: Vectorized `float4` L2 scan with uniform-wave warp-aggregated Pass-1 histogram (512 threads = 2048/wave).
@@ -1894,15 +2411,22 @@ __global__ void __launch_bounds__(256, 3) qsa_sparse_gqa_attn_and_gate(QsaAttnAr
         constexpr uint64_t kVPageOffset = static_cast<uint64_t>(kQsaPageTokens) * kTokStride; // 8192 BF16s = 16 KiB
         uint32_t lane_off = lane * 8u;
 
-        // Loop-invariant layer+head+lane base pointer and per-page stride (V is always kp + kVPageOffset).
-        const __nv_bfloat16* kv_layer_base = a.kv_cache +
-                                             static_cast<uint64_t>(a.qsa_layer_idx) * (2ULL * kVPageOffset) +
-                                             static_cast<uint64_t>(kh) * kQsaHeadDim + lane_off;
+        // Loop-invariant layer+head+lane base pointers and per-page stride (V is always kp + kVPageOffset).
+        uint64_t layer_head_off = static_cast<uint64_t>(a.qsa_layer_idx) * (2ULL * kVPageOffset) +
+                                  static_cast<uint64_t>(kh) * kQsaHeadDim + lane_off;
+        const __nv_bfloat16* kv_vram_base = reinterpret_cast<const __nv_bfloat16*>(a.kv_cache) + layer_head_off;
+        const __nv_bfloat16* kv_host_base = reinterpret_cast<const __nv_bfloat16*>(a.kv_host) + layer_head_off;
         uint64_t page_stride = static_cast<uint64_t>(a.num_qsa_layers) * (2ULL * kVPageOffset);
+        uint64_t page_bytes = page_stride * sizeof(__nv_bfloat16);
+        uint64_t live_vram_pages = (a.kv_cap != nullptr) ? (a.kv_cap[0] / page_bytes) : 0xFFFFFFFFFFFFFFFFULL;
+
+        auto page_k_base = [&](uint64_t page) -> const __nv_bfloat16* {
+            return (page < live_vram_pages) ? (kv_vram_base + page * page_stride)
+                                            : (kv_host_base + (page - live_vram_pages) * page_stride);
+        };
 
         auto group_k_ptr = [&](uint32_t g) -> const __nv_bfloat16* {
-            return kv_layer_base + (static_cast<uint64_t>(g >> 2u)) * page_stride +
-                   (static_cast<uint64_t>(g & 3u) << 11u);
+            return page_k_base(static_cast<uint64_t>(g >> 2u)) + (static_cast<uint64_t>(g & 3u) << 11u);
         };
 
         uint32_t tail_start = 0u;
@@ -2014,7 +2538,7 @@ __global__ void __launch_bounds__(256, 3) qsa_sparse_gqa_attn_and_gate(QsaAttnAr
             if (k_pos < a.max_context) {
                 uint64_t page = static_cast<uint64_t>(k_pos) >> 4u;
                 uint64_t off = static_cast<uint64_t>(k_pos) & 15u;
-                const __nv_bfloat16* k_p = kv_layer_base + page * page_stride + off * kTokStride;
+                const __nv_bfloat16* k_p = page_k_base(page) + off * kTokStride;
 
                 uint4 k_raw = *reinterpret_cast<const uint4*>(k_p);
                 uint4 v_raw = *reinterpret_cast<const uint4*>(k_p + kVPageOffset);
@@ -2070,13 +2594,9 @@ __global__ void __launch_bounds__(256, 3) qsa_sparse_gqa_attn_and_gate(QsaAttnAr
     a.attn_out[out_off] = __float2bfloat16(attn_bf * sigmoid_dev(g_val));
 }
 
-// GQA 8:1 head-fused BF16 Tensor Core (`mma.sync.aligned.m16n8k16`) FlashAttention + Split-K FlashDecoding.
-// Loads K and V ONCE across all 8 Q heads sharing KV head `kh = blockIdx.y` (8x KV bandwidth reduction!).
-// Uses 4-stage `cp.async.cg` double-buffering per warp (0 barriers inside KV loop), 0-conflict `ldmatrix`
-// (`x4` for K, `x4.trans` for V^T, `x2` for Q and P^T), and exact IEEE `expf` + FP32 division.
-// Grid: `(1, 2, 32)` for `tokens == 1`, `(tokens, 2, 8)` for `2 <= tokens <= 8` (bit-exact `8` vs `4+4`!),
-//       `(tokens, 2, 1)` for `tokens >= 9` (fused gate, single launch). Block: `(128, 1, 1)`.
-__global__ void __launch_bounds__(128, 2) qsa_sparse_gqa_attn_mma(QsaAttnMmaArgs a) {
+} // extern "C"
+
+template <bool FP8_KV> __device__ __forceinline__ void qsa_sparse_gqa_attn_mma_impl(QsaAttnMmaArgs a) {
     // 4,352 B: all 8 Q heads for `kh`, split into lo [0..127] and hi [128..255], stride 136 (0 bank conflicts).
     alignas(16) __shared__ __nv_bfloat16 s_q[2][8][136];
     // 34,816 B union: double-buffered per-warp [16, 128] K/V half-tiles vs final 4-warp merge buffer.
@@ -2157,14 +2677,30 @@ __global__ void __launch_bounds__(128, 2) qsa_sparse_gqa_attn_mma(QsaAttnMmaArgs
         constexpr uint64_t kVPageOffset = static_cast<uint64_t>(kQsaPageTokens) * kTokStride; // 8192 BF16 = 16 KiB
         constexpr float kScale = 0.0625f;                                                     // 1 / sqrt(256)
 
-        const __nv_bfloat16* kv_layer_base = a.kv_cache +
-                                             static_cast<uint64_t>(a.qsa_layer_idx) * (2ULL * kVPageOffset) +
-                                             static_cast<uint64_t>(kh) * kQsaHeadDim;
+        uint64_t layer_head_off =
+            static_cast<uint64_t>(a.qsa_layer_idx) * (2ULL * kVPageOffset) + static_cast<uint64_t>(kh) * kQsaHeadDim;
+        const __nv_bfloat16* kv_vram_base = reinterpret_cast<const __nv_bfloat16*>(a.kv_cache) + layer_head_off;
+        const __nv_bfloat16* kv_host_base = reinterpret_cast<const __nv_bfloat16*>(a.kv_host) + layer_head_off;
         uint64_t page_stride = static_cast<uint64_t>(a.num_qsa_layers) * (2ULL * kVPageOffset);
+        uint64_t fp8_layer_off = static_cast<uint64_t>(a.qsa_layer_idx) * (2ULL * kFp8HalfPageBytes);
+        const uint8_t* kv_vram_fp8 = reinterpret_cast<const uint8_t*>(a.kv_cache) + fp8_layer_off;
+        const uint8_t* kv_host_fp8 = reinterpret_cast<const uint8_t*>(a.kv_host) + fp8_layer_off;
+        uint64_t fp8_page_bytes = static_cast<uint64_t>(a.num_qsa_layers) * (2ULL * kFp8HalfPageBytes);
+        uint64_t page_bytes = FP8_KV ? fp8_page_bytes : (page_stride * sizeof(__nv_bfloat16));
+        uint64_t live_vram_pages = (a.kv_cap != nullptr) ? (a.kv_cap[0] / page_bytes) : 0xFFFFFFFFFFFFFFFFULL;
 
-        auto group_k_ptr = [&](uint32_t g) -> const __nv_bfloat16* {
-            return kv_layer_base + static_cast<uint64_t>(g >> 2u) * page_stride +
-                   (static_cast<uint64_t>(g & 3u) << 11u);
+        auto group_k_ptr = [&](uint32_t g, bool& is_vram) -> const __nv_bfloat16* {
+            uint64_t page = static_cast<uint64_t>(g >> 2u);
+            is_vram = (page < live_vram_pages);
+            if constexpr (!FP8_KV) {
+                const __nv_bfloat16* pbase = is_vram ? (kv_vram_base + page * page_stride)
+                                                     : (kv_host_base + (page - live_vram_pages) * page_stride);
+                return pbase + (static_cast<uint64_t>(g & 3u) << 11u);
+            } else {
+                const uint8_t* pbase = is_vram ? (kv_vram_fp8 + page * fp8_page_bytes)
+                                               : (kv_host_fp8 + (page - live_vram_pages) * fp8_page_bytes);
+                return reinterpret_cast<const __nv_bfloat16*>(pbase);
+            }
         };
 
         uint32_t total_kv = static_cast<uint32_t>(q_pos + 1);
@@ -2196,7 +2732,7 @@ __global__ void __launch_bounds__(128, 2) qsa_sparse_gqa_attn_mma(QsaAttnMmaArgs
             uint32_t ldsm_vt_col = ((lane >> 3u) & 1u) * 8u;
 
             auto build_tile_desc = [&](uint32_t step, const __nv_bfloat16* gp[4], uint32_t& mask) {
-                mask = 0u;
+                mask = FP8_KV ? 0u : 0x000F0000u;
                 gp[0] = nullptr;
                 gp[1] = nullptr;
                 gp[2] = nullptr;
@@ -2210,15 +2746,37 @@ __global__ void __launch_bounds__(128, 2) qsa_sparse_gqa_attn_mma(QsaAttnMmaArgs
                         if (idx < total_groups) {
                             int32_t g = (topk_cnt > 0) ? s_grp[idx] : static_cast<int32_t>(idx);
                             if (g >= 0 && (static_cast<uint32_t>(g) * kQsaCompressRatio + 3u) < a.max_context) {
-                                gp[sub] = group_k_ptr(static_cast<uint32_t>(g));
+                                bool is_vram = true;
+                                gp[sub] = group_k_ptr(static_cast<uint32_t>(g), is_vram);
                                 mask |= (0xFu << (sub * 4u));
+                                if constexpr (!FP8_KV) {
+                                    if (!is_vram) {
+                                        mask &= ~(1u << (16u + sub));
+                                    }
+                                } else {
+                                    uint32_t tok0 = (static_cast<uint32_t>(g) & 3u) << 2u;
+                                    mask |= (tok0 << (16u + sub * 4u));
+                                }
                             }
                         }
                     }
                 } else {
                     uint64_t page = static_cast<uint64_t>(tail_start) >> 4u;
                     uint64_t off = static_cast<uint64_t>(tail_start) & 15u;
-                    gp[0] = kv_layer_base + page * page_stride + off * kTokStride;
+                    bool is_vram = (page < live_vram_pages);
+                    if constexpr (!FP8_KV) {
+                        gp[0] = (is_vram ? (kv_vram_base + page * page_stride)
+                                         : (kv_host_base + (page - live_vram_pages) * page_stride)) +
+                                off * kTokStride;
+                        if (!is_vram) {
+                            mask &= ~(1u << 16u);
+                        }
+                    } else {
+                        const uint8_t* pbase = is_vram ? (kv_vram_fp8 + page * fp8_page_bytes)
+                                                       : (kv_host_fp8 + (page - live_vram_pages) * fp8_page_bytes);
+                        gp[0] = reinterpret_cast<const __nv_bfloat16*>(pbase);
+                        mask |= (static_cast<uint32_t>(off) << 16u);
+                    }
 #pragma unroll
                     for (uint32_t j = 0u; j < 3u; ++j) {
                         if (j < tail_cnt && (tail_start + j) < a.max_context) {
@@ -2231,18 +2789,83 @@ __global__ void __launch_bounds__(128, 2) qsa_sparse_gqa_attn_mma(QsaAttnMmaArgs
             auto issue_half_tile = [&](const __nv_bfloat16* const gp[4], uint32_t mask, uint64_t elem_off,
                                        uint32_t buf) {
                 uint4 z = {0u, 0u, 0u, 0u};
+                if constexpr (!FP8_KV) {
+                    if ((mask & 0x000F0000u) == 0x000F0000u) {
 #pragma unroll
-                for (uint32_t rb = 0u; rb < 16u; rb += 2u) {
-                    uint32_t r = rb + cp_r0;
-                    if (((mask >> r) & 1u) != 0u) {
-                        uint32_t sub = r >> 2u;
-                        uint32_t j = r & 3u;
-                        cp_async_cg_16(&s_u.tile[warp][buf][r][cp_col], gp[sub] + elem_off + j * kTokStride + cp_col);
+                        for (uint32_t rb = 0u; rb < 16u; rb += 2u) {
+                            uint32_t r = rb + cp_r0;
+                            if (((mask >> r) & 1u) != 0u) {
+                                uint32_t sub = r >> 2u;
+                                uint32_t j = r & 3u;
+                                const __nv_bfloat16* src = gp[sub] + elem_off + j * kTokStride + cp_col;
+                                cp_async_cg_16(&s_u.tile[warp][buf][r][cp_col], src);
+                            } else {
+                                *reinterpret_cast<uint4*>(&s_u.tile[warp][buf][r][cp_col]) = z;
+                            }
+                        }
                     } else {
-                        *reinterpret_cast<uint4*>(&s_u.tile[warp][buf][r][cp_col]) = z;
+#pragma unroll
+                        for (uint32_t rb = 0u; rb < 16u; rb += 2u) {
+                            uint32_t r = rb + cp_r0;
+                            if (((mask >> r) & 1u) != 0u) {
+                                uint32_t sub = r >> 2u;
+                                uint32_t j = r & 3u;
+                                const __nv_bfloat16* src = gp[sub] + elem_off + j * kTokStride + cp_col;
+                                if (((mask >> (16u + sub)) & 1u) != 0u) {
+                                    cp_async_cg_16(&s_u.tile[warp][buf][r][cp_col], src);
+                                } else {
+                                    *reinterpret_cast<uint4*>(&s_u.tile[warp][buf][r][cp_col]) =
+                                        *reinterpret_cast<const uint4*>(src);
+                                }
+                            } else {
+                                *reinterpret_cast<uint4*>(&s_u.tile[warp][buf][r][cp_col]) = z;
+                            }
+                        }
+                    }
+                    cp_async_commit();
+                } else {
+                    uint64_t half_byte_off = (elem_off >= kVPageOffset) ? kFp8HalfPageBytes : 0ULL;
+                    uint32_t col_off = static_cast<uint32_t>(elem_off & 128ULL) + cp_col;
+                    uint32_t grp_idx = col_off >> 5u;
+#pragma unroll
+                    for (uint32_t rb_blk = 0u; rb_blk < 16u; rb_blk += 8u) {
+                        uint2 raw0, raw1, raw2, raw3;
+                        __half sc0, sc1, sc2, sc3;
+                        uint32_t r0 = rb_blk + 0u + cp_r0;
+                        uint32_t r1 = rb_blk + 2u + cp_r0;
+                        uint32_t r2 = rb_blk + 4u + cp_r0;
+                        uint32_t r3 = rb_blk + 6u + cp_r0;
+                        bool v0 = ((mask >> r0) & 1u) != 0u;
+                        bool v1 = ((mask >> r1) & 1u) != 0u;
+                        bool v2 = ((mask >> r2) & 1u) != 0u;
+                        bool v3 = ((mask >> r3) & 1u) != 0u;
+                        auto ld_row = [&](uint32_t r, bool valid, uint2& raw, __half& sc) {
+                            if (valid) {
+                                uint32_t sub = r >> 2u;
+                                uint32_t j = r & 3u;
+                                uint32_t tok0 = (mask >> (16u + sub * 4u)) & 0xFu;
+                                uint32_t row_idx = (tok0 + j) * kQsaKvHeads + kh;
+                                const uint8_t* hp = reinterpret_cast<const uint8_t*>(gp[sub]) + half_byte_off;
+                                raw = *reinterpret_cast<const uint2*>(
+                                    hp + static_cast<uint64_t>(row_idx) * kQsaHeadDim + col_off);
+                                sc = reinterpret_cast<const __half*>(
+                                    hp + kFp8DataPageBytes)[row_idx * kQsaFp8NumGrps + grp_idx];
+                            }
+                        };
+                        ld_row(r0, v0, raw0, sc0);
+                        ld_row(r1, v1, raw1, sc1);
+                        ld_row(r2, v2, raw2, sc2);
+                        ld_row(r3, v3, raw3, sc3);
+                        *reinterpret_cast<uint4*>(&s_u.tile[warp][buf][r0][cp_col]) =
+                            v0 ? unpack_fp8x8_to_bf16x8(raw0, __half2float(sc0)) : z;
+                        *reinterpret_cast<uint4*>(&s_u.tile[warp][buf][r1][cp_col]) =
+                            v1 ? unpack_fp8x8_to_bf16x8(raw1, __half2float(sc1)) : z;
+                        *reinterpret_cast<uint4*>(&s_u.tile[warp][buf][r2][cp_col]) =
+                            v2 ? unpack_fp8x8_to_bf16x8(raw2, __half2float(sc2)) : z;
+                        *reinterpret_cast<uint4*>(&s_u.tile[warp][buf][r3][cp_col]) =
+                            v3 ? unpack_fp8x8_to_bf16x8(raw3, __half2float(sc3)) : z;
                     }
                 }
-                cp_async_commit();
             };
 
             const __nv_bfloat16* cur_gp[4];
@@ -2255,7 +2878,9 @@ __global__ void __launch_bounds__(128, 2) qsa_sparse_gqa_attn_mma(QsaAttnMmaArgs
 
             for (uint32_t step = 0u; step < my_tiles; ++step) {
                 // Stage 1: Wait K_lo (buf 0) -> compute Q_lo @ K_lo^T -> issue V_lo into buf 0.
-                cp_async_wait_1();
+                if constexpr (!FP8_KV) {
+                    cp_async_wait_1();
+                }
                 __syncwarp();
 
                 float s0 = 0.0f;
@@ -2274,7 +2899,9 @@ __global__ void __launch_bounds__(128, 2) qsa_sparse_gqa_attn_mma(QsaAttnMmaArgs
                 issue_half_tile(cur_gp, cur_mask, kVPageOffset, 0u);
 
                 // Stage 2: Wait K_hi (buf 1) -> compute Q_hi @ K_hi^T -> issue V_hi into buf 1.
-                cp_async_wait_1();
+                if constexpr (!FP8_KV) {
+                    cp_async_wait_1();
+                }
                 __syncwarp();
 
 #pragma unroll
@@ -2295,7 +2922,7 @@ __global__ void __launch_bounds__(128, 2) qsa_sparse_gqa_attn_mma(QsaAttnMmaArgs
                 uint32_t pb1_hi = 0u;
                 uint32_t pb0_lo = 0u;
                 uint32_t pb1_lo = 0u;
-                if (cur_mask != 0u) {
+                if ((cur_mask & 0xFFFFu) != 0u) {
                     bool v0 = ((cur_mask >> group_id) & 1u) != 0u;
                     bool v1 = ((cur_mask >> (group_id + 8u)) & 1u) != 0u;
                     s0 = v0 ? (s0 * kScale) : -1e30f;
@@ -2371,9 +2998,11 @@ __global__ void __launch_bounds__(128, 2) qsa_sparse_gqa_attn_mma(QsaAttnMmaArgs
                 }
 
                 // Stage 4a: Wait V_lo (buf 0) -> compute (P_hi + P_lo) @ V_lo -> prefetch next tile's K_lo into buf 0.
-                cp_async_wait_1();
+                if constexpr (!FP8_KV) {
+                    cp_async_wait_1();
+                }
                 __syncwarp();
-                if (cur_mask != 0u) {
+                if ((cur_mask & 0xFFFFu) != 0u) {
 #pragma unroll
                     for (uint32_t mt = 0u; mt < 8u; ++mt) {
                         uint32_t va0, va1, va2, va3;
@@ -2391,14 +3020,16 @@ __global__ void __launch_bounds__(128, 2) qsa_sparse_gqa_attn_mma(QsaAttnMmaArgs
                 if (has_nxt) {
                     build_tile_desc(step + 1u, nxt_gp, nxt_mask);
                     issue_half_tile(nxt_gp, nxt_mask, 0ULL, 0u);
-                    cp_async_wait_1();
-                } else {
+                    if constexpr (!FP8_KV) {
+                        cp_async_wait_1();
+                    }
+                } else if constexpr (!FP8_KV) {
                     cp_async_wait_all();
                 }
                 __syncwarp();
 
                 // Stage 4b: V_hi (buf 1) is ready -> compute (P_hi + P_lo) @ V_hi -> prefetch next tile's K_hi.
-                if (cur_mask != 0u) {
+                if ((cur_mask & 0xFFFFu) != 0u) {
 #pragma unroll
                     for (uint32_t mt = 0u; mt < 8u; ++mt) {
                         uint32_t va0, va1, va2, va3;
@@ -2511,6 +3142,18 @@ __global__ void __launch_bounds__(128, 2) qsa_sparse_gqa_attn_mma(QsaAttnMmaArgs
     }
 }
 
+extern "C" {
+
+// GQA 8:1 head-fused BF16 Tensor Core (`mma.sync.aligned.m16n8k16`) FlashAttention + Split-K FlashDecoding.
+__global__ void __launch_bounds__(128, 2) qsa_sparse_gqa_attn_mma(QsaAttnMmaArgs a) {
+    qsa_sparse_gqa_attn_mma_impl<false>(a);
+}
+
+// GQA 8:1 head-fused FP8 E4M3FN KV -> BF16 Tensor Core FlashAttention + Split-K FlashDecoding.
+__global__ void __launch_bounds__(128, 2) qsa_sparse_gqa_attn_mma_fp8(QsaAttnMmaArgs a) {
+    qsa_sparse_gqa_attn_mma_impl<true>(a);
+}
+
 // Split-K online-softmax reduction + BF16 rounding + sigmoid output gating for `qsa_sparse_gqa_attn_mma`.
 // Grid: `(tokens, 16, 1)`, Block: `(256, 1, 1)` -> 1 thread per output dim `d = 0..255`.
 __global__ void qsa_sparse_gqa_reduce_gate(QsaReduceGateArgs a) {
@@ -2554,14 +3197,9 @@ __global__ void qsa_sparse_gqa_reduce_gate(QsaReduceGateArgs a) {
     a.attn_out[out_off] = __float2bfloat16(attn_bf * sigmoid_dev(g_val));
 }
 
-// 4-token-per-CTA shared-KV GQA 8:1 BF16 Tensor Core prefill FlashAttention + fused sigmoid gate.
-// Each CTA processes 4 consecutive tokens (1 token x 8 Q heads per warp) sharing ONE double-buffered
-// `[16, 128]` KV SMEM tile loaded cooperatively across all 128 threads (only 2 `cp.async.ca`/thread!).
-// Cuts L2 traffic 4.0x on dense prefill (`prefill_1k` + first 2048 tokens of `prefill_4k`) and ~3.0x on
-// sparse prefill (`prefill_4k_sp` via exact 4-token bitmask group union for contexts <= 8192, with exact
-// arbitrary-context fallback for > 8192). Eliminates warp-merge SMEM & epilogue barriers completely.
-// Grid: `(ceil_div(tokens, 4), 2, 1)` for `tokens >= 9`, Block: `(128, 1, 1)`.
-__global__ void __launch_bounds__(128, 2) qsa_sparse_gqa_prefill_mma(QsaAttnMmaArgs a) {
+} // extern "C"
+
+template <bool FP8_KV> __device__ __forceinline__ void qsa_sparse_gqa_prefill_mma_impl(QsaAttnMmaArgs a) {
     constexpr uint32_t kUnionCap = 2048u; // Exact bitmask union covers contexts up to 8192 tokens!
     // 17,408 B: 4 tokens x 2 D-halves x 8 Q heads x 136 BF16 stride (0 bank conflicts).
     alignas(16) __shared__ __nv_bfloat16 s_q[4][2][8][136];
@@ -2674,14 +3312,30 @@ __global__ void __launch_bounds__(128, 2) qsa_sparse_gqa_prefill_mma(QsaAttnMmaA
         constexpr uint64_t kVPageOffset = static_cast<uint64_t>(kQsaPageTokens) * kTokStride; // 8192 BF16 = 16 KiB
         constexpr float kScale = 0.0625f;                                                     // 1 / sqrt(256)
 
-        const __nv_bfloat16* kv_layer_base = a.kv_cache +
-                                             static_cast<uint64_t>(a.qsa_layer_idx) * (2ULL * kVPageOffset) +
-                                             static_cast<uint64_t>(kh) * kQsaHeadDim;
+        uint64_t layer_head_off =
+            static_cast<uint64_t>(a.qsa_layer_idx) * (2ULL * kVPageOffset) + static_cast<uint64_t>(kh) * kQsaHeadDim;
+        const __nv_bfloat16* kv_vram_base = reinterpret_cast<const __nv_bfloat16*>(a.kv_cache) + layer_head_off;
+        const __nv_bfloat16* kv_host_base = reinterpret_cast<const __nv_bfloat16*>(a.kv_host) + layer_head_off;
         uint64_t page_stride = static_cast<uint64_t>(a.num_qsa_layers) * (2ULL * kVPageOffset);
+        uint64_t fp8_layer_off = static_cast<uint64_t>(a.qsa_layer_idx) * (2ULL * kFp8HalfPageBytes);
+        const uint8_t* kv_vram_fp8 = reinterpret_cast<const uint8_t*>(a.kv_cache) + fp8_layer_off;
+        const uint8_t* kv_host_fp8 = reinterpret_cast<const uint8_t*>(a.kv_host) + fp8_layer_off;
+        uint64_t fp8_page_bytes = static_cast<uint64_t>(a.num_qsa_layers) * (2ULL * kFp8HalfPageBytes);
+        uint64_t page_bytes = FP8_KV ? fp8_page_bytes : (page_stride * sizeof(__nv_bfloat16));
+        uint64_t live_vram_pages = (a.kv_cap != nullptr) ? (a.kv_cap[0] / page_bytes) : 0xFFFFFFFFFFFFFFFFULL;
 
-        auto group_k_ptr = [&](uint32_t g) -> const __nv_bfloat16* {
-            return kv_layer_base + static_cast<uint64_t>(g >> 2u) * page_stride +
-                   (static_cast<uint64_t>(g & 3u) << 11u);
+        auto group_k_ptr = [&](uint32_t g, bool& is_vram) -> const __nv_bfloat16* {
+            uint64_t page = static_cast<uint64_t>(g >> 2u);
+            is_vram = (page < live_vram_pages);
+            if constexpr (!FP8_KV) {
+                const __nv_bfloat16* pbase = is_vram ? (kv_vram_base + page * page_stride)
+                                                     : (kv_host_base + (page - live_vram_pages) * page_stride);
+                return pbase + (static_cast<uint64_t>(g & 3u) << 11u);
+            } else {
+                const uint8_t* pbase = is_vram ? (kv_vram_fp8 + page * fp8_page_bytes)
+                                               : (kv_host_fp8 + (page - live_vram_pages) * fp8_page_bytes);
+                return reinterpret_cast<const __nv_bfloat16*>(pbase);
+            }
         };
 
         // Cooperative 128-thread `cp.async.ca` load of `[16, 128]` into `s_kv[buf]` (ONLY 2 `cp.async`/thread!).
@@ -2697,17 +3351,62 @@ __global__ void __launch_bounds__(128, 2) qsa_sparse_gqa_prefill_mma(QsaAttnMmaA
 
         auto issue_shared_half = [&](const __nv_bfloat16* my_gp, uint32_t my_lmask4, uint64_t elem_off, uint32_t buf) {
             uint4 z = {0u, 0u, 0u, 0u};
+            if constexpr (!FP8_KV) {
+                if ((my_lmask4 & 0x10u) != 0u) {
 #pragma unroll
-            for (uint32_t dr = 0u; dr < 2u; ++dr) {
-                uint32_t j = cp_j0 + dr;
-                uint32_t r = (warp << 2u) + j;
-                if (((my_lmask4 >> j) & 1u) != 0u) {
-                    cp_async_ca_16(&s_kv[buf][r][cp_col], my_gp + elem_off + j * kTokStride + cp_col);
+                    for (uint32_t dr = 0u; dr < 2u; ++dr) {
+                        uint32_t j = cp_j0 + dr;
+                        uint32_t r = (warp << 2u) + j;
+                        if (((my_lmask4 >> j) & 1u) != 0u) {
+                            const __nv_bfloat16* src = my_gp + elem_off + j * kTokStride + cp_col;
+                            cp_async_ca_16(&s_kv[buf][r][cp_col], src);
+                        } else {
+                            *reinterpret_cast<uint4*>(&s_kv[buf][r][cp_col]) = z;
+                        }
+                    }
                 } else {
-                    *reinterpret_cast<uint4*>(&s_kv[buf][r][cp_col]) = z;
+#pragma unroll
+                    for (uint32_t dr = 0u; dr < 2u; ++dr) {
+                        uint32_t j = cp_j0 + dr;
+                        uint32_t r = (warp << 2u) + j;
+                        if (((my_lmask4 >> j) & 1u) != 0u) {
+                            const __nv_bfloat16* src = my_gp + elem_off + j * kTokStride + cp_col;
+                            *reinterpret_cast<uint4*>(&s_kv[buf][r][cp_col]) = *reinterpret_cast<const uint4*>(src);
+                        } else {
+                            *reinterpret_cast<uint4*>(&s_kv[buf][r][cp_col]) = z;
+                        }
+                    }
                 }
+                cp_async_commit();
+            } else {
+                uint64_t half_byte_off = (elem_off >= kVPageOffset) ? kFp8HalfPageBytes : 0ULL;
+                uint32_t col_off = static_cast<uint32_t>(elem_off & 128ULL) + cp_col;
+                uint32_t grp_idx = col_off >> 5u;
+                uint32_t tok0 = (my_lmask4 >> 4u) & 0xFu;
+                uint32_t j0 = cp_j0;
+                uint32_t j1 = cp_j0 + 1u;
+                uint32_t r0 = (warp << 2u) + j0;
+                uint32_t r1 = (warp << 2u) + j1;
+                bool v0 = ((my_lmask4 >> j0) & 1u) != 0u;
+                bool v1 = ((my_lmask4 >> j1) & 1u) != 0u;
+                const uint8_t* hp = reinterpret_cast<const uint8_t*>(my_gp) + half_byte_off;
+                uint2 raw0, raw1;
+                __half sc0, sc1;
+                if (v0) {
+                    uint32_t row0 = (tok0 + j0) * kQsaKvHeads + kh;
+                    raw0 = *reinterpret_cast<const uint2*>(hp + static_cast<uint64_t>(row0) * kQsaHeadDim + col_off);
+                    sc0 = reinterpret_cast<const __half*>(hp + kFp8DataPageBytes)[row0 * kQsaFp8NumGrps + grp_idx];
+                }
+                if (v1) {
+                    uint32_t row1 = (tok0 + j1) * kQsaKvHeads + kh;
+                    raw1 = *reinterpret_cast<const uint2*>(hp + static_cast<uint64_t>(row1) * kQsaHeadDim + col_off);
+                    sc1 = reinterpret_cast<const __half*>(hp + kFp8DataPageBytes)[row1 * kQsaFp8NumGrps + grp_idx];
+                }
+                *reinterpret_cast<uint4*>(&s_kv[buf][r0][cp_col]) =
+                    v0 ? unpack_fp8x8_to_bf16x8(raw0, __half2float(sc0)) : z;
+                *reinterpret_cast<uint4*>(&s_kv[buf][r1][cp_col]) =
+                    v1 ? unpack_fp8x8_to_bf16x8(raw1, __half2float(sc1)) : z;
             }
-            cp_async_commit();
         };
 
         auto run_softmax_and_pv = [&](float s0, float s1, float s2, float s3, uint32_t my_mask, uint32_t& pb0_hi,
@@ -2922,7 +3621,16 @@ __global__ void __launch_bounds__(128, 2) qsa_sparse_gqa_prefill_mma(QsaAttnMmaA
                     uint32_t ts = s_tail_s[warp];
                     uint64_t page = static_cast<uint64_t>(ts) >> 4u;
                     uint64_t off = static_cast<uint64_t>(ts) & 15u;
-                    my_gp = kv_layer_base + page * page_stride + off * kTokStride;
+                    bool is_vram = (page < live_vram_pages);
+                    if constexpr (!FP8_KV) {
+                        my_gp = (is_vram ? (kv_vram_base + page * page_stride)
+                                         : (kv_host_base + (page - live_vram_pages) * page_stride)) +
+                                off * kTokStride;
+                    } else {
+                        const uint8_t* pbase = is_vram ? (kv_vram_fp8 + page * fp8_page_bytes)
+                                                       : (kv_host_fp8 + (page - live_vram_pages) * fp8_page_bytes);
+                        my_gp = reinterpret_cast<const __nv_bfloat16*>(pbase);
+                    }
 #pragma unroll
                     for (uint32_t j = 0u; j < 3u; ++j) {
                         if (j < tc && (ts + j) < a.max_context) {
@@ -2930,13 +3638,21 @@ __global__ void __launch_bounds__(128, 2) qsa_sparse_gqa_prefill_mma(QsaAttnMmaA
                         }
                     }
                     mmask = my_lmask4 << (warp << 2u);
+                    if constexpr (!FP8_KV) {
+                        if (is_vram) {
+                            my_lmask4 |= 0x10u;
+                        }
+                    } else {
+                        my_lmask4 |= (static_cast<uint32_t>(off) << 4u);
+                    }
                 }
             } else if (stream_mode == 0u) {
                 uint32_t g_base = ti << 2u;
                 uint32_t my_g = g_base + warp;
                 if (my_g < max_fg && (my_g * kQsaCompressRatio + 3u) < a.max_context) {
-                    my_gp = group_k_ptr(my_g);
-                    my_lmask4 = 0xFu;
+                    bool is_vram = true;
+                    my_gp = group_k_ptr(my_g, is_vram);
+                    my_lmask4 = FP8_KV ? (0x0Fu | ((my_g & 3u) << 6u)) : (is_vram ? 0x1Fu : 0x0Fu);
                 }
 #pragma unroll
                 for (uint32_t sub = 0u; sub < 4u; ++sub) {
@@ -2949,8 +3665,10 @@ __global__ void __launch_bounds__(128, 2) qsa_sparse_gqa_prefill_mma(QsaAttnMmaA
                 uint32_t idx_base = ti << 2u;
                 uint32_t my_idx = idx_base + warp;
                 if (my_idx < total_u) {
-                    my_gp = group_k_ptr(static_cast<uint32_t>(s_ugrp[my_idx]));
-                    my_lmask4 = 0xFu;
+                    uint32_t my_g = static_cast<uint32_t>(s_ugrp[my_idx]);
+                    bool is_vram = true;
+                    my_gp = group_k_ptr(my_g, is_vram);
+                    my_lmask4 = FP8_KV ? (0x0Fu | ((my_g & 3u) << 6u)) : (is_vram ? 0x1Fu : 0x0Fu);
                 }
 #pragma unroll
                 for (uint32_t sub = 0u; sub < 4u; ++sub) {
@@ -2977,8 +3695,10 @@ __global__ void __launch_bounds__(128, 2) qsa_sparse_gqa_prefill_mma(QsaAttnMmaA
                 if (my_idx < tot_g) {
                     int32_t g = is_sp ? g_ptr[my_idx] : static_cast<int32_t>(my_idx);
                     if (g >= 0 && (static_cast<uint32_t>(g) * kQsaCompressRatio + 3u) < a.max_context) {
-                        my_gp = group_k_ptr(static_cast<uint32_t>(g));
-                        my_lmask4 = 0xFu;
+                        bool is_vram = true;
+                        my_gp = group_k_ptr(static_cast<uint32_t>(g), is_vram);
+                        my_lmask4 =
+                            FP8_KV ? (0x0Fu | ((static_cast<uint32_t>(g) & 3u) << 6u)) : (is_vram ? 0x1Fu : 0x0Fu);
                     }
                 }
                 if (warp == tw) {
@@ -3007,7 +3727,9 @@ __global__ void __launch_bounds__(128, 2) qsa_sparse_gqa_prefill_mma(QsaAttnMmaA
 
 #pragma unroll 1
             for (uint32_t ti = 0u; ti < total_tiles; ++ti) {
-                cp_async_wait_1();
+                if constexpr (!FP8_KV) {
+                    cp_async_wait_1();
+                }
                 __syncthreads();
 
                 float s0 = 0.0f;
@@ -3027,7 +3749,9 @@ __global__ void __launch_bounds__(128, 2) qsa_sparse_gqa_prefill_mma(QsaAttnMmaA
                 __syncthreads();
                 issue_shared_half(cur_gp, cur_lmask4, kVPageOffset, 0u);
 
-                cp_async_wait_1();
+                if constexpr (!FP8_KV) {
+                    cp_async_wait_1();
+                }
                 __syncthreads();
 
                 if (my_valid && cur_my_mask != 0u) {
@@ -3046,7 +3770,9 @@ __global__ void __launch_bounds__(128, 2) qsa_sparse_gqa_prefill_mma(QsaAttnMmaA
                 uint32_t pb0_hi, pb1_hi, pb0_lo, pb1_lo;
                 run_softmax_and_pv(s0, s1, s2, s3, cur_my_mask, pb0_hi, pb1_hi, pb0_lo, pb1_lo);
 
-                cp_async_wait_1();
+                if constexpr (!FP8_KV) {
+                    cp_async_wait_1();
+                }
                 __syncthreads();
                 if (my_valid && cur_my_mask != 0u) {
 #pragma unroll
@@ -3066,8 +3792,10 @@ __global__ void __launch_bounds__(128, 2) qsa_sparse_gqa_prefill_mma(QsaAttnMmaA
                 if (has_nxt) {
                     get_tile_desc(ti + 1u, nxt_gp, nxt_lmask4, nxt_my_mask);
                     issue_shared_half(nxt_gp, nxt_lmask4, 0ULL, 0u);
-                    cp_async_wait_1();
-                } else {
+                    if constexpr (!FP8_KV) {
+                        cp_async_wait_1();
+                    }
+                } else if constexpr (!FP8_KV) {
                     cp_async_wait_all();
                 }
                 __syncthreads();
@@ -3120,6 +3848,18 @@ __global__ void __launch_bounds__(128, 2) qsa_sparse_gqa_prefill_mma(QsaAttnMmaA
             a.attn_out[off_o + d1] = __float2bfloat16(bfo1 * sigmoid_dev(__bfloat162float(a.gate_in[off_o + d1])));
         }
     }
+}
+
+extern "C" {
+
+// 4-token-per-CTA shared-KV GQA 8:1 BF16 Tensor Core prefill FlashAttention + fused sigmoid gate.
+__global__ void __launch_bounds__(128, 2) qsa_sparse_gqa_prefill_mma(QsaAttnMmaArgs a) {
+    qsa_sparse_gqa_prefill_mma_impl<false>(a);
+}
+
+// 4-token-per-CTA shared-KV GQA 8:1 FP8 E4M3FN KV -> BF16 Tensor Core prefill FlashAttention + fused sigmoid gate.
+__global__ void __launch_bounds__(128, 2) qsa_sparse_gqa_prefill_mma_fp8(QsaAttnMmaArgs a) {
+    qsa_sparse_gqa_prefill_mma_impl<true>(a);
 }
 
 } // extern "C"
