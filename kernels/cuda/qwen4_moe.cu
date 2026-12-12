@@ -900,12 +900,12 @@ __global__ void moe_router_topk(const float* __restrict__ router_logits, int32_t
 template <bool FUSED_TOPK>
 __device__ __forceinline__ void moe_plan_and_publish_core(MoePlanArgs a, const float* __restrict__ router_logits) {
     __shared__ uint32_t s_cnt[QWEN4_NUM_EXPERTS];
-    __shared__ uint32_t s_layer_experts_active[QWEN4_NUM_EXPERTS];
-    __shared__ uint32_t hit_ids[QWEN4_NUM_EXPERTS];
+    __shared__ uint8_t s_layer_experts_active[QWEN4_NUM_EXPERTS];
+    __shared__ uint8_t hit_ids[QWEN4_NUM_EXPERTS];
     __shared__ uint32_t hit_slots[QWEN4_NUM_EXPERTS];
-    __shared__ uint32_t miss_ids[QWEN4_NUM_EXPERTS];
+    __shared__ uint8_t miss_ids[QWEN4_NUM_EXPERTS];
     __shared__ uint32_t fetch_slots[QWEN4_NUM_EXPERTS];
-    __shared__ uint32_t exp_role[QWEN4_NUM_EXPERTS];
+    __shared__ uint8_t exp_role[QWEN4_NUM_EXPERTS];
     __shared__ uint32_t exp_cursor[QWEN4_NUM_EXPERTS];
     __shared__ uint32_t s_warp_tot[9];
     __shared__ uint64_t s_red_u64[8];
@@ -917,6 +917,7 @@ __device__ __forceinline__ void moe_plan_and_publish_core(MoePlanArgs a, const f
     __shared__ uint32_t s_frac_q16;
     __shared__ uint32_t s_promote_min_k;
     __shared__ uint32_t s_need_cpu;
+    __shared__ uint32_t s_any_invalid;
     __shared__ uint32_t s_cand_cnt;
     __shared__ uint32_t s_b_cut;
     __shared__ uint32_t s_below;
@@ -934,7 +935,7 @@ __device__ __forceinline__ void moe_plan_and_publish_core(MoePlanArgs a, const f
         struct {
             uint16_t slice_cnt[32][QWEN4_NUM_EXPERTS];
             uint16_t item_pos[QWEN4_MAX_ASSIGN];
-            int16_t top_ids_smem[QWEN4_MAX_ASSIGN];
+            uint8_t top_ids_smem[QWEN4_MAX_ASSIGN];
         } scat;
     } s_u;
 
@@ -1618,12 +1619,21 @@ __device__ __forceinline__ void moe_plan_and_publish_core(MoePlanArgs a, const f
         for (uint32_t s = 0u; s < 32u; ++s) {
             s_u.scat.slice_cnt[s][tid] = 0u;
         }
-        for (uint32_t i = tid; i < total_assigns; i += 256u) {
-            int32_t eid = a.top_ids[i];
-            s_u.scat.top_ids_smem[i] =
-                (eid >= 0 && eid < static_cast<int32_t>(QWEN4_NUM_EXPERTS)) ? static_cast<int16_t>(eid) : int16_t{-1};
+        if (tid == 0u) {
+            s_any_invalid = 0u;
         }
         __syncthreads();
+        for (uint32_t i = tid; i < total_assigns; i += 256u) {
+            int32_t eid = a.top_ids[i];
+            if (eid >= 0 && eid < static_cast<int32_t>(QWEN4_NUM_EXPERTS)) {
+                s_u.scat.top_ids_smem[i] = static_cast<uint8_t>(eid);
+            } else {
+                s_u.scat.top_ids_smem[i] = 0u;
+                s_any_invalid = 1u;
+            }
+        }
+        __syncthreads();
+        uint32_t any_inv = s_any_invalid;
 
         // 32 parallel deterministic slices (4 threads/warp across all 8 warps -> 4x faster scatter on prefill).
         uint32_t slice_len = (total_assigns + 31u) >> 5u;
@@ -1635,7 +1645,7 @@ __device__ __forceinline__ void moe_plan_and_publish_core(MoePlanArgs a, const f
                 s_hi = total_assigns;
             }
             for (uint32_t i = s_lo; i < s_hi; ++i) {
-                int32_t eid = static_cast<int32_t>(s_u.scat.top_ids_smem[i]);
+                int32_t eid = (any_inv != 0u) ? a.top_ids[i] : static_cast<int32_t>(s_u.scat.top_ids_smem[i]);
                 if (eid >= 0 && eid < static_cast<int32_t>(QWEN4_NUM_EXPERTS)) {
                     s_u.scat.slice_cnt[sid][eid] += 1u;
                 }
@@ -1662,7 +1672,7 @@ __device__ __forceinline__ void moe_plan_and_publish_core(MoePlanArgs a, const f
                 s_hi = total_assigns;
             }
             for (uint32_t i = s_lo; i < s_hi; ++i) {
-                int32_t eid = static_cast<int32_t>(s_u.scat.top_ids_smem[i]);
+                int32_t eid = (any_inv != 0u) ? a.top_ids[i] : static_cast<int32_t>(s_u.scat.top_ids_smem[i]);
                 if (eid >= 0 && eid < static_cast<int32_t>(QWEN4_NUM_EXPERTS)) {
                     s_u.scat.item_pos[i] = s_u.scat.slice_cnt[sid][eid]++;
                 }
@@ -1671,7 +1681,7 @@ __device__ __forceinline__ void moe_plan_and_publish_core(MoePlanArgs a, const f
         __syncthreads();
 
         for (uint32_t i = tid; i < total_assigns; i += 256u) {
-            int32_t eid = static_cast<int32_t>(s_u.scat.top_ids_smem[i]);
+            int32_t eid = (any_inv != 0u) ? a.top_ids[i] : static_cast<int32_t>(s_u.scat.top_ids_smem[i]);
             if (eid < 0 || eid >= static_cast<int32_t>(QWEN4_NUM_EXPERTS)) {
                 continue;
             }

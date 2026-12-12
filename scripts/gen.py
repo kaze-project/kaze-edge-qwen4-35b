@@ -62,8 +62,8 @@ PLE_TOTAL_ROWS = PLE_SHARDS * PLE_SHARD_ROWS  # 160,003,584
 PLE_ROW_BYTES = 128
 PLE_RAM_THRESHOLD_MIB = 65536  # >= 64 GiB host RAM -> keep 19.07 GiB w.ple.table RAM-resident (with ssd_ro overflow)
 
-GPU_PLAN_BYTES = 59456
-CPU_PLAN_BYTES = 57408
+GPU_PLAN_BYTES = 112704
+CPU_PLAN_BYTES = 110656
 
 # Stage 2 DFlash2 speculative drafter constants (`Qwen4-35B-A3B-Dflash2`).
 DFLASH_BLOCK = 8
@@ -1874,7 +1874,7 @@ def generate_qwen4_manifest(
         raise SystemExit(f"Unsupported kv_dtype `{kv_dtype}` (expected bf16|fp8_e4m3).")
     use_fp8_kv = kv_dtype == "fp8_e4m3"
 
-    max_tokens = int(max_tokens_override or profile_cfg.get("max_tokens", 512))
+    max_tokens = int(max_tokens_override or profile_cfg.get("max_tokens", 1024))
     max_context = int(max_context_override or profile_cfg.get("max_context", 1048576))
     if max_context < 4096 or (max_context % QSA_PAGE_TOKENS) != 0:
         raise SystemExit(f"max_context must be >= 4096 and a multiple of {QSA_PAGE_TOKENS} (got {max_context}).")
@@ -2046,7 +2046,7 @@ def generate_qwen4_manifest(
             )
 
     # ---- Vars ----
-    tok_buckets = sorted({b for b in (1, 8, 32, 64, 128, 256, max_tokens) if b <= max_tokens})
+    tok_buckets = sorted({b for b in (1, 8, 32, 64, 128, 256, 512, max_tokens) if b <= max_tokens})
     mb.add_var(
         "tokens",
         {
