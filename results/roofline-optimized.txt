@@ -5,15 +5,17 @@ System Profile: NVIDIA GeForce RTX 4090 (sm_89, Gen4x16) · CPU=avx512_vnni (6 l
 ---------------------------------------------------------------------------------------------------------------
 scenario                wall  T_gpu T_pcie  T_cpu T_dram T_nvme  floor   %SOL  recov bubble        dom  verdict
 ---------------------------------------------------------------------------------------------------------------
-prefill_1k            100.76  42.81  19.98  18.67  37.19   0.00  42.81  42.5%  57.95   0.05        GPU  GPU-BOUND:HIGH-HEADROOM
-prefill_4k            411.99 145.01  79.91  74.67 148.73   0.00 148.73  36.1% 263.26   0.19 DRAM_JOINT  DRAM-CONTENTION
-spec_ctx4k             12.55   9.93   0.16   0.15   0.30   0.00   9.93  79.1%   2.63   0.04        GPU  GPU-BOUND:MARGINAL
-spec_ctx16k            12.63   9.94   0.16   0.15   0.30   0.00   9.94  78.7%   2.69   0.05        GPU  GPU-BOUND:MARGINAL
-spec_ctx32k            12.47   9.95   0.16   0.15   0.30   0.00   9.95  79.8%   2.52   0.04        GPU  GPU-BOUND:MARGINAL
+prefill_1k             83.32  40.71  19.98  18.67  37.19   0.00  40.71  48.9%  42.60   0.06        GPU  GPU-BOUND:HIGH-HEADROOM
+prefill_4k            344.31 145.01  79.91  74.67 148.73   0.00 148.73  43.2% 195.58   0.19 DRAM_JOINT  DRAM-CONTENTION
+spec_ctx4k             11.61   7.84   0.16   0.15   0.30   0.00   7.84  67.5%   3.77   0.05        GPU  GPU-BOUND:HIGH-HEADROOM
+spec_ctx32k            11.11   7.85   0.16   0.15   0.30   0.00   7.85  70.7%   3.25   0.05        GPU  GPU-BOUND:MARGINAL
+spec_ctx128k           11.21   7.89   0.16   0.15   0.30   0.00   7.89  70.3%   3.33   0.05        GPU  GPU-BOUND:MARGINAL
+spec_ctx1m             13.08   8.22   0.16   0.15   0.30   0.00   8.22  62.9%   4.86   0.05        GPU  GPU-BOUND:HIGH-HEADROOM
 
 Actionable Handoffs:
-  - prefill_4k (DRAM-CONTENTION, recov=263.26 ms, SOL=36.1%): kern-edge-optimize Tier A: cut total host DRAM bytes (quantization, ExpertCache hit rate, speculative decode, numa_tp) & tune offload split (target frac_q16*=34543, observed=32633)
-  - prefill_1k (GPU-BOUND:HIGH-HEADROOM, recov=57.95 ms, SOL=42.5%): Level-2 op roofline + static_audit.py --ptxas-log --cubin -> ncu_summary.py -> ncu-report-skill + KernelWiki (Tier B GPU kernels)
-  - spec_ctx16k (GPU-BOUND:MARGINAL, recov=2.69 ms, SOL=78.7%): Low-priority GPU tuning: pursue kernel fusion, algorithmic reduction, or overlap via ncu-report-skill + KernelWiki
-  - spec_ctx32k (GPU-BOUND:MARGINAL, recov=2.52 ms, SOL=79.8%): Low-priority GPU tuning: pursue kernel fusion, algorithmic reduction, or overlap via ncu-report-skill + KernelWiki
-  - spec_ctx4k (GPU-BOUND:MARGINAL, recov=2.63 ms, SOL=79.1%): Low-priority GPU tuning: pursue kernel fusion, algorithmic reduction, or overlap via ncu-report-skill + KernelWiki
+  - prefill_4k (DRAM-CONTENTION, recov=195.58 ms, SOL=43.2%): kern-edge-optimize Tier A: cut total host DRAM bytes (quantization, ExpertCache hit rate, speculative decode, numa_tp) & tune offload split (target frac_q16*=34543, observed=32633)
+  - prefill_1k (GPU-BOUND:HIGH-HEADROOM, recov=42.60 ms, SOL=48.9%): Level-2 op roofline + static_audit.py --ptxas-log --cubin -> ncu_summary.py -> ncu-report-skill + KernelWiki (Tier B GPU kernels)
+  - spec_ctx32k (GPU-BOUND:MARGINAL, recov=3.25 ms, SOL=70.7%): Low-priority GPU tuning: pursue kernel fusion, algorithmic reduction, or overlap via ncu-report-skill + KernelWiki
+  - spec_ctx1m (GPU-BOUND:HIGH-HEADROOM, recov=4.86 ms, SOL=62.9%): Level-2 op roofline + static_audit.py --ptxas-log --cubin -> ncu_summary.py -> ncu-report-skill + KernelWiki (Tier B GPU kernels)
+  - spec_ctx128k (GPU-BOUND:MARGINAL, recov=3.33 ms, SOL=70.3%): Low-priority GPU tuning: pursue kernel fusion, algorithmic reduction, or overlap via ncu-report-skill + KernelWiki
+  - spec_ctx4k (GPU-BOUND:HIGH-HEADROOM, recov=3.77 ms, SOL=67.5%): Level-2 op roofline + static_audit.py --ptxas-log --cubin -> ncu_summary.py -> ncu-report-skill + KernelWiki (Tier B GPU kernels)
