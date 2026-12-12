@@ -598,6 +598,7 @@ def compute_scenario_totals(
     frac_q16: int,
     include_ple: bool,
     miss_frac: float | None = None,
+    ple_in_ram: bool = False,
 ) -> dict[str, Any]:
     """Exact 4-engine analytical totals for one step of Qwen4-35B-A3B-NVFP4."""
     tokens = rows * seqs
@@ -674,9 +675,13 @@ def compute_scenario_totals(
         vram_r += ple_w + 9 * HC_HIDDEN * 2 + tokens * HC_HIDDEN * 4
         vram_w += 9 * HC_HIDDEN * 2 + tokens * HC_HIDDEN * 4
         flops += 2 * tokens * (8192 * HIDDEN + HIDDEN * HIDDEN)
-        nvme_b = tokens * 16 * 4096
+        if ple_in_ram:
+            nvme_b = 0
+            cpu_dram_b += tokens * 16 * 128 * 2 + tokens * HIDDEN
+        else:
+            nvme_b = tokens * 16 * 4096
+            cpu_dram_b += tokens * 16 * 128 + tokens * HIDDEN
         pcie_b += tokens * HIDDEN
-        cpu_dram_b += tokens * 16 * 128 + tokens * HIDDEN
 
     return {
         "vram_bytes_read": int(vram_r),
@@ -719,16 +724,24 @@ def main() -> None:
         frac_q16 = int(mcfg.get("calib", {}).get("offload_frac_q16", frac_q16))
 
     manifest = None
+    ple_in_ram = False
     if args.manifest is not None and args.manifest.is_file():
         manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
         consts = manifest.get("constants", {})
         num_layers = int(consts.get("NUM_LAYERS", num_layers))
+        ple_buf = manifest.get("buffers", {}).get("w.ple.table", {})
+        ple_arena = manifest.get("arenas", {}).get(str(ple_buf.get("arena", "")), {})
+        ple_in_ram = str(ple_arena.get("tier", "")) == "host_pinned"
 
     num_qsa = num_layers // 4
     num_gdn = num_layers - num_qsa
     include_ple = num_layers >= 2
 
     ops = build_base_ops(num_layers=num_layers, num_gdn=num_gdn, num_qsa=num_qsa, frac_q16=frac_q16)
+    if ple_in_ram and "nvme_ple_gather" in ops:
+        ops["nvme_ple_gather"]["engine"] = "cpu"
+        ops["nvme_ple_gather"]["cpu_dram_bytes"] = "tokens * 16 * 128 * 2"
+        ops["nvme_ple_gather"]["nvme_bytes"] = 0
 
     # Also add Stage 2 DFlash2 op specs so spec_decode manifests get 0 NEEDS-SPEC automatically.
     ops.update(
@@ -1309,6 +1322,7 @@ def main() -> None:
             frac_q16=frac_q16,
             include_ple=include_ple,
             miss_frac=obs_miss,
+            ple_in_ram=ple_in_ram,
         )
 
     doc = {

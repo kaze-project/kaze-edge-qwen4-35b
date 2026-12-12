@@ -60,6 +60,7 @@ PLE_SHARDS = 128
 PLE_SHARD_ROWS = 1250028
 PLE_TOTAL_ROWS = PLE_SHARDS * PLE_SHARD_ROWS  # 160,003,584
 PLE_ROW_BYTES = 128
+PLE_RAM_THRESHOLD_MIB = 65536  # >= 64 GiB host RAM -> keep 19.07 GiB w.ple.table RAM-resident (with ssd_ro overflow)
 
 GPU_PLAN_BYTES = 59456
 CPU_PLAN_BYTES = 57408
@@ -176,6 +177,42 @@ def detect_cpu_isa() -> str:
                 return isa
         return "scalar"
     return "scalar"
+
+
+def detect_host_ram_mib() -> int:
+    meminfo = Path("/proc/meminfo")
+    if not meminfo.is_file():
+        return 0
+    for line in meminfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+        if line.startswith("MemTotal:"):
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                return int(parts[1]) // 1024
+            break
+    return 0
+
+
+def resolve_ple_tier(
+    ple_tier_arg: str,
+    machine_path: Path | None,
+    profile_cfg: dict[str, Any],
+) -> str:
+    raw = str(ple_tier_arg or profile_cfg.get("ple_tier", "auto")).strip().lower()
+    if raw in {"ram", "nvme"}:
+        return raw
+    if raw != "auto":
+        raise SystemExit(f"Unsupported --ple-tier `{raw}` (expected auto|ram|nvme).")
+    machine_cfg: dict[str, Any] = {}
+    if machine_path is not None and machine_path.is_file():
+        machine_cfg = load_toml(machine_path)
+    elif (ROOT / "machine.toml").is_file():
+        machine_cfg = load_toml(ROOT / "machine.toml")
+    host_cfg = machine_cfg.get("host", {})
+    total_ram_mib = int(host_cfg.get("total_ram_mib", 0)) or detect_host_ram_mib()
+    ram_budget_mib = int(host_cfg.get("ram_budget_mib", 0))
+    if total_ram_mib >= PLE_RAM_THRESHOLD_MIB and (ram_budget_mib == 0 or ram_budget_mib >= 49152):
+        return "ram"
+    return "nvme"
 
 
 def resolve_targets(
@@ -1828,11 +1865,17 @@ def generate_qwen4_manifest(
     offload_frac_q16_override: str | int | None = None,
     cpu_workers_override: int | None = None,
     numa_override: str | None = None,
+    ple_tier_override: str | None = None,
 ) -> dict[str, Any]:
     num_layers = int(num_layers_override or profile_cfg.get("num_layers", 40))
     topology = str(topology_override or profile_cfg.get("topology", "uva")).strip().lower()
     if topology not in {"uva", "dma"}:
         raise SystemExit(f"Unsupported topology `{topology}` in profile `{profile_name}` (expected uva|dma).")
+
+    ple_tier = str(ple_tier_override or profile_cfg.get("ple_tier", "nvme")).strip().lower()
+    if ple_tier not in {"ram", "nvme"}:
+        raise SystemExit(f"Unsupported resolved ple_tier `{ple_tier}` (expected ram|nvme).")
+    use_ram_ple = ple_tier == "ram"
 
     numa_raw = str(numa_override or profile_cfg.get("numa", "gpu_local")).strip().lower()
     if numa_raw == "interleave":
@@ -2025,6 +2068,16 @@ def generate_qwen4_manifest(
     mb.add_arena("mailbox", {"tier": "host_mapped"})
     if has_ple:
         mb.add_arena("ssd_ro", {"tier": "nvme_direct", "io_engine": "auto", "align_bytes": 4096})
+        if use_ram_ple:
+            mb.add_arena(
+                "ple_ram",
+                {
+                    "tier": "host_pinned",
+                    "numa": numa_policy,
+                    "pin_strategy": "none",
+                    "respect_ram_budget": True,
+                },
+            )
 
     # ---- Vars ----
     tok_buckets = sorted({b for b in (1, 8, 32, 64, 128, 256, max_tokens) if b <= max_tokens})
@@ -2440,7 +2493,21 @@ def generate_qwen4_manifest(
     if has_ple:
         ple_p = "model.language_model.layers.1.ple"
         ple_shards = [f"{ple_p}.ple_embedding.ngram_embedding.shard_{s}.weight" for s in range(PLE_SHARDS)]
-        add_w("w.ple.table", "ssd_ro", "u8", ["PLE_TOTAL_ROWS", "PLE_ROW_BYTES"], ple_shards, align=4096)
+        if use_ram_ple:
+            mb.add_buffer(
+                "w.ple.table",
+                {
+                    "arena": "ple_ram",
+                    "overflow_arena": "ssd_ro",
+                    "dtype": "u8",
+                    "shape": ["PLE_TOTAL_ROWS", "PLE_ROW_BYTES"],
+                    "kind": "weight",
+                    "bind": ple_shards,
+                    "align": 4096,
+                },
+            )
+        else:
+            add_w("w.ple.table", "ssd_ro", "u8", ["PLE_TOTAL_ROWS", "PLE_ROW_BYTES"], ple_shards, align=4096)
         add_w("w.ple.weight_scale", "vram", "f32", [1], f"{ple_p}.ple_embedding.ngram_embedding.weight_scale")
         add_w("w.ple.multipliers", "vram", "i64", [3], f"{ple_p}.ple_embedding.layer_multipliers")
         add_w("w.ple.offsets", "vram", "i64", [16], f"{ple_p}.ple_embedding.ngram_heads_offsets")
@@ -5072,6 +5139,12 @@ def main() -> None:
         default=None,
         help="Override ram_pool and cpu_moe_worker NUMA policy (interleave maps to edge-1 numa_tp)",
     )
+    ap.add_argument(
+        "--ple-tier",
+        choices=("auto", "ram", "nvme"),
+        default="auto",
+        help="Placement for 19.07 GiB w.ple.table: auto (>=64 GiB RAM -> ple_ram w/ ssd_ro overflow), ram, or nvme",
+    )
     ap.add_argument("--build-index", type=Path, default=None, help="Optional explicit build_index.json path")
     ap.add_argument("--write-config", action="store_true", help="Write local gitignored kern-edge.toml")
     ap.add_argument("--out", type=Path, default=None, help="Output manifest JSON path")
@@ -5087,6 +5160,7 @@ def main() -> None:
     profile_cfg = profiles[args.profile]
 
     gpu_arch, cpu_isa = resolve_targets(args.machine, args.arch, args.cpu_isa, model_cfg)
+    ple_tier = resolve_ple_tier(args.ple_tier, args.machine, profile_cfg)
     target_triple = f"{gpu_arch}-{cpu_isa}"
 
     index_path = args.build_index or (ROOT / "build" / target_triple / "build_index.json")
@@ -5110,6 +5184,7 @@ def main() -> None:
         offload_frac_q16_override=args.offload_frac_q16,
         cpu_workers_override=args.cpu_workers,
         numa_override=args.numa,
+        ple_tier_override=ple_tier,
     )
 
     out_path = args.out or (ROOT / "artifacts" / "manifests" / target_triple / f"{args.profile}.json")
