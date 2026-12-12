@@ -977,6 +977,123 @@ def test_gpu_qsa_ops(cu: CudaDriver, rng: np.random.Generator) -> None:
                     ref_1 = np.frombuffer(cu.copy_dtoh(d_tkg1, 512 * 4), dtype=np.int32)
                     assert np.array_equal(got_g[ti], ref_1), f"chunked long-ctx prefill indexer not bit-exact at ti={ti}!"
 
+    # Part C2: FP8 E4M3FN compressed key indexer (`qsa_indexer_update_k_fp8` + `qsa_indexer_score_split_fp8` +
+    # `qsa_indexer_score_topk_chunked_fp8`): verify scalar==fast-warp update parity, dual-tier VRAM+host spill,
+    # FP64 accuracy, and bit-exact chunked long-context prefill parity!
+    fp8_page_bytes = 528  # num_qsa=1 -> 4*128 + 4*4 = 528 B/page
+    fp8_total_bytes = num_pages * fp8_page_bytes
+    d_fp8_vram = cu.alloc(fp8_total_bytes)
+    d_fp8_host = cu.alloc(fp8_total_bytes)
+    d_fp8_cap = cu.alloc(8)
+    # 1. Verify `qsa_indexer_update_k_fp8` scalar path == 4-warp fast path bit-exact across VRAM->host page boundary!
+    upd_toks = 20  # 5 full 4-token groups (crosses page 0 -> page 1 with live_pages=1!)
+    upd_iqk = round_bf16(rng.normal(0.0, 0.35, size=(upd_toks, 640)).astype(np.float32))
+    upd_knw = round_bf16(rng.normal(0.1, 0.1, size=(128,)).astype(np.float32))
+    d_up_iqk = cu.alloc(upd_iqk.size * 2)
+    d_up_knw = cu.alloc(128 * 2)
+    d_up_pos = cu.alloc(upd_toks * 4)
+    d_up_rec_b = cu.alloc(2 * 4096)
+    d_up_rec_s = cu.alloc(2 * 4096)
+    d_up_v_b = cu.alloc(4 * fp8_page_bytes)
+    d_up_h_b = cu.alloc(4 * fp8_page_bytes)
+    d_up_v_s = cu.alloc(4 * fp8_page_bytes)
+    d_up_h_s = cu.alloc(4 * fp8_page_bytes)
+    cu.copy_htod(d_up_iqk, f32_to_bf16_u16(upd_iqk).tobytes())
+    cu.copy_htod(d_up_knw, f32_to_bf16_u16(upd_knw).tobytes())
+    cu.copy_htod(d_up_pos, np.arange(upd_toks, dtype=np.int32).tobytes())
+    cu.copy_htod(d_fp8_cap, struct.pack("<Q", 1 * fp8_page_bytes))  # page 0 VRAM, page 1+ host
+    cu.copy_htod(d_up_rec_b, bytes(2 * 4096))
+    cu.copy_htod(d_up_rec_s, bytes(2 * 4096))
+    cu.copy_htod(d_up_v_b, bytes(4 * fp8_page_bytes))
+    cu.copy_htod(d_up_h_b, bytes(4 * fp8_page_bytes))
+    cu.copy_htod(d_up_v_s, bytes(4 * fp8_page_bytes))
+    cu.copy_htod(d_up_h_s, bytes(4 * fp8_page_bytes))
+    launch_pack(
+        cu, "qwen4_qsa", "qsa_indexer_update_k_fp8", (1, 1, 1), (128, 1, 1),
+        struct.pack("<QQQQQQQQQQQIIIIII", d_up_iqk, d_up_knw, d_up_pos, d_slot, d_up_rec_b, d_up_v_b, d_up_h_b, d_fp8_cap, 0, 4096, 0, 0, 1, max_groups, upd_toks, 1, 0),
+    )
+    for st in range(upd_toks):
+        cu.copy_htod(d_pos, struct.pack("<i", st))
+        launch_pack(
+            cu, "qwen4_qsa", "qsa_indexer_update_k_fp8", (1, 1, 1), (128, 1, 1),
+            struct.pack("<QQQQQQQQQQQIIIIII", d_up_iqk + st * 640 * 2, d_up_knw, d_pos, d_slot, d_up_rec_s, d_up_v_s, d_up_h_s, d_fp8_cap, 0, 4096, 0, 0, 1, max_groups, 1, 1, 0),
+        )
+    cu.synchronize()
+    assert cu.copy_dtoh(d_up_v_b, 4 * fp8_page_bytes) == cu.copy_dtoh(d_up_v_s, 4 * fp8_page_bytes), "FP8 idx update VRAM fast!=scalar!"
+    assert cu.copy_dtoh(d_up_h_b, 4 * fp8_page_bytes) == cu.copy_dtoh(d_up_h_s, 4 * fp8_page_bytes), "FP8 idx update host fast!=scalar!"
+
+    # 2. Pack `comp_k` into dual-tier FP8 pages (live_idx_pages=64 -> groups 0..255 VRAM, 256..559 host!)
+    fp8_v_bytes = bytearray(fp8_total_bytes)
+    fp8_h_bytes = bytearray(fp8_total_bytes)
+    comp_k_deq = np.zeros_like(comp_k, dtype=np.float32)
+    for g in range(n_groups):
+        row = comp_k[g].astype(np.float32)
+        amax = float(np.max(np.abs(row)))
+        sc = max(amax / 448.0, 1e-30) if amax > 0.0 else 0.0
+        inv_sc = (1.0 / sc) if sc > 0.0 else 0.0
+        q_f8 = (row * inv_sc).astype(ml_dtypes.float8_e4m3fn)
+        comp_k_deq[g] = q_f8.astype(np.float32) * sc
+        pg = g >> 2
+        sub_g = g & 3
+        if pg < live_idx_pages:
+            base = pg * fp8_page_bytes
+            fp8_v_bytes[base + sub_g * 128 : base + (sub_g + 1) * 128] = q_f8.view(np.uint8).tobytes()
+            fp8_v_bytes[base + 512 + sub_g * 4 : base + 512 + (sub_g + 1) * 4] = struct.pack("<f", sc)
+        else:
+            base = (pg - live_idx_pages) * fp8_page_bytes
+            fp8_h_bytes[base + sub_g * 128 : base + (sub_g + 1) * 128] = q_f8.view(np.uint8).tobytes()
+            fp8_h_bytes[base + 512 + sub_g * 4 : base + 512 + (sub_g + 1) * 4] = struct.pack("<f", sc)
+    cu.copy_htod(d_fp8_vram, bytes(fp8_v_bytes))
+    cu.copy_htod(d_fp8_host, bytes(fp8_h_bytes))
+    cu.copy_htod(d_fp8_cap, struct.pack("<Q", live_idx_pages * fp8_page_bytes))
+
+    for tok_i, base_p in ((1, 2201), (8, 2207), (12, 2211), (8, 500)):
+        pos_i = np.arange(base_p - tok_i + 1, base_p + 1, dtype=np.int32)
+        cu.copy_htod(d_pos12, pos_i.tobytes())
+        pack_f = struct.pack(
+            "<QQQQQQQQQQIIIIII",
+            d_iqk12, d_iqnw, d_pos12, d_slot, d_fp8_vram, d_fp8_host, d_fp8_cap, d_scws12, d_tkg12, d_tkc12,
+            0, 1, max_groups, tok_i, 0, 0,
+        )
+        grid_s1 = (1, 128, 1) if tok_i <= 8 else ((tok_i + 7) // 8, 8, 1)
+        launch_pack(cu, "qwen4_qsa", "qsa_indexer_score_split_fp8", grid_s1, (128, 1, 1), pack_f)
+        launch_pack(cu, "qwen4_qsa", "qsa_indexer_radix_topk", (tok_i, 1, 1), (512, 1, 1), pack_f)
+        if tok_i >= 9:
+            launch_pack(cu, "qwen4_qsa", "qsa_indexer_score_topk_chunked_fp8", (64, 1, 1), (256, 1, 1), pack_f)
+        cu.synchronize()
+        got_c = np.frombuffer(cu.copy_dtoh(d_tkc12, tok_i * 4), dtype=np.int32)
+        if base_p <= 2050:
+            assert np.all(got_c == 0), f"FP8 dense fast-exit failed: {got_c}"
+        else:
+            assert np.all(got_c == 512), f"FP8 sparse count failed: {got_c}"
+            got_g = np.frombuffer(cu.copy_dtoh(d_tkg12, tok_i * 512 * 4), dtype=np.int32).reshape(tok_i, 512)
+            for ti in range(tok_i):
+                cg = (int(pos_i[ti]) + 1) // 4
+                if tok_i <= 8:
+                    q_h = idx_qk12[ti, :512].reshape(4, 128)
+                    q_n = round_bf16(rms_norm_gemma(q_h, iq_nw))
+                    q_r = apply_partial_rope(q_n[None, :, :], np.array([pos_i[ti]]))[0].astype(np.float16)
+                    dots = comp_k_deq[:cg].astype(np.float64) @ q_r.astype(np.float64).T
+                    ref_sc = (np.sum(np.maximum(dots, 0.0), axis=-1) / np.sqrt(128.0)).astype(np.float32)
+                    got_sc = np.frombuffer(cu.copy_dtoh(d_scws12, tok_i * max_groups * 4), dtype=np.float32).reshape(tok_i, max_groups)
+                    assert float(np.max(np.abs(got_sc[ti, :cg] - ref_sc))) < 2e-3, f"FP8 split-SM score drift vs FP64: {float(np.max(np.abs(got_sc[ti, :cg] - ref_sc)))}"
+                    ref_g_exact = np.sort(np.argsort(-got_sc[ti, :cg], kind="stable")[:512]).astype(np.int32)
+                    assert np.array_equal(got_g[ti], ref_g_exact), f"FP8 split-SM top-512 mismatch tok={tok_i} ti={ti}"
+                else:
+                    d_tkg1 = cu.alloc(512 * 4)
+                    d_tkc1 = cu.alloc(4)
+                    cu.copy_htod(d_pos, np.array([pos_i[ti]], dtype=np.int32).tobytes())
+                    pack_1 = struct.pack(
+                        "<QQQQQQQQQQIIIIII",
+                        d_iqk12 + ti * 640 * 2, d_iqnw, d_pos, d_slot, d_fp8_vram, d_fp8_host, d_fp8_cap,
+                        d_scws, d_tkg1, d_tkc1, 0, 1, max_groups, 1, 0, 0,
+                    )
+                    launch_pack(cu, "qwen4_qsa", "qsa_indexer_score_split_fp8", (1, 128, 1), (128, 1, 1), pack_1)
+                    launch_pack(cu, "qwen4_qsa", "qsa_indexer_radix_topk", (1, 1, 1), (512, 1, 1), pack_1)
+                    cu.synchronize()
+                    ref_1 = np.frombuffer(cu.copy_dtoh(d_tkg1, 512 * 4), dtype=np.int32)
+                    assert np.array_equal(got_g[ti], ref_1), f"FP8 chunked long-ctx prefill indexer not bit-exact at ti={ti}!"
+
     # Part D: GQA 8:1 BF16 MMA attention (`qsa_sparse_gqa_attn_mma` + `qsa_sparse_gqa_reduce_gate` +
     # `qsa_sparse_gqa_prefill_mma`): dense pos=0..4, split_k=1/8/32, sparse union, dual-tier KV spill,
     # and bit-exact chunk invariance (8 vs 4+4)!

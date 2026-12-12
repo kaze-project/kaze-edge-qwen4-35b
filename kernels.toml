@@ -73,7 +73,7 @@ entries = [
 ]
 
 [cuda_kernels.qwen4_qsa]
-sha256 = { sm_89 = "3df328268807c07a31ced318c7aee2e2a5e995ba78176c27e20b065240eb7a09" }
+sha256 = { sm_89 = "2ca37a8513697795a38ef7370c6e5f1a6e1b1dd7a434cb12166321d8f6b36530" }
 source = "kernels/cuda/qwen4_qsa.cu"
 includes = ["kernels/cpu"]
 entries = [
@@ -99,7 +99,7 @@ entries = [
 ]
 
 [cuda_kernels.qwen4_dflash2]
-sha256 = { sm_89 = "3dab4010b8d2e2534c5655517009bef36c559ef789f82162ae827be666e19120" }
+sha256 = { sm_89 = "9d234a2465274f993489b141523138d5e1b7f771a06c96d3dd5953322f2b4618" }
 source = "kernels/cuda/qwen4_dflash2.cu"
 includes = ["kernels/cpu"]
 entries = [

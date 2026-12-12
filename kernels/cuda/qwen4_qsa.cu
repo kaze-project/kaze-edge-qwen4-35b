@@ -25,6 +25,10 @@ constexpr uint64_t kFp8DataPageBytes = static_cast<uint64_t>(kQsaPageTokens) * k
 constexpr uint64_t kFp8ScalePageBytes =
     static_cast<uint64_t>(kQsaPageTokens) * kQsaKvHeads * kQsaFp8NumGrps * sizeof(__half); // 512 B
 constexpr uint64_t kFp8HalfPageBytes = kFp8DataPageBytes + kFp8ScalePageBytes;             // 8,704 B
+constexpr uint64_t kIdxGroupsPerPageConst = kQsaPageTokens / kQsaCompressRatio;            // 4
+constexpr uint64_t kIdxFp8DataPageBytes = kIdxGroupsPerPageConst * kQsaIdxDim;             // 512 B
+constexpr uint64_t kIdxFp8ScalePageBytes = kIdxGroupsPerPageConst * sizeof(float);         // 16 B
+constexpr uint64_t kIdxFp8LayerPageBytes = kIdxFp8DataPageBytes + kIdxFp8ScalePageBytes;   // 528 B (16B aligned)
 
 __device__ __forceinline__ uint8_t f32_to_fp8_e4m3_dev(float x) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
@@ -89,6 +93,20 @@ __device__ __forceinline__ float2 fp8x2_to_f32x2_dev(uint16_t packed) {
         return s * ldexpf(1.0f + static_cast<float>(m) * 0.125f, static_cast<int>(e) - 7);
     };
     return make_float2(dec(static_cast<uint8_t>(packed & 0xFFu)), dec(static_cast<uint8_t>(packed >> 8u)));
+#endif
+}
+
+__device__ __forceinline__ uint32_t fp8x2_to_f16x2_u32(uint16_t packed) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    uint32_t h2_bits;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2_bits) : "h"(packed));
+    return h2_bits;
+#else
+    float2 f = fp8x2_to_f32x2_dev(packed);
+    __half2 h2 = __floats2half2_rn(f.x, f.y);
+    uint32_t out;
+    memcpy(&out, &h2, sizeof(out));
+    return out;
 #endif
 }
 
@@ -205,6 +223,44 @@ __device__ __forceinline__ void mma_m16n8k16_bf16_acc(float& d0, float& d1, floa
         "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
         : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ void mma_m16n8k16_f16_acc(float& d0, float& d1, float& d2, float& d3, uint32_t a0,
+                                                     uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ float warp_reduce_max_all(float v) {
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, offset));
+    }
+    return v;
+}
+
+__device__ __forceinline__ float block_reduce_max_128(float v, float* smem) {
+    uint32_t tid = threadIdx.x;
+    uint32_t lane = tid & 31u;
+    uint32_t warp = tid >> 5u;
+    v = warp_reduce_max_all(v);
+    if (lane == 0u) {
+        smem[warp] = v;
+    }
+    __syncthreads();
+    if (warp == 0u) {
+        float acc = (lane < 4u) ? smem[lane] : 0.0f;
+        acc = warp_reduce_max_all(acc);
+        if (lane == 0u) {
+            smem[0] = acc;
+        }
+    }
+    __syncthreads();
+    float res = smem[0];
+    __syncthreads();
+    return res;
 }
 
 __device__ __forceinline__ float warp_reduce_sum(float v) {
@@ -535,15 +591,15 @@ struct QsaPrepArgs {
 };
 static_assert(sizeof(QsaPrepArgs) == 120u, "QsaPrepArgs size mismatch");
 
-// Packed launch struct for `qsa_indexer_update_k` (112 B).
+// Packed launch struct for `qsa_indexer_update_k` / `qsa_indexer_update_k_fp8` (112 B).
 struct QsaIdxUpdateArgs {
     const __nv_bfloat16* idx_qk;    // [tokens, idx_stride] (512 Q + 128 K at offset 0)
     const __nv_bfloat16* k_norm_w;  // [128]
     const int32_t* position;        // [tokens]
     const int32_t* slot;            // [1]
     uint8_t* rec_state;             // per_seq state base (for tail_k only)
-    __nv_bfloat16* idx_cache;       // paged_tokens idx_cache vram_vmm base
-    __nv_bfloat16* idx_host;        // paged_tokens idx_host ram_pool base
+    void* idx_cache;                // paged_tokens idx_cache vram_vmm base (BF16 or FP8)
+    void* idx_host;                 // paged_tokens idx_host ram_pool base (BF16 or FP8)
     const uint64_t* idx_cap;        // [1] live idx_cache VRAM bytes (fill: state_capacity)
     __nv_bfloat16* spec_qsa_idx_qk; // optional [num_qsa, 8, 640] (nullptr when not staging)
     uint64_t rec_slot_stride;
@@ -559,16 +615,16 @@ static_assert(sizeof(QsaIdxUpdateArgs) == 112u, "QsaIdxUpdateArgs size mismatch"
 
 // Packed launch struct for `qsa_indexer_score_*` (104 B).
 struct QsaIdxScoreArgs {
-    const __nv_bfloat16* idx_qk;    // [tokens, idx_stride]
-    const __nv_bfloat16* q_norm_w;  // [128]
-    const int32_t* position;        // [tokens]
-    const int32_t* slot;            // [1]
-    const __nv_bfloat16* idx_cache; // paged_tokens idx_cache vram_vmm base
-    const __nv_bfloat16* idx_host;  // paged_tokens idx_host ram_pool base
-    const uint64_t* idx_cap;        // [1] live idx_cache VRAM bytes (fill: state_capacity)
-    float* scores_ws;               // [8, max_comp_groups] FP32
-    int32_t* topk_groups;           // [tokens, 512]
-    int32_t* topk_counts;           // [tokens] (0 => dense causal, 512 => sparse)
+    const __nv_bfloat16* idx_qk;   // [tokens, idx_stride]
+    const __nv_bfloat16* q_norm_w; // [128]
+    const int32_t* position;       // [tokens]
+    const int32_t* slot;           // [1]
+    const void* idx_cache;         // paged_tokens idx_cache vram_vmm base (BF16 or FP8)
+    const void* idx_host;          // paged_tokens idx_host ram_pool base (BF16 or FP8)
+    const uint64_t* idx_cap;       // [1] live idx_cache VRAM bytes (fill: state_capacity)
+    float* scores_ws;              // [8, max_comp_groups] FP32
+    int32_t* topk_groups;          // [tokens, 512]
+    int32_t* topk_counts;          // [tokens] (0 => dense causal, 512 => sparse)
     uint32_t qsa_layer_idx;
     uint32_t num_qsa_layers;
     uint32_t max_comp_groups;
@@ -781,10 +837,9 @@ __global__ void qsa_qk_norm_rope_cache_fp8(QsaPrepArgs a) {
     qsa_qk_norm_rope_cache_impl<true>(a);
 }
 
-// Update QSA compressed 4-token key groups (mean -> k_layernorm -> partial RoPE at group start) and tail.
-// Stores compressed keys into dual-tier paged `idx_cache` (VRAM) / `idx_host` (host_pinned UVA).
-// Grid: (1, 1, 1), Block: (128, 1, 1).
-__global__ void qsa_indexer_update_k(QsaIdxUpdateArgs a) {
+} // extern "C"
+
+template <bool FP8_IDX> __device__ __forceinline__ void qsa_indexer_update_k_impl(QsaIdxUpdateArgs a) {
     __shared__ float smem[128];
     __shared__ float s_cos[kQsaRopeHalf];
     __shared__ float s_sin[kQsaRopeHalf];
@@ -811,16 +866,28 @@ __global__ void qsa_indexer_update_k(QsaIdxUpdateArgs a) {
 
     constexpr uint64_t kIdxGroupsPerPage = kQsaPageTokens / kQsaCompressRatio; // 4
     uint64_t idx_page_stride = static_cast<uint64_t>(a.num_qsa_layers) * kIdxGroupsPerPage * kQsaIdxDim;
-    uint64_t idx_page_bytes = idx_page_stride * sizeof(__nv_bfloat16);
+    uint64_t fp8_page_bytes = static_cast<uint64_t>(a.num_qsa_layers) * kIdxFp8LayerPageBytes;
+    uint64_t idx_page_bytes = FP8_IDX ? fp8_page_bytes : (idx_page_stride * sizeof(__nv_bfloat16));
     uint64_t live_idx_pages = (a.idx_cap != nullptr) ? (a.idx_cap[0] / idx_page_bytes) : 0xFFFFFFFFFFFFFFFFULL;
     uint64_t idx_layer_off = static_cast<uint64_t>(a.qsa_layer_idx) * kIdxGroupsPerPage * kQsaIdxDim;
+    uint64_t fp8_layer_off = static_cast<uint64_t>(a.qsa_layer_idx) * kIdxFp8LayerPageBytes;
 
     auto idx_group_dst = [&](uint32_t g) -> __nv_bfloat16* {
         uint64_t page = static_cast<uint64_t>(g) >> 2u;
         uint64_t sub_g = static_cast<uint64_t>(g) & 3u;
-        __nv_bfloat16* base = (page < live_idx_pages) ? (a.idx_cache + page * idx_page_stride)
-                                                      : (a.idx_host + (page - live_idx_pages) * idx_page_stride);
+        __nv_bfloat16* base =
+            (page < live_idx_pages)
+                ? (reinterpret_cast<__nv_bfloat16*>(a.idx_cache) + page * idx_page_stride)
+                : (reinterpret_cast<__nv_bfloat16*>(a.idx_host) + (page - live_idx_pages) * idx_page_stride);
         return base + idx_layer_off + sub_g * kQsaIdxDim;
+    };
+
+    auto idx_fp8_layer_dst = [&](uint32_t g) -> uint8_t* {
+        uint64_t page = static_cast<uint64_t>(g) >> 2u;
+        uint8_t* base = (page < live_idx_pages)
+                            ? (reinterpret_cast<uint8_t*>(a.idx_cache) + page * fp8_page_bytes)
+                            : (reinterpret_cast<uint8_t*>(a.idx_host) + (page - live_idx_pages) * fp8_page_bytes);
+        return base + fp8_layer_off;
     };
 
     float k_norm_w = 1.0f + __bfloat162float(a.k_norm_w[d]);
@@ -868,7 +935,19 @@ __global__ void qsa_indexer_update_k(QsaIdxUpdateArgs a) {
                     float s = s_sin[pair_idx];
                     out_k = (d < kQsaRopeHalf) ? (kn * c - smem[d + kQsaRopeHalf] * s) : (kn * c + smem[pair_idx] * s);
                 }
-                idx_group_dst(g)[d] = __float2bfloat16(out_k);
+                if constexpr (!FP8_IDX) {
+                    idx_group_dst(g)[d] = __float2bfloat16(out_k);
+                } else {
+                    float amax = block_reduce_max_128(fabsf(out_k), red);
+                    float sc = (amax > 0.0f) ? fmaxf(amax * (1.0f / 448.0f), 1e-30f) : 0.0f;
+                    float inv_sc = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+                    uint8_t* layer_base = idx_fp8_layer_dst(g);
+                    uint32_t sub_g = g & 3u;
+                    layer_base[static_cast<uint64_t>(sub_g) * kQsaIdxDim + d] = f32_to_fp8_e4m3_dev(out_k * inv_sc);
+                    if (d == 0u) {
+                        reinterpret_cast<float*>(layer_base + kIdxFp8DataPageBytes)[sub_g] = sc;
+                    }
+                }
                 __syncthreads();
             }
         }
@@ -956,11 +1035,28 @@ __global__ void qsa_indexer_update_k(QsaIdxUpdateArgs a) {
                     float out0 = kn0 * c - kn1 * s;
                     float out1 = kn1 * c + kn0 * s;
 
-                    __nv_bfloat16* dst_g = idx_group_dst(g);
-                    dst_g[0u + lane] = __float2bfloat16(out0);
-                    dst_g[32u + lane] = __float2bfloat16(out1);
-                    dst_g[64u + lane] = __float2bfloat16(kn2);
-                    dst_g[96u + lane] = __float2bfloat16(kn3);
+                    if constexpr (!FP8_IDX) {
+                        __nv_bfloat16* dst_g = idx_group_dst(g);
+                        dst_g[0u + lane] = __float2bfloat16(out0);
+                        dst_g[32u + lane] = __float2bfloat16(out1);
+                        dst_g[64u + lane] = __float2bfloat16(kn2);
+                        dst_g[96u + lane] = __float2bfloat16(kn3);
+                    } else {
+                        float amax = fmaxf(fmaxf(fabsf(out0), fabsf(out1)), fmaxf(fabsf(kn2), fabsf(kn3)));
+                        amax = warp_reduce_max_all(amax);
+                        float sc = (amax > 0.0f) ? fmaxf(amax * (1.0f / 448.0f), 1e-30f) : 0.0f;
+                        float inv_sc = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+                        uint8_t* layer_base = idx_fp8_layer_dst(g);
+                        uint32_t sub_g = g & 3u;
+                        uint8_t* dst_q = layer_base + static_cast<uint64_t>(sub_g) * kQsaIdxDim;
+                        dst_q[0u + lane] = f32_to_fp8_e4m3_dev(out0 * inv_sc);
+                        dst_q[32u + lane] = f32_to_fp8_e4m3_dev(out1 * inv_sc);
+                        dst_q[64u + lane] = f32_to_fp8_e4m3_dev(kn2 * inv_sc);
+                        dst_q[96u + lane] = f32_to_fp8_e4m3_dev(kn3 * inv_sc);
+                        if (lane == 0u) {
+                            reinterpret_cast<float*>(layer_base + kIdxFp8DataPageBytes)[sub_g] = sc;
+                        }
+                    }
                 }
             }
 
@@ -985,6 +1081,19 @@ __global__ void qsa_indexer_update_k(QsaIdxUpdateArgs a) {
         tail_k[2u * kQsaIdxDim + d] = __float2bfloat16(t2);
         tail_k[3u * kQsaIdxDim + d] = __float2bfloat16(t3);
     }
+}
+
+extern "C" {
+
+// Update QSA compressed 4-token key groups (BF16) and tail. Grid: (1, 1, 1), Block: (128, 1, 1).
+__global__ void qsa_indexer_update_k(QsaIdxUpdateArgs a) {
+    qsa_indexer_update_k_impl<false>(a);
+}
+
+// Update QSA compressed 4-token key groups (per-128-dim FP8 E4M3FN + FP32 scale) and tail.
+// Grid: (1, 1, 1), Block: (128, 1, 1).
+__global__ void qsa_indexer_update_k_fp8(QsaIdxUpdateArgs a) {
+    qsa_indexer_update_k_impl<true>(a);
 }
 
 // Helper to determine dynamic row stride and whether `scores_ws` (`[8, max_comp_groups]`) fits all `tokens` rows.
@@ -1419,10 +1528,10 @@ __global__ void __launch_bounds__(256, 2) qsa_indexer_score_topk(QsaIdxScoreArgs
     uint64_t idx_page_stride = static_cast<uint64_t>(a.num_qsa_layers) * kIdxGroupsPerPage * kQsaIdxDim;
     uint64_t idx_page_bytes = idx_page_stride * sizeof(__nv_bfloat16);
     uint64_t live_idx_pages = (a.idx_cap != nullptr) ? (a.idx_cap[0] / idx_page_bytes) : 0xFFFFFFFFFFFFFFFFULL;
-    const __nv_bfloat16* idx_vram_layer =
-        a.idx_cache + static_cast<uint64_t>(a.qsa_layer_idx) * kIdxGroupsPerPage * kQsaIdxDim;
-    const __nv_bfloat16* idx_host_layer =
-        a.idx_host + static_cast<uint64_t>(a.qsa_layer_idx) * kIdxGroupsPerPage * kQsaIdxDim;
+    const __nv_bfloat16* idx_vram_layer = reinterpret_cast<const __nv_bfloat16*>(a.idx_cache) +
+                                          static_cast<uint64_t>(a.qsa_layer_idx) * kIdxGroupsPerPage * kQsaIdxDim;
+    const __nv_bfloat16* idx_host_layer = reinterpret_cast<const __nv_bfloat16*>(a.idx_host) +
+                                          static_cast<uint64_t>(a.qsa_layer_idx) * kIdxGroupsPerPage * kQsaIdxDim;
 
     auto idx_group_src = [&](uint32_t g) -> const __nv_bfloat16* {
         uint64_t page = static_cast<uint64_t>(g) >> 2u;
@@ -1537,10 +1646,10 @@ __global__ void __launch_bounds__(256, 1) qsa_indexer_score_topk_chunked(QsaIdxS
     uint64_t idx_page_stride = static_cast<uint64_t>(a.num_qsa_layers) * kIdxGroupsPerPage * kQsaIdxDim;
     uint64_t idx_page_bytes = idx_page_stride * sizeof(__nv_bfloat16);
     uint64_t live_idx_pages = (a.idx_cap != nullptr) ? (a.idx_cap[0] / idx_page_bytes) : 0xFFFFFFFFFFFFFFFFULL;
-    const __nv_bfloat16* idx_vram_layer =
-        a.idx_cache + static_cast<uint64_t>(a.qsa_layer_idx) * kIdxGroupsPerPage * kQsaIdxDim;
-    const __nv_bfloat16* idx_host_layer =
-        a.idx_host + static_cast<uint64_t>(a.qsa_layer_idx) * kIdxGroupsPerPage * kQsaIdxDim;
+    const __nv_bfloat16* idx_vram_layer = reinterpret_cast<const __nv_bfloat16*>(a.idx_cache) +
+                                          static_cast<uint64_t>(a.qsa_layer_idx) * kIdxGroupsPerPage * kQsaIdxDim;
+    const __nv_bfloat16* idx_host_layer = reinterpret_cast<const __nv_bfloat16*>(a.idx_host) +
+                                          static_cast<uint64_t>(a.qsa_layer_idx) * kIdxGroupsPerPage * kQsaIdxDim;
 
     uint32_t cp_r0 = lane >> 4u;
     uint32_t cp_col = (lane & 15u) * 8u;
@@ -1830,10 +1939,10 @@ __global__ void __launch_bounds__(128, 2) qsa_indexer_score_split(QsaIdxScoreArg
     uint64_t idx_page_stride = static_cast<uint64_t>(a.num_qsa_layers) * kIdxGroupsPerPage * kQsaIdxDim;
     uint64_t idx_page_bytes = idx_page_stride * sizeof(__nv_bfloat16);
     uint64_t live_idx_pages = (a.idx_cap != nullptr) ? (a.idx_cap[0] / idx_page_bytes) : 0xFFFFFFFFFFFFFFFFULL;
-    const __nv_bfloat16* idx_vram_layer =
-        a.idx_cache + static_cast<uint64_t>(a.qsa_layer_idx) * kIdxGroupsPerPage * kQsaIdxDim;
-    const __nv_bfloat16* idx_host_layer =
-        a.idx_host + static_cast<uint64_t>(a.qsa_layer_idx) * kIdxGroupsPerPage * kQsaIdxDim;
+    const __nv_bfloat16* idx_vram_layer = reinterpret_cast<const __nv_bfloat16*>(a.idx_cache) +
+                                          static_cast<uint64_t>(a.qsa_layer_idx) * kIdxGroupsPerPage * kQsaIdxDim;
+    const __nv_bfloat16* idx_host_layer = reinterpret_cast<const __nv_bfloat16*>(a.idx_host) +
+                                          static_cast<uint64_t>(a.qsa_layer_idx) * kIdxGroupsPerPage * kQsaIdxDim;
 
     uint32_t cp_r0 = lane >> 4u;         // 0..1 (2 rows per wave x 8 waves = 16 rows)
     uint32_t cp_col = (lane & 15u) * 8u; // 0, 8, ..., 120 (16B per lane -> 256B full row)
@@ -1951,6 +2060,507 @@ __global__ void __launch_bounds__(128, 2) qsa_indexer_score_split(QsaIdxScoreArg
             }
         }
         cur_buf = nxt_buf;
+    }
+}
+
+// Stage 1 of split-SM QSA indexer (FP8 E4M3FN compressed keys + FP16 Q Tensor Core MMA).
+// Scans `330 MiB` at 1M context 100% in VRAM via double-buffered `cp.async.cg.16` + exact `cvt.rn.f16x2.e4m3x2`.
+// Grid: `(1, 128, 1)` for `tokens <= 8`, `(ceil_div(tokens, 8), 8, 1)` for `tokens >= 9`; Block: `(128, 1, 1)`.
+__global__ void __launch_bounds__(128, 3) qsa_indexer_score_split_fp8(QsaIdxScoreArgs a) {
+    // 4 N-tiles x 8 rows (2 tokens x 4 Q heads) x 136 FP16 stride (0 bank conflicts): 8,704 B.
+    alignas(16) __shared__ uint16_t s_q[4][8][136];
+    // Per-warp double-buffered FP8 K tiles [4 warps][2 bufs][16 groups][144 B] (16B aligned, 0 conflicts): 18,432 B.
+    alignas(16) __shared__ uint8_t s_k[4][2][16][144];
+    // Per-warp double-buffered per-group FP32 scales [4 warps][2 bufs][16]: 512 B.
+    alignas(16) __shared__ float s_sc[4][2][16];
+    __shared__ uint32_t s_cg[8];
+    __shared__ int32_t s_pos[8];
+
+    int32_t sl = a.slot[0];
+    uint32_t t_base = blockIdx.x * 8u;
+    if (sl <= 0 || t_base >= a.tokens) {
+        return;
+    }
+
+    uint32_t row_stride = 0u;
+    bool fits_ws = true;
+    compute_idx_scores_layout(a, row_stride, fits_ws);
+    if (!fits_ws || row_stride == 0u) {
+        return;
+    }
+
+    uint32_t tid = threadIdx.x;
+    uint32_t warp = tid >> 5u; // 0..3
+    uint32_t lane = tid & 31u; // 0..31
+    uint32_t n_tok_blk = a.tokens - t_base;
+    if (n_tok_blk > 8u) {
+        n_tok_blk = 8u;
+    }
+
+    if (tid < 8u) {
+        uint32_t cg = 0u;
+        int32_t p = 0;
+        if (tid < n_tok_blk) {
+            p = a.position[t_base + tid];
+            cg = (p >= 0) ? (static_cast<uint32_t>(p + 1) >> 2u) : 0u;
+            if (cg > a.max_comp_groups) {
+                cg = a.max_comp_groups;
+            }
+        }
+        s_cg[tid] = cg;
+        s_pos[tid] = p;
+    }
+    __syncthreads();
+
+    uint32_t max_cg = 0u;
+#pragma unroll
+    for (uint32_t lt = 0u; lt < 8u; ++lt) {
+        uint32_t cg = s_cg[lt];
+        if (cg > kQsaGroupBudget && cg > max_cg) {
+            max_cg = cg;
+        }
+    }
+    if (max_cg == 0u) {
+        return;
+    }
+
+    uint32_t n_nt = (n_tok_blk + 1u) >> 1u;
+    uint32_t max_p = a.max_comp_groups * kQsaCompressRatio - 1u;
+    uint32_t idx_s = (a.idx_stride != 0u) ? a.idx_stride : 640u;
+    float w0 = 1.0f + __bfloat162float(a.q_norm_w[0u + lane]);
+    float w1 = 1.0f + __bfloat162float(a.q_norm_w[32u + lane]);
+    float w2 = 1.0f + __bfloat162float(a.q_norm_w[64u + lane]);
+    float w3 = 1.0f + __bfloat162float(a.q_norm_w[96u + lane]);
+
+    for (uint32_t lt = warp; lt < n_nt * 2u; lt += 4u) {
+        uint32_t nt = lt >> 1u;
+        uint32_t r_base = (lt & 1u) << 2u;
+        if (lt < n_tok_blk && s_cg[lt] > kQsaGroupBudget) {
+            uint32_t t = t_base + lt;
+            uint32_t rp = static_cast<uint32_t>(s_pos[lt]);
+            if (rp > max_p) {
+                rp = max_p;
+            }
+            float c, s;
+            rope_cos_sin_qsa_f64(rp, lane, c, s);
+            const __nv_bfloat16* qp_tok = a.idx_qk + static_cast<uint64_t>(t) * idx_s;
+#pragma unroll
+            for (uint32_t h = 0u; h < kQsaIdxHeads; ++h) {
+                const __nv_bfloat16* qp = qp_tok + h * kQsaIdxDim;
+                float q0 = __bfloat162float(qp[0u + lane]);
+                float q1 = __bfloat162float(qp[32u + lane]);
+                float q2 = __bfloat162float(qp[64u + lane]);
+                float q3 = __bfloat162float(qp[96u + lane]);
+
+                float sq0 = warp_reduce_sum(q0 * q0);
+                float sq1 = warp_reduce_sum(q1 * q1);
+                float sq2 = warp_reduce_sum(q2 * q2);
+                float sq3 = warp_reduce_sum(q3 * q3);
+                float sum_sq = __shfl_sync(0xFFFFFFFFu, ((sq0 + sq1) + sq2) + sq3, 0);
+                float inv_rms = rsqrtf(sum_sq * (1.0f / static_cast<float>(kQsaIdxDim)) + 1e-6f);
+
+                float qn0 = __bfloat162float(__float2bfloat16(q0 * inv_rms * w0));
+                float qn1 = __bfloat162float(__float2bfloat16(q1 * inv_rms * w1));
+                float qn2 = __bfloat162float(__float2bfloat16(q2 * inv_rms * w2));
+                float qn3 = __bfloat162float(__float2bfloat16(q3 * inv_rms * w3));
+
+                float out0 = qn0 * c - qn1 * s;
+                float out1 = qn1 * c + qn0 * s;
+
+                uint32_t r = r_base + h;
+                s_q[nt][r][0u + lane] = __half_as_ushort(__float2half_rn(out0));
+                s_q[nt][r][32u + lane] = __half_as_ushort(__float2half_rn(out1));
+                s_q[nt][r][64u + lane] = __half_as_ushort(__float2half_rn(qn2));
+                s_q[nt][r][96u + lane] = __half_as_ushort(__float2half_rn(qn3));
+            }
+        } else {
+#pragma unroll
+            for (uint32_t h = 0u; h < kQsaIdxHeads; ++h) {
+                uint32_t r = r_base + h;
+                s_q[nt][r][0u + lane] = 0u;
+                s_q[nt][r][32u + lane] = 0u;
+                s_q[nt][r][64u + lane] = 0u;
+                s_q[nt][r][96u + lane] = 0u;
+            }
+        }
+    }
+    __syncthreads();
+
+    uint32_t n_tiles = (max_cg + 15u) >> 4u;
+    uint32_t tiles_per_blk = (n_tiles + gridDim.y - 1u) / gridDim.y;
+    uint32_t t_lo = blockIdx.y * tiles_per_blk;
+    uint32_t t_hi = t_lo + tiles_per_blk;
+    if (t_hi > n_tiles) {
+        t_hi = n_tiles;
+    }
+    uint32_t first_ti = t_lo + warp;
+    if (first_ti >= t_hi) {
+        return;
+    }
+
+    uint64_t fp8_page_bytes = static_cast<uint64_t>(a.num_qsa_layers) * kIdxFp8LayerPageBytes;
+    uint64_t live_idx_pages = (a.idx_cap != nullptr) ? (a.idx_cap[0] / fp8_page_bytes) : 0xFFFFFFFFFFFFFFFFULL;
+    uint64_t fp8_layer_off = static_cast<uint64_t>(a.qsa_layer_idx) * kIdxFp8LayerPageBytes;
+    const uint8_t* idx_vram_layer = reinterpret_cast<const uint8_t*>(a.idx_cache) + fp8_layer_off;
+    const uint8_t* idx_host_layer = reinterpret_cast<const uint8_t*>(a.idx_host) + fp8_layer_off;
+
+    uint32_t cp_r0 = lane >> 3u;         // 0..3 (4 rows per wave x 4 waves = 16 rows)
+    uint32_t cp_col = (lane & 7u) * 16u; // 0, 16, ..., 112 (16B per lane -> 128B full row)
+    uint32_t ldsm_b_row = lane & 7u;
+    uint32_t ldsm_b_col = ((lane >> 3u) & 1u) * 8u;
+    uint32_t group_id = lane >> 2u;  // 0..7
+    uint32_t tid_in_grp = lane & 3u; // 0..3
+    constexpr float kInvSqrt128 = 0.08838834764831845f;
+
+    auto issue_k_tile = [&](uint32_t ti, uint32_t buf) {
+        uint32_t g_base = ti << 4u;
+        uint64_t page0 = static_cast<uint64_t>(g_base) >> 2u;
+        if (g_base + 16u <= max_cg && page0 + 4ULL <= live_idx_pages) {
+#pragma unroll
+            for (uint32_t rb = 0u; rb < 16u; rb += 4u) {
+                uint32_t r = rb + cp_r0;
+                uint64_t page = page0 + (r >> 2u);
+                uint64_t sub_g = r & 3u;
+                const uint8_t* src = idx_vram_layer + page * fp8_page_bytes + sub_g * kQsaIdxDim + cp_col;
+                cp_async_cg_16(&s_k[warp][buf][r][cp_col], src);
+            }
+            if (lane < 4u) {
+                const uint8_t* sc_src = idx_vram_layer + (page0 + lane) * fp8_page_bytes + kIdxFp8DataPageBytes;
+                cp_async_cg_16(&s_sc[warp][buf][lane * 4u], sc_src);
+            }
+        } else {
+            uint4 z = {0u, 0u, 0u, 0u};
+#pragma unroll
+            for (uint32_t rb = 0u; rb < 16u; rb += 4u) {
+                uint32_t r = rb + cp_r0;
+                uint32_t g = g_base + r;
+                if (g < max_cg) {
+                    uint64_t page = static_cast<uint64_t>(g) >> 2u;
+                    uint64_t sub_g = static_cast<uint64_t>(g) & 3u;
+                    if (page < live_idx_pages) {
+                        const uint8_t* src = idx_vram_layer + page * fp8_page_bytes + sub_g * kQsaIdxDim + cp_col;
+                        cp_async_cg_16(&s_k[warp][buf][r][cp_col], src);
+                    } else {
+                        const uint8_t* src =
+                            idx_host_layer + (page - live_idx_pages) * fp8_page_bytes + sub_g * kQsaIdxDim + cp_col;
+                        *reinterpret_cast<uint4*>(&s_k[warp][buf][r][cp_col]) = *reinterpret_cast<const uint4*>(src);
+                    }
+                } else {
+                    *reinterpret_cast<uint4*>(&s_k[warp][buf][r][cp_col]) = z;
+                }
+            }
+            if (lane < 16u) {
+                uint32_t g = g_base + lane;
+                if (g < max_cg) {
+                    uint64_t page = static_cast<uint64_t>(g) >> 2u;
+                    uint64_t sub_g = static_cast<uint64_t>(g) & 3u;
+                    const uint8_t* pbase = (page < live_idx_pages)
+                                               ? (idx_vram_layer + page * fp8_page_bytes)
+                                               : (idx_host_layer + (page - live_idx_pages) * fp8_page_bytes);
+                    s_sc[warp][buf][lane] = reinterpret_cast<const float*>(pbase + kIdxFp8DataPageBytes)[sub_g];
+                } else {
+                    s_sc[warp][buf][lane] = 0.0f;
+                }
+            }
+        }
+        cp_async_commit();
+    };
+
+    uint32_t cur_buf = 0u;
+    issue_k_tile(first_ti, cur_buf);
+
+    for (uint32_t ti = first_ti; ti < t_hi; ti += 4u) {
+        uint32_t nxt_ti = ti + 4u;
+        uint32_t nxt_buf = cur_buf ^ 1u;
+        bool has_nxt = (nxt_ti < t_hi);
+        if (has_nxt) {
+            issue_k_tile(nxt_ti, nxt_buf);
+            cp_async_wait_1();
+        } else {
+            cp_async_wait_all();
+        }
+        __syncwarp();
+
+        uint32_t g_tile = ti << 4u;
+        uint32_t g0 = g_tile + group_id;
+        uint32_t g1 = g0 + 8u;
+        float sc_k0 = s_sc[warp][cur_buf][group_id] * kInvSqrt128;
+        float sc_k1 = s_sc[warp][cur_buf][group_id + 8u] * kInvSqrt128;
+
+        for (uint32_t nt = 0u; nt < n_nt; ++nt) {
+            uint32_t lt0 = nt << 1u;
+            uint32_t lt1 = lt0 + 1u;
+            uint32_t cg0 = s_cg[lt0];
+            uint32_t cg1 = (lt1 < n_tok_blk) ? s_cg[lt1] : 0u;
+            bool act0 = (cg0 > kQsaGroupBudget && g_tile < cg0);
+            bool act1 = (cg1 > kQsaGroupBudget && g_tile < cg1);
+            if (!act0 && !act1) {
+                continue;
+            }
+
+            float d0 = 0.0f;
+            float d1 = 0.0f;
+            float d2 = 0.0f;
+            float d3 = 0.0f;
+#pragma unroll
+            for (uint32_t k = 0u; k < kQsaIdxDim; k += 16u) {
+                uint32_t a0 = fp8x2_to_f16x2_u32(
+                    *reinterpret_cast<const uint16_t*>(&s_k[warp][cur_buf][group_id][k + tid_in_grp * 2u]));
+                uint32_t a1 = fp8x2_to_f16x2_u32(
+                    *reinterpret_cast<const uint16_t*>(&s_k[warp][cur_buf][group_id + 8u][k + tid_in_grp * 2u]));
+                uint32_t a2 = fp8x2_to_f16x2_u32(
+                    *reinterpret_cast<const uint16_t*>(&s_k[warp][cur_buf][group_id][k + 8u + tid_in_grp * 2u]));
+                uint32_t a3 = fp8x2_to_f16x2_u32(
+                    *reinterpret_cast<const uint16_t*>(&s_k[warp][cur_buf][group_id + 8u][k + 8u + tid_in_grp * 2u]));
+                uint32_t b0, b1;
+                ldmatrix_x2_b16(b0, b1, &s_q[nt][ldsm_b_row][k + ldsm_b_col]);
+                mma_m16n8k16_f16_acc(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+            }
+
+            float p0 = fmaxf(d0, 0.0f) + fmaxf(d1, 0.0f);
+            float p1 = fmaxf(d2, 0.0f) + fmaxf(d3, 0.0f);
+            float sc0 = (p0 + __shfl_xor_sync(0xFFFFFFFFu, p0, 1)) * sc_k0;
+            float sc1 = (p1 + __shfl_xor_sync(0xFFFFFFFFu, p1, 1)) * sc_k1;
+
+            if (tid_in_grp == 0u && act0) {
+                float* sc_row = a.scores_ws + static_cast<uint64_t>(t_base + lt0) * row_stride;
+                if (g0 < cg0) {
+                    sc_row[g0] = sc0;
+                }
+                if (g1 < cg0) {
+                    sc_row[g1] = sc1;
+                }
+            } else if (tid_in_grp == 2u && act1) {
+                float* sc_row = a.scores_ws + static_cast<uint64_t>(t_base + lt1) * row_stride;
+                if (g0 < cg1) {
+                    sc_row[g0] = sc0;
+                }
+                if (g1 < cg1) {
+                    sc_row[g1] = sc1;
+                }
+            }
+        }
+        __syncwarp();
+        cur_buf = nxt_buf;
+    }
+}
+
+// Long-context prefill fallback for FP8 E4M3FN compressed keys (bit-exact with `qsa_indexer_score_split_fp8`).
+// Grid: `(64, 1, 1)` (`when tokens >= 9`), Block: `(256, 1, 1)`.
+__global__ void __launch_bounds__(256, 2) qsa_indexer_score_topk_chunked_fp8(QsaIdxScoreArgs a) {
+    alignas(16) __shared__ uint16_t s_q[8][136]; // 2,176 B (rows 0..3 = 4 FP16 Q heads, rows 4..7 = 0)
+    __shared__ uint32_t s_hist[2048];            // 8,192 B
+    __shared__ alignas(16) union {
+        struct {
+            uint8_t k_tile[8][16][144]; // 18,432 B
+            float k_sc[8][16];          // 512 B
+        } fp8;
+        struct {
+            uint32_t cand_key[kQsaRadixCandCap]; // 8,192 B
+            uint32_t cand_idx[kQsaRadixCandCap]; // 8,192 B
+            int32_t dst[kQsaGroupBudget];        // 2,048 B
+        } radix;
+    } s_u;
+    __shared__ uint32_t s_warp_buf[8];
+    __shared__ uint32_t s_found_b;
+    __shared__ uint32_t s_found_c;
+    __shared__ uint32_t s_rem_k;
+    __shared__ uint32_t s_write_cnt;
+    __shared__ uint32_t s_cand_cnt;
+
+    uint32_t row_stride = 0u;
+    bool fits_ws = true;
+    compute_idx_scores_layout(a, row_stride, fits_ws);
+    if (fits_ws || row_stride == 0u) {
+        return;
+    }
+
+    uint64_t cap_floats = 8ULL * static_cast<uint64_t>(a.max_comp_groups);
+    uint32_t num_slots = static_cast<uint32_t>(cap_floats / static_cast<uint64_t>(row_stride));
+    if (num_slots == 0u) {
+        num_slots = 1u;
+    }
+    if (num_slots > gridDim.x) {
+        num_slots = gridDim.x;
+    }
+    if (blockIdx.x >= num_slots) {
+        return;
+    }
+
+    uint32_t tid = threadIdx.x;
+    uint32_t warp_id = tid >> 5u; // 0..7
+    uint32_t lane = tid & 31u;    // 0..31
+    int32_t sl = a.slot[0];
+    uint32_t max_p = a.max_comp_groups * kQsaCompressRatio - 1u;
+    float* sc_row = a.scores_ws + static_cast<uint64_t>(blockIdx.x) * row_stride;
+
+    uint64_t fp8_page_bytes = static_cast<uint64_t>(a.num_qsa_layers) * kIdxFp8LayerPageBytes;
+    uint64_t live_idx_pages = (a.idx_cap != nullptr) ? (a.idx_cap[0] / fp8_page_bytes) : 0xFFFFFFFFFFFFFFFFULL;
+    uint64_t fp8_layer_off = static_cast<uint64_t>(a.qsa_layer_idx) * kIdxFp8LayerPageBytes;
+    const uint8_t* idx_vram_layer = reinterpret_cast<const uint8_t*>(a.idx_cache) + fp8_layer_off;
+    const uint8_t* idx_host_layer = reinterpret_cast<const uint8_t*>(a.idx_host) + fp8_layer_off;
+
+    uint32_t cp_r0 = lane >> 3u;
+    uint32_t cp_col = (lane & 7u) * 16u;
+    uint32_t ldsm_b_row = lane & 7u;
+    uint32_t ldsm_b_col = ((lane >> 3u) & 1u) * 8u;
+    uint32_t group_id = lane >> 2u;  // 0..7
+    uint32_t tid_in_grp = lane & 3u; // 0..3
+    constexpr float kInvSqrt128 = 0.08838834764831845f;
+
+    float w0 = 1.0f + __bfloat162float(a.q_norm_w[0u + lane]);
+    float w1 = 1.0f + __bfloat162float(a.q_norm_w[32u + lane]);
+    float w2 = 1.0f + __bfloat162float(a.q_norm_w[64u + lane]);
+    float w3 = 1.0f + __bfloat162float(a.q_norm_w[96u + lane]);
+
+    for (uint32_t t = blockIdx.x; t < a.tokens; t += num_slots) {
+        int32_t p = a.position[t];
+        uint32_t complete_groups = (p >= 0) ? (static_cast<uint32_t>(p + 1) >> 2u) : 0u;
+        if (complete_groups > a.max_comp_groups) {
+            complete_groups = a.max_comp_groups;
+        }
+        if (sl <= 0 || complete_groups <= kQsaGroupBudget) {
+            if (tid == 0u) {
+                a.topk_counts[t] = 0;
+            }
+            __syncthreads();
+            continue;
+        }
+
+#pragma unroll
+        for (uint32_t i = tid; i < 2048u; i += 256u) {
+            s_hist[i] = 0u;
+        }
+
+        if (warp_id < kQsaIdxHeads) {
+            uint32_t h = warp_id;
+            uint32_t idx_s = (a.idx_stride != 0u) ? a.idx_stride : 640u;
+            const __nv_bfloat16* qp = a.idx_qk + static_cast<uint64_t>(t) * idx_s + h * kQsaIdxDim;
+            float q0 = __bfloat162float(qp[0u + lane]);
+            float q1 = __bfloat162float(qp[32u + lane]);
+            float q2 = __bfloat162float(qp[64u + lane]);
+            float q3 = __bfloat162float(qp[96u + lane]);
+
+            float sq0 = warp_reduce_sum(q0 * q0);
+            float sq1 = warp_reduce_sum(q1 * q1);
+            float sq2 = warp_reduce_sum(q2 * q2);
+            float sq3 = warp_reduce_sum(q3 * q3);
+            float sum_sq = __shfl_sync(0xFFFFFFFFu, ((sq0 + sq1) + sq2) + sq3, 0);
+            float inv_rms = rsqrtf(sum_sq * (1.0f / static_cast<float>(kQsaIdxDim)) + 1e-6f);
+
+            float qn0 = __bfloat162float(__float2bfloat16(q0 * inv_rms * w0));
+            float qn1 = __bfloat162float(__float2bfloat16(q1 * inv_rms * w1));
+            float qn2 = __bfloat162float(__float2bfloat16(q2 * inv_rms * w2));
+            float qn3 = __bfloat162float(__float2bfloat16(q3 * inv_rms * w3));
+
+            uint32_t rp = static_cast<uint32_t>(p);
+            if (rp > max_p) {
+                rp = max_p;
+            }
+            float c, s;
+            rope_cos_sin_qsa_f64(rp, lane, c, s);
+            float out0 = qn0 * c - qn1 * s;
+            float out1 = qn1 * c + qn0 * s;
+
+            s_q[h][0u + lane] = __half_as_ushort(__float2half_rn(out0));
+            s_q[h][32u + lane] = __half_as_ushort(__float2half_rn(out1));
+            s_q[h][64u + lane] = __half_as_ushort(__float2half_rn(qn2));
+            s_q[h][96u + lane] = __half_as_ushort(__float2half_rn(qn3));
+        } else {
+            s_q[warp_id][0u + lane] = 0u;
+            s_q[warp_id][32u + lane] = 0u;
+            s_q[warp_id][64u + lane] = 0u;
+            s_q[warp_id][96u + lane] = 0u;
+        }
+        __syncthreads();
+
+        uint32_t n_tiles = (complete_groups + 15u) >> 4u;
+        for (uint32_t ti = warp_id; ti < n_tiles; ti += 8u) {
+            uint32_t g_tile = ti << 4u;
+            uint4 z4 = {0u, 0u, 0u, 0u};
+#pragma unroll
+            for (uint32_t rb = 0u; rb < 16u; rb += 4u) {
+                uint32_t r = rb + cp_r0;
+                uint32_t g = g_tile + r;
+                if (g < complete_groups) {
+                    uint64_t page = static_cast<uint64_t>(g) >> 2u;
+                    uint64_t sub_g = static_cast<uint64_t>(g) & 3u;
+                    if (page < live_idx_pages) {
+                        const uint8_t* src = idx_vram_layer + page * fp8_page_bytes + sub_g * kQsaIdxDim + cp_col;
+                        cp_async_cg_16(&s_u.fp8.k_tile[warp_id][r][cp_col], src);
+                    } else {
+                        const uint8_t* src =
+                            idx_host_layer + (page - live_idx_pages) * fp8_page_bytes + sub_g * kQsaIdxDim + cp_col;
+                        *reinterpret_cast<uint4*>(&s_u.fp8.k_tile[warp_id][r][cp_col]) =
+                            *reinterpret_cast<const uint4*>(src);
+                    }
+                } else {
+                    *reinterpret_cast<uint4*>(&s_u.fp8.k_tile[warp_id][r][cp_col]) = z4;
+                }
+            }
+            if (lane < 16u) {
+                uint32_t g = g_tile + lane;
+                if (g < complete_groups) {
+                    uint64_t page = static_cast<uint64_t>(g) >> 2u;
+                    uint64_t sub_g = static_cast<uint64_t>(g) & 3u;
+                    const uint8_t* pbase = (page < live_idx_pages)
+                                               ? (idx_vram_layer + page * fp8_page_bytes)
+                                               : (idx_host_layer + (page - live_idx_pages) * fp8_page_bytes);
+                    s_u.fp8.k_sc[warp_id][lane] = reinterpret_cast<const float*>(pbase + kIdxFp8DataPageBytes)[sub_g];
+                } else {
+                    s_u.fp8.k_sc[warp_id][lane] = 0.0f;
+                }
+            }
+            cp_async_commit();
+            cp_async_wait_all();
+            __syncwarp();
+
+            float d0 = 0.0f;
+            float d1 = 0.0f;
+            float d2 = 0.0f;
+            float d3 = 0.0f;
+#pragma unroll
+            for (uint32_t k = 0u; k < kQsaIdxDim; k += 16u) {
+                uint32_t a0 = fp8x2_to_f16x2_u32(
+                    *reinterpret_cast<const uint16_t*>(&s_u.fp8.k_tile[warp_id][group_id][k + tid_in_grp * 2u]));
+                uint32_t a1 = fp8x2_to_f16x2_u32(
+                    *reinterpret_cast<const uint16_t*>(&s_u.fp8.k_tile[warp_id][group_id + 8u][k + tid_in_grp * 2u]));
+                uint32_t a2 = fp8x2_to_f16x2_u32(
+                    *reinterpret_cast<const uint16_t*>(&s_u.fp8.k_tile[warp_id][group_id][k + 8u + tid_in_grp * 2u]));
+                uint32_t a3 = fp8x2_to_f16x2_u32(*reinterpret_cast<const uint16_t*>(
+                    &s_u.fp8.k_tile[warp_id][group_id + 8u][k + 8u + tid_in_grp * 2u]));
+                uint32_t b0, b1;
+                ldmatrix_x2_b16(b0, b1, &s_q[ldsm_b_row][k + ldsm_b_col]);
+                mma_m16n8k16_f16_acc(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+            }
+
+            float sc_k0 = s_u.fp8.k_sc[warp_id][group_id] * kInvSqrt128;
+            float sc_k1 = s_u.fp8.k_sc[warp_id][group_id + 8u] * kInvSqrt128;
+            float p0 = fmaxf(d0, 0.0f) + fmaxf(d1, 0.0f);
+            float p1 = fmaxf(d2, 0.0f) + fmaxf(d3, 0.0f);
+            float sc0 = (p0 + __shfl_xor_sync(0xFFFFFFFFu, p0, 1)) * sc_k0;
+            float sc1 = (p1 + __shfl_xor_sync(0xFFFFFFFFu, p1, 1)) * sc_k1;
+
+            uint32_t g0 = g_tile + group_id;
+            uint32_t g1 = g0 + 8u;
+            bool ok0 = (tid_in_grp == 0u && g0 < complete_groups);
+            bool ok1 = (tid_in_grp == 0u && g1 < complete_groups);
+            if (ok0) {
+                sc_row[g0] = sc0;
+            }
+            if (ok1) {
+                sc_row[g1] = sc1;
+            }
+            warp_agg_hist_add(s_hist, float_to_sortable_u32(sc0) >> 21u, ok0, lane);
+            warp_agg_hist_add(s_hist, float_to_sortable_u32(sc1) >> 21u, ok1, lane);
+            __syncwarp();
+        }
+        __syncthreads();
+
+        radix_topk_256_epilogue(sc_row, complete_groups, s_hist, s_u.radix.cand_key, s_u.radix.cand_idx, s_u.radix.dst,
+                                s_warp_buf, &s_found_b, &s_found_c, &s_rem_k, &s_write_cnt, &s_cand_cnt, a.topk_groups,
+                                a.topk_counts, t, tid);
+        __syncthreads();
     }
 }
 

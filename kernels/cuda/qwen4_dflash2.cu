@@ -34,6 +34,82 @@ constexpr uint32_t kQsaRopeDim = 64u;
 constexpr uint32_t kQsaRopeHalf = 32u;
 constexpr uint32_t kQsaCompressRatio = 4u;
 constexpr uint32_t kQsaPageTokens = 16u;
+constexpr uint64_t kIdxGroupsPerPageConst = kQsaPageTokens / kQsaCompressRatio;          // 4
+constexpr uint64_t kIdxFp8DataPageBytes = kIdxGroupsPerPageConst * kQsaIdxDim;           // 512 B
+constexpr uint64_t kIdxFp8ScalePageBytes = kIdxGroupsPerPageConst * sizeof(float);       // 16 B
+constexpr uint64_t kIdxFp8LayerPageBytes = kIdxFp8DataPageBytes + kIdxFp8ScalePageBytes; // 528 B (16B aligned)
+
+__device__ __forceinline__ uint8_t f32_to_fp8_e4m3_dev(float x) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    uint16_t packed;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(packed) : "f"(0.0f), "f"(x));
+    return static_cast<uint8_t>(packed & 0xFFu);
+#else
+    uint32_t bits = __float_as_uint(x);
+    uint32_t sign = (bits >> 24u) & 0x80u;
+    float ax = fabsf(x);
+    if (ax >= 448.0f) {
+        return static_cast<uint8_t>(sign | 0x7Eu);
+    }
+    if (ax < 0.0009765625f) {
+        return static_cast<uint8_t>(sign);
+    }
+    uint32_t ab = __float_as_uint(ax);
+    int exp = static_cast<int>((ab >> 23u) & 0xFFu) - 127;
+    uint32_t mant = ab & 0x7FFFFFu;
+    if (exp < -6) {
+        uint32_t sig = (0x800000u | mant) >> static_cast<uint32_t>(-6 - exp);
+        uint32_t q = (sig + 0x400000u) >> 23u;
+        return static_cast<uint8_t>(sign | (q & 0x7Fu));
+    }
+    uint32_t e_f = static_cast<uint32_t>(exp + 7);
+    uint32_t round_bit = (mant >> 19u) & 1u;
+    uint32_t sticky = (mant & 0x7FFFFu) != 0u ? 1u : 0u;
+    uint32_t m_f = mant >> 20u;
+    if (round_bit && (sticky || (m_f & 1u))) {
+        m_f += 1u;
+        if (m_f == 8u) {
+            m_f = 0u;
+            e_f += 1u;
+        }
+    }
+    uint32_t res = (e_f << 3u) | m_f;
+    if (res > 0x7Eu) {
+        res = 0x7Eu;
+    }
+    return static_cast<uint8_t>(sign | res);
+#endif
+}
+
+__device__ __forceinline__ float warp_reduce_max_all(float v) {
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, offset));
+    }
+    return v;
+}
+
+__device__ __forceinline__ float block_reduce_max_128(float v, float* smem) {
+    uint32_t tid = threadIdx.x;
+    uint32_t lane = tid & 31u;
+    uint32_t warp = tid >> 5u;
+    v = warp_reduce_max_all(v);
+    if (lane == 0u) {
+        smem[warp] = v;
+    }
+    __syncthreads();
+    if (warp == 0u) {
+        float acc = (lane < 4u) ? smem[lane] : 0.0f;
+        acc = warp_reduce_max_all(acc);
+        if (lane == 0u) {
+            smem[0] = acc;
+        }
+    }
+    __syncthreads();
+    float res = smem[0];
+    __syncthreads();
+    return res;
+}
 
 // Exact IEEE-754 FP64 inverse frequencies `10000000^(-2*i/rope_dim)` (0 exp2 ops).
 __constant__ double kDflashInvFreq[kDflashRopeHalf] = {
@@ -399,7 +475,7 @@ struct DflashCommitGdnSsmArgs {
 };
 static_assert(sizeof(DflashCommitGdnSsmArgs) == 96u, "DflashCommitGdnSsmArgs size mismatch");
 
-// Packed launch struct for `dflash_commit_qsa_idx_all` (96 B).
+// Packed launch struct for `dflash_commit_qsa_idx_all` / `dflash_commit_qsa_idx_all_fp8` (96 B).
 struct DflashCommitQsaArgs {
     const __nv_bfloat16* idx_qk_all; // [num_qsa_layers, 8, 640]
     const __nv_bfloat16* k_norm_all; // [num_qsa_layers, 128]
@@ -407,8 +483,8 @@ struct DflashCommitQsaArgs {
     const int32_t* slot;             // [1]
     const int32_t* accepted_count;   // [1]
     uint8_t* rec_state;              // per_seq state base (for tail_k only)
-    __nv_bfloat16* idx_cache;        // paged_tokens idx_cache vram_vmm base
-    __nv_bfloat16* idx_host;         // paged_tokens idx_host ram_pool base
+    void* idx_cache;                 // paged_tokens idx_cache vram_vmm base (BF16 or FP8)
+    void* idx_host;                  // paged_tokens idx_host ram_pool base (BF16 or FP8)
     const uint64_t* idx_cap;         // [1] live idx_cache VRAM bytes
     uint64_t rec_slot_stride;
     uint64_t off_qsa_tail;
@@ -1879,9 +1955,9 @@ __global__ __launch_bounds__(512, 2) void dflash_commit_gdn_ssm_all(DflashCommit
     }
 }
 
-// Commit exact `nacc` tokens of QSA indexer tail & compressed 4-token key groups across all QSA layers!
-// Grid: (num_qsa_layers, 1, 1), Block: (128, 1, 1). Null-slot immutable!
-__global__ void dflash_commit_qsa_idx_all(DflashCommitQsaArgs a) {
+} // extern "C"
+
+template <bool FP8_IDX> __device__ __forceinline__ void dflash_commit_qsa_idx_all_impl(DflashCommitQsaArgs a) {
     __shared__ float smem[128];
     __shared__ float s_cos[kQsaRopeHalf];
     __shared__ float s_sin[kQsaRopeHalf];
@@ -1909,9 +1985,11 @@ __global__ void dflash_commit_qsa_idx_all(DflashCommitQsaArgs a) {
 
     constexpr uint64_t kIdxGroupsPerPage = kQsaPageTokens / kQsaCompressRatio; // 4
     uint64_t idx_page_stride = static_cast<uint64_t>(a.num_qsa_layers) * kIdxGroupsPerPage * kQsaIdxDim;
-    uint64_t idx_page_bytes = idx_page_stride * sizeof(__nv_bfloat16);
+    uint64_t fp8_page_bytes = static_cast<uint64_t>(a.num_qsa_layers) * kIdxFp8LayerPageBytes;
+    uint64_t idx_page_bytes = FP8_IDX ? fp8_page_bytes : (idx_page_stride * sizeof(__nv_bfloat16));
     uint64_t live_idx_pages = (a.idx_cap != nullptr) ? (a.idx_cap[0] / idx_page_bytes) : 0xFFFFFFFFFFFFFFFFULL;
     uint64_t idx_layer_off = static_cast<uint64_t>(ql) * kIdxGroupsPerPage * kQsaIdxDim;
+    uint64_t fp8_layer_off = static_cast<uint64_t>(ql) * kIdxFp8LayerPageBytes;
 
     int32_t pos0 = a.position[0];
     float t0 = (pos0 > 0) ? __bfloat162float(tail_k[0u * kQsaIdxDim + d]) : 0.0f;
@@ -1962,10 +2040,27 @@ __global__ void dflash_commit_qsa_idx_all(DflashCommitQsaArgs a) {
                 }
                 uint64_t page = static_cast<uint64_t>(g) >> 2u;
                 uint64_t sub_g = static_cast<uint64_t>(g) & 3u;
-                __nv_bfloat16* idx_base = (page < live_idx_pages)
-                                              ? (a.idx_cache + page * idx_page_stride)
-                                              : (a.idx_host + (page - live_idx_pages) * idx_page_stride);
-                idx_base[idx_layer_off + sub_g * kQsaIdxDim + d] = __float2bfloat16(out_k);
+                if constexpr (!FP8_IDX) {
+                    __nv_bfloat16* idx_base =
+                        (page < live_idx_pages)
+                            ? (reinterpret_cast<__nv_bfloat16*>(a.idx_cache) + page * idx_page_stride)
+                            : (reinterpret_cast<__nv_bfloat16*>(a.idx_host) +
+                               (page - live_idx_pages) * idx_page_stride);
+                    idx_base[idx_layer_off + sub_g * kQsaIdxDim + d] = __float2bfloat16(out_k);
+                } else {
+                    float amax = block_reduce_max_128(fabsf(out_k), red);
+                    float sc = (amax > 0.0f) ? fmaxf(amax * (1.0f / 448.0f), 1e-30f) : 0.0f;
+                    float inv_sc = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+                    uint8_t* layer_base =
+                        ((page < live_idx_pages)
+                             ? (reinterpret_cast<uint8_t*>(a.idx_cache) + page * fp8_page_bytes)
+                             : (reinterpret_cast<uint8_t*>(a.idx_host) + (page - live_idx_pages) * fp8_page_bytes)) +
+                        fp8_layer_off;
+                    layer_base[sub_g * kQsaIdxDim + d] = f32_to_fp8_e4m3_dev(out_k * inv_sc);
+                    if (d == 0u) {
+                        reinterpret_cast<float*>(layer_base + kIdxFp8DataPageBytes)[sub_g] = sc;
+                    }
+                }
                 __syncthreads();
             }
         }
@@ -1975,6 +2070,18 @@ __global__ void dflash_commit_qsa_idx_all(DflashCommitQsaArgs a) {
     tail_k[1u * kQsaIdxDim + d] = __float2bfloat16(t1);
     tail_k[2u * kQsaIdxDim + d] = __float2bfloat16(t2);
     tail_k[3u * kQsaIdxDim + d] = __float2bfloat16(t3);
+}
+
+extern "C" {
+
+// Commit exact `nacc` tokens of QSA indexer tail & BF16 compressed key groups across all QSA layers.
+__global__ void dflash_commit_qsa_idx_all(DflashCommitQsaArgs a) {
+    dflash_commit_qsa_idx_all_impl<false>(a);
+}
+
+// Commit exact `nacc` tokens of QSA indexer tail & FP8 E4M3FN compressed key groups across all QSA layers.
+__global__ void dflash_commit_qsa_idx_all_fp8(DflashCommitQsaArgs a) {
+    dflash_commit_qsa_idx_all_impl<true>(a);
 }
 
 } // extern "C"

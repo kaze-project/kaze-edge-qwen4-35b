@@ -929,7 +929,7 @@ def build_step_calls(
                         {"buf": "position"},
                         {"buf": "slot"},
                         {"state": "kv_cache"},
-                        {"buf": "kv_host"},
+                        {"state": "kv_cache"},
                         {"buf": "kv_cap"},
                         {"buf": "qsa_q"},
                         {"buf": "qsa_gate"},
@@ -952,7 +952,7 @@ def build_step_calls(
                             {"buf": "slot"},
                             {"state": "rec_state"},
                             {"state": "qsa_idx_cache"},
-                            {"buf": "idx_host"},
+                            {"state": "qsa_idx_cache"},
                             {"buf": "idx_cap"},
                             {"u32": qsa_idx},
                             tok_arg,
@@ -974,7 +974,7 @@ def build_step_calls(
                             {"buf": "slot"},
                             {"state": "rec_state"},
                             {"state": "qsa_idx_cache"},
-                            {"buf": "idx_host"},
+                            {"state": "qsa_idx_cache"},
                             {"buf": "idx_cap"},
                             {"u32": qsa_idx},
                             tok_arg,
@@ -993,7 +993,7 @@ def build_step_calls(
                         {"buf": "position"},
                         {"buf": "slot"},
                         {"state": "qsa_idx_cache"},
-                        {"buf": "idx_host"},
+                        {"state": "qsa_idx_cache"},
                         {"buf": "idx_cap"},
                         {"buf": "qsa_scores"},
                         {"buf": "qsa_topk_groups"},
@@ -1012,7 +1012,7 @@ def build_step_calls(
                         {"buf": "qsa_q"},
                         {"buf": "qsa_gate"},
                         {"state": "kv_cache"},
-                        {"buf": "kv_host"},
+                        {"state": "kv_cache"},
                         {"buf": "kv_cap"},
                         {"buf": "position"},
                         {"buf": "slot"},
@@ -1809,7 +1809,7 @@ def build_spec_decode_calls(num_layers: int, topology: str) -> list[dict[str, An
                 {"buf": "accepted_count"},
                 {"state": "rec_state"},
                 {"state": "qsa_idx_cache"},
-                {"buf": "idx_host"},
+                {"state": "qsa_idx_cache"},
                 {"buf": "idx_cap"},
             ],
         }
@@ -1827,6 +1827,7 @@ def generate_qwen4_manifest(
     max_context_override: int | None = None,
     max_tokens_override: int | None = None,
     kv_dtype_override: str | None = None,
+    idx_dtype_override: str | None = None,
     topology_override: str | None = None,
     offload_frac_q16_override: str | int | None = None,
     cpu_workers_override: int | None = None,
@@ -1874,6 +1875,11 @@ def generate_qwen4_manifest(
         raise SystemExit(f"Unsupported kv_dtype `{kv_dtype}` (expected bf16|fp8_e4m3).")
     use_fp8_kv = kv_dtype == "fp8_e4m3"
 
+    idx_dtype = str(idx_dtype_override or profile_cfg.get("idx_dtype", "fp8_e4m3")).strip().lower()
+    if idx_dtype not in {"bf16", "fp8_e4m3"}:
+        raise SystemExit(f"Unsupported idx_dtype `{idx_dtype}` (expected bf16|fp8_e4m3).")
+    use_fp8_idx = idx_dtype == "fp8_e4m3"
+
     max_tokens = int(max_tokens_override or profile_cfg.get("max_tokens", 1024))
     max_context = int(max_context_override or profile_cfg.get("max_context", 1048576))
     if max_context < 4096 or (max_context % QSA_PAGE_TOKENS) != 0:
@@ -1909,8 +1915,12 @@ def generate_qwen4_manifest(
     else:
         kv_bytes_per_token = num_qsa * 2 * QSA_KV_HEADS * QSA_HEAD_DIM * 2  # 20,480 B/tok for 40L BF16
     kv_page_bytes = QSA_PAGE_TOKENS * kv_bytes_per_token  # 320 KiB (BF16) or 170 KiB (FP8 E4M3)
-    idx_bytes_per_token = num_qsa * (128 * 2 // QSA_COMPRESS_RATIO)  # 640 B/tok for 40L
-    idx_page_bytes = QSA_PAGE_TOKENS * idx_bytes_per_token  # 10,240 B (10 KiB/page)
+    if use_fp8_idx:
+        # Per-128-dim FP8 E4M3FN + FP32 scale: 4*(128+4) = 528 B/layer/page -> 330 B/tok (330 MiB at 1M) for 40L!
+        idx_bytes_per_token = num_qsa * ((128 + 4) // QSA_COMPRESS_RATIO)
+    else:
+        idx_bytes_per_token = num_qsa * (128 * 2 // QSA_COMPRESS_RATIO)  # 640 B/tok for 40L
+    idx_page_bytes = QSA_PAGE_TOKENS * idx_bytes_per_token  # 5,280 B (FP8) or 10,240 B (BF16)
 
     model_name = str(model_cfg.get("model", {}).get("name", "qwen4-35b-a3b-nvfp4"))
     mb = ManifestBuilder(model_name)
@@ -2083,9 +2093,11 @@ def generate_qwen4_manifest(
         {
             "kind": "paged_tokens",
             "arena": "vram_vmm",
+            "backing_arena": "ram_pool",
             "bytes_per_token": kv_bytes_per_token,
             "page_tokens": QSA_PAGE_TOKENS,
             "initial_pages": {"calib": "KV_INIT"},
+            "backing_pages": {"calib": "KV_BACK"},
         },
     )
     mb.add_state(
@@ -2093,9 +2105,11 @@ def generate_qwen4_manifest(
         {
             "kind": "paged_tokens",
             "arena": "vram_vmm",
+            "backing_arena": "ram_pool",
             "bytes_per_token": idx_bytes_per_token,
             "page_tokens": QSA_PAGE_TOKENS,
-            "initial_pages": {"calib": "KV_INIT"},
+            "initial_pages": max_pages if use_fp8_idx else {"calib": "KV_INIT"},
+            "backing_pages": 16 if use_fp8_idx else {"calib": "KV_BACK"},
         },
     )
     mb.add_state(
@@ -2225,28 +2239,6 @@ def generate_qwen4_manifest(
                 "fill": "accepted_count",
             },
         )
-
-    # ---- Per-Sequence Host-Pinned KV / Indexer Spill Tiers (zeroed on reset) ----
-    mb.add_buffer(
-        "kv_host",
-        {
-            "arena": "ram_pool",
-            "dtype": "u8",
-            "shape": [{"calib": "KV_BACK"}, kv_page_bytes],
-            "kind": "carry",
-            "align": 256,
-        },
-    )
-    mb.add_buffer(
-        "idx_host",
-        {
-            "arena": "ram_pool",
-            "dtype": "u8",
-            "shape": [{"calib": "KV_BACK"}, idx_page_bytes],
-            "kind": "carry",
-            "align": 256,
-        },
-    )
 
     # ---- Persistent Carry Buffers (`preserve_on_reset: true`) ----
     mb.add_buffer(
@@ -3432,6 +3424,10 @@ def generate_qwen4_manifest(
     qsa_prep_entry = "qsa_qk_norm_rope_cache_fp8" if use_fp8_kv else "qsa_qk_norm_rope_cache"
     qsa_mma_entry = "qsa_sparse_gqa_attn_mma_fp8" if use_fp8_kv else "qsa_sparse_gqa_attn_mma"
     qsa_prefill_entry = "qsa_sparse_gqa_prefill_mma_fp8" if use_fp8_kv else "qsa_sparse_gqa_prefill_mma"
+    qsa_idx_update_entry = "qsa_indexer_update_k_fp8" if use_fp8_idx else "qsa_indexer_update_k"
+    qsa_idx_split_entry = "qsa_indexer_score_split_fp8" if use_fp8_idx else "qsa_indexer_score_split"
+    qsa_idx_chunked_entry = "qsa_indexer_score_topk_chunked_fp8" if use_fp8_idx else "qsa_indexer_score_topk_chunked"
+    dflash_commit_qsa_entry = "dflash_commit_qsa_idx_all_fp8" if use_fp8_idx else "dflash_commit_qsa_idx_all"
     mb.add_op(
         "qsa_qk_norm_rope_cache",
         {
@@ -3444,7 +3440,7 @@ def generate_qwen4_manifest(
                 "in buffer<i32>@vram",
                 "in buffer<i32>@vram",
                 "inout state@vram_vmm",
-                "inout buffer<u8>@ram_pool",
+                "inout state@ram_pool",
                 "in buffer<u64>@vram",
                 "out buffer<bf16>@vram",
                 "out buffer<bf16>@vram",
@@ -3501,7 +3497,7 @@ def generate_qwen4_manifest(
                 "in buffer<i32>@vram",
                 "inout state@vram_vmm",
                 "inout state@vram_vmm",
-                "inout buffer<u8>@ram_pool",
+                "inout state@ram_pool",
                 "in buffer<u64>@vram",
                 "u32",
                 "u32",
@@ -3511,7 +3507,7 @@ def generate_qwen4_manifest(
                 "launches": [
                     {
                         "module": "qwen4_qsa",
-                        "entry": "qsa_indexer_update_k",
+                        "entry": qsa_idx_update_entry,
                         "params": ["bytes<112>"],
                         "grid": [1, 1, 1],
                         "block": [128, 1, 1],
@@ -3557,7 +3553,7 @@ def generate_qwen4_manifest(
                     "in buffer<i32>@vram",
                     "inout state@vram_vmm",
                     "inout state@vram_vmm",
-                    "inout buffer<u8>@ram_pool",
+                    "inout state@ram_pool",
                     "in buffer<u64>@vram",
                     "u32",
                     "u32",
@@ -3568,7 +3564,7 @@ def generate_qwen4_manifest(
                     "launches": [
                         {
                             "module": "qwen4_qsa",
-                            "entry": "qsa_indexer_update_k",
+                            "entry": qsa_idx_update_entry,
                             "params": ["bytes<112>"],
                             "grid": [1, 1, 1],
                             "block": [128, 1, 1],
@@ -3635,7 +3631,7 @@ def generate_qwen4_manifest(
                 "in buffer<i32>@vram",
                 "in buffer<i32>@vram",
                 "in state@vram_vmm",
-                "in buffer<u8>@ram_pool",
+                "in state@ram_pool",
                 "in buffer<u64>@vram",
                 "out buffer<f32>@vram",
                 "out buffer<i32>@vram",
@@ -3647,7 +3643,7 @@ def generate_qwen4_manifest(
                 "launches": [
                     {
                         "module": "qwen4_qsa",
-                        "entry": "qsa_indexer_score_split",
+                        "entry": qsa_idx_split_entry,
                         "params": ["bytes<104>"],
                         "grid": [1, 128, 1],
                         "block": [128, 1, 1],
@@ -3656,7 +3652,7 @@ def generate_qwen4_manifest(
                     },
                     {
                         "module": "qwen4_qsa",
-                        "entry": "qsa_indexer_score_split",
+                        "entry": qsa_idx_split_entry,
                         "params": ["bytes<104>"],
                         "grid": [{"ceil_div": ["tokens", 8]}, 8, 1],
                         "block": [128, 1, 1],
@@ -3673,7 +3669,7 @@ def generate_qwen4_manifest(
                     },
                     {
                         "module": "qwen4_qsa",
-                        "entry": "qsa_indexer_score_topk_chunked",
+                        "entry": qsa_idx_chunked_entry,
                         "params": ["bytes<104>"],
                         "grid": [64, 1, 1],
                         "block": [256, 1, 1],
@@ -3730,7 +3726,7 @@ def generate_qwen4_manifest(
                 "in buffer<bf16>@vram",
                 "in buffer<bf16>@vram",
                 "in state@vram_vmm",
-                "in buffer<u8>@ram_pool",
+                "in state@ram_pool",
                 "in buffer<u64>@vram",
                 "in buffer<i32>@vram",
                 "in buffer<i32>@vram",
@@ -4863,14 +4859,14 @@ def generate_qwen4_manifest(
                     "in buffer<i32>@vram",
                     "inout state@vram_vmm",
                     "inout state@vram_vmm",
-                    "inout buffer<u8>@ram_pool",
+                    "inout state@ram_pool",
                     "in buffer<u64>@vram",
                 ],
                 "impl": {
                     "launches": [
                         {
                             "module": "qwen4_dflash2",
-                            "entry": "dflash_commit_qsa_idx_all",
+                            "entry": dflash_commit_qsa_entry,
                             "params": ["bytes<96>"],
                             "grid": ["NUM_QSA_LAYERS", 1, 1],
                             "block": [128, 1, 1],
@@ -5123,6 +5119,12 @@ def main() -> None:
         help="Reversible QSA KV cache dtype (default: bf16; fp8_e4m3 uses per-32-dim FP16 scales)",
     )
     ap.add_argument(
+        "--idx-dtype",
+        choices=("bf16", "fp8_e4m3"),
+        default=None,
+        help="Reversible QSA indexer comp_k cache dtype (default: fp8_e4m3, 330 MiB @ 1M; bf16 = 640 MiB @ 1M)",
+    )
+    ap.add_argument(
         "--topology",
         choices=("uva", "dma"),
         default=None,
@@ -5187,6 +5189,7 @@ def main() -> None:
         max_context_override=args.max_context,
         max_tokens_override=args.max_tokens,
         kv_dtype_override=args.kv_dtype,
+        idx_dtype_override=args.idx_dtype,
         topology_override=args.topology,
         offload_frac_q16_override=args.offload_frac_q16,
         cpu_workers_override=args.cpu_workers,

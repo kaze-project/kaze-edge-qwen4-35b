@@ -697,7 +697,42 @@ def test_rollback_invariance_all_nacc(cu: CudaDriver, rng: np.random.Generator) 
                     off = (pg - live_idx_pages) * idx_page_bytes + (ql * 4 + sub_g) * 128 * 2
                     assert got_idx_h[off : off + 256] == ref_idx_h[off : off + 256], f"Host idx_host mismatch nacc={nacc} g={g} ql={ql}"
 
-    print("L0 GPU dflash2 rollback/commit BIT-EXACT invariance (nacc=1..8) + slot=0 immutability: PASS")
+    # Verify FP8 E4M3FN `dflash_commit_qsa_idx_all_fp8` == `qsa_indexer_update_k_fp8` BIT-EXACT across VRAM->host spill!
+    fp8_page_bytes = num_qsa * 528
+    fp8_total_bytes = idx_total_pages * fp8_page_bytes
+    d_fp8_v_spec = cu.alloc(fp8_total_bytes)
+    d_fp8_h_spec = cu.alloc(fp8_total_bytes)
+    d_fp8_v_seq = cu.alloc(fp8_total_bytes)
+    d_fp8_h_seq = cu.alloc(fp8_total_bytes)
+    d_fp8_cap = cu.alloc(8)
+    cu.copy_htod(d_fp8_cap, struct.pack("<Q", live_idx_pages * fp8_page_bytes))
+    for nacc in range(1, BLOCK + 1):
+        cu.copy_htod(d_rec_spec, bytes(rec_stride) + bytes(init_bytes))
+        cu.copy_htod(d_rec_seq, bytes(rec_stride) + bytes(init_bytes))
+        cu.copy_htod(d_fp8_v_spec, bytes(fp8_total_bytes))
+        cu.copy_htod(d_fp8_h_spec, bytes(fp8_total_bytes))
+        cu.copy_htod(d_fp8_v_seq, bytes(fp8_total_bytes))
+        cu.copy_htod(d_fp8_h_seq, bytes(fp8_total_bytes))
+        cu.copy_htod(d_nacc, struct.pack("<i", nacc))
+        for d_sl in (d_slot1, d_slot0):
+            launch_pack(
+                cu, "qwen4_dflash2", "dflash_commit_qsa_idx_all_fp8", (num_qsa, 1, 1), (128, 1, 1),
+                struct.pack("<QQQQQQQQQQQII", d_qiqk, d_qkn, d_pos, d_sl, d_nacc, d_rec_spec, d_fp8_v_spec, d_fp8_h_spec, d_fp8_cap, rec_stride, off_qsa_tail, num_qsa, max_groups),
+            )
+        for ql in range(num_qsa):
+            launch_pack(
+                cu, "qwen4_qsa", "qsa_indexer_update_k_fp8", (1, 1, 1), (128, 1, 1),
+                struct.pack("<QQQQQQQQQQQIIIIII", d_qiqk + ql * BLOCK * 640 * 2, d_qkn + ql * 128 * 2, d_pos, d_slot1, d_rec_seq, d_fp8_v_seq, d_fp8_h_seq, d_fp8_cap, 0, rec_stride, off_qsa_tail, ql, num_qsa, max_groups, nacc, 1, 0),
+            )
+        cu.synchronize()
+        got_v = cu.copy_dtoh(d_fp8_v_spec, fp8_total_bytes)
+        got_h = cu.copy_dtoh(d_fp8_h_spec, fp8_total_bytes)
+        ref_v = cu.copy_dtoh(d_fp8_v_seq, fp8_total_bytes)
+        ref_h = cu.copy_dtoh(d_fp8_h_seq, fp8_total_bytes)
+        assert got_v == ref_v, f"FP8 VRAM idx_cache mismatch nacc={nacc}"
+        assert got_h == ref_h, f"FP8 host idx_host mismatch nacc={nacc}"
+
+    print("L0 GPU dflash2 rollback/commit BIT-EXACT invariance (nacc=1..8, BF16+FP8) + slot=0 immutability: PASS")
 
 
 def test_dflash_gqa8_and_topk16_split16(cu: CudaDriver, rng: np.random.Generator) -> None:
