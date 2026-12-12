@@ -39,6 +39,21 @@ constexpr uint64_t kIdxFp8DataPageBytes = kIdxGroupsPerPageConst * kQsaIdxDim;  
 constexpr uint64_t kIdxFp8ScalePageBytes = kIdxGroupsPerPageConst * sizeof(float);       // 16 B
 constexpr uint64_t kIdxFp8LayerPageBytes = kIdxFp8DataPageBytes + kIdxFp8ScalePageBytes; // 528 B (16B aligned)
 
+__device__ __forceinline__ float fp8_e4m3_to_f32_dev(uint8_t b) {
+    uint32_t sign = static_cast<uint32_t>(b >> 7u);
+    uint32_t exp = static_cast<uint32_t>((b >> 3u) & 0x0Fu);
+    uint32_t mant = static_cast<uint32_t>(b & 0x07u);
+    if (exp == 0u) {
+        float v = static_cast<float>(mant) * (1.0f / 512.0f);
+        return sign ? -v : v;
+    }
+    if (exp == 15u && mant == 7u) {
+        return 0.0f;
+    }
+    uint32_t bits = (sign << 31u) | ((exp + 120u) << 23u) | (mant << 20u);
+    return __uint_as_float(bits);
+}
+
 __device__ __forceinline__ uint8_t f32_to_fp8_e4m3_dev(float x) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     uint16_t packed;
@@ -428,6 +443,21 @@ struct DflashSelectArgs {
     uint64_t pad;
 };
 static_assert(sizeof(DflashSelectArgs) == 64u, "DflashSelectArgs size mismatch");
+
+// Packed launch struct for `dflash_selector_walk_fp8` (80 B).
+struct DflashSelectFp8Args {
+    const int64_t* cand_ids;       // [7, 16]
+    const float* cand_unary;       // [7, 16]
+    const __nv_bfloat16* hidden_r; // [7, 256]
+    const uint8_t* pred_cb;        // [248320, 256] fp8e4m3
+    const float* pred_sc;          // [248320] f32
+    const uint8_t* succ_cb;        // [248320, 256] fp8e4m3
+    const float* succ_sc;          // [248320] f32
+    const int64_t* input_tokens;   // [8] (anchor at index 0)
+    int64_t* spec_tokens;          // [8] output: [anchor, d1..d7]
+    uint64_t pad;
+};
+static_assert(sizeof(DflashSelectFp8Args) == 80u, "DflashSelectFp8Args size mismatch");
 
 // Packed launch struct for `dflash_commit_ple` (72 B).
 struct DflashCommitPleArgs {
@@ -1563,6 +1593,99 @@ __global__ void dflash_selector_walk(DflashSelectArgs a) {
 
         if (r < kDflashTopK) {
             // Exact binary-tree reduction order matching `block_reduce_sum_256`.
+            float dot = ((s_warp_dot[r][0] + s_warp_dot[r][4]) + (s_warp_dot[r][2] + s_warp_dot[r][6])) +
+                        ((s_warp_dot[r][1] + s_warp_dot[r][5]) + (s_warp_dot[r][3] + s_warp_dot[r][7]));
+            s_score[r] =
+                a.cand_unary[static_cast<uint64_t>(l) * kDflashTopK + r] + __bfloat162float(__float2bfloat16(dot));
+        }
+        __syncthreads();
+
+        if (r == 0u) {
+            uint32_t best = 0u;
+            for (uint32_t c = 1u; c < kDflashTopK; ++c) {
+                if (s_score[c] > s_score[best]) {
+                    best = c;
+                }
+            }
+            int64_t chosen = s_cid[best];
+            a.spec_tokens[1u + l] = chosen;
+            s_prev_tok = chosen;
+        }
+        __syncthreads();
+    }
+}
+
+// Rank-256 bilinear CandidateSelector greedy 7-step walk using per-row FP8 E4M3FN codebooks (-120 MiB VRAM).
+// Grid: (1, 1, 1), Block: (256, 1, 1) -> 1 thread per rank dimension r in 0..255.
+__global__ void dflash_selector_walk_fp8(DflashSelectFp8Args a) {
+    __shared__ float s_warp_dot[kDflashTopK][8];
+    __shared__ int64_t s_cid[kDflashTopK];
+    __shared__ float s_succ_sc[kDflashTopK];
+    __shared__ float s_score[kDflashTopK];
+    __shared__ int64_t s_prev_tok;
+
+    uint32_t r = threadIdx.x;
+    uint32_t lane = r & 31u;
+    uint32_t warp = r >> 5u;
+
+    if (r == 0u) {
+        int64_t anchor = a.input_tokens[0];
+        if (anchor < 0 || anchor >= static_cast<int64_t>(kDflashVocab)) {
+            anchor = 0;
+        }
+        s_prev_tok = anchor;
+        a.spec_tokens[0] = anchor;
+    }
+    __syncthreads();
+
+    for (uint32_t l = 0u; l < kDflashPredRows; ++l) {
+        if (r < kDflashTopK) {
+            int64_t cid = a.cand_ids[static_cast<uint64_t>(l) * kDflashTopK + r];
+            if (cid < 0 || cid >= static_cast<int64_t>(kDflashVocab)) {
+                cid = 0;
+            }
+            s_cid[r] = cid;
+            s_succ_sc[r] = a.succ_sc[cid];
+        }
+        int64_t prev_tok = s_prev_tok;
+        float pr =
+            fp8_e4m3_to_f32_dev(a.pred_cb[static_cast<uint64_t>(prev_tok) * kDflashSelRank + r]) * a.pred_sc[prev_tok];
+        float hr = __bfloat162float(a.hidden_r[static_cast<uint64_t>(l) * kDflashSelRank + r]);
+        float ph = __bfloat162float(__float2bfloat16(pr * hr));
+        __syncthreads();
+
+#pragma unroll
+        for (uint32_t cb = 0u; cb < kDflashTopK; cb += 4u) {
+            float sc0 = fp8_e4m3_to_f32_dev(a.succ_cb[static_cast<uint64_t>(s_cid[cb + 0u]) * kDflashSelRank + r]) *
+                        s_succ_sc[cb + 0u];
+            float sc1 = fp8_e4m3_to_f32_dev(a.succ_cb[static_cast<uint64_t>(s_cid[cb + 1u]) * kDflashSelRank + r]) *
+                        s_succ_sc[cb + 1u];
+            float sc2 = fp8_e4m3_to_f32_dev(a.succ_cb[static_cast<uint64_t>(s_cid[cb + 2u]) * kDflashSelRank + r]) *
+                        s_succ_sc[cb + 2u];
+            float sc3 = fp8_e4m3_to_f32_dev(a.succ_cb[static_cast<uint64_t>(s_cid[cb + 3u]) * kDflashSelRank + r]) *
+                        s_succ_sc[cb + 3u];
+
+            float d0 = ph * sc0;
+            float d1 = ph * sc1;
+            float d2 = ph * sc2;
+            float d3 = ph * sc3;
+#pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                d0 += __shfl_down_sync(0xFFFFFFFFu, d0, offset);
+                d1 += __shfl_down_sync(0xFFFFFFFFu, d1, offset);
+                d2 += __shfl_down_sync(0xFFFFFFFFu, d2, offset);
+                d3 += __shfl_down_sync(0xFFFFFFFFu, d3, offset);
+            }
+            if (lane == 0u) {
+                s_warp_dot[cb + 0u][warp] = d0;
+                s_warp_dot[cb + 1u][warp] = d1;
+                s_warp_dot[cb + 2u][warp] = d2;
+                s_warp_dot[cb + 3u][warp] = d3;
+            }
+        }
+        __syncthreads();
+
+        if (r < kDflashTopK) {
             float dot = ((s_warp_dot[r][0] + s_warp_dot[r][4]) + (s_warp_dot[r][2] + s_warp_dot[r][6])) +
                         ((s_warp_dot[r][1] + s_warp_dot[r][5]) + (s_warp_dot[r][3] + s_warp_dot[r][7]));
             s_score[r] =

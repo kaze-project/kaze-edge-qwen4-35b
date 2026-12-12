@@ -1945,6 +1945,151 @@ def test_gpu_moe_prefill_bm32(cu: CudaDriver, rng: np.random.Generator) -> None:
     print(f"L0 GPU prefill BM=32 MoE (cnt 3..40, 32-slice scatter): PASS (vs_fp64={max_err_np:.3e}, vs_bm16={max_diff_pf_ref:.3e}, cnt<=8 bit-exact)")
 
 
+def test_gpu_fp8_derive_and_gemm_ops(cu: CudaDriver, rng: np.random.Generator) -> None:
+    """Verify FP8 E4M3FN derive, quant, row/col rescale, W8A16 GEMM (BF16 & F32), and out_proj_hc_combine_fp8."""
+    # 1. init_one_f32
+    d_one = cu.alloc(4)
+    cu.launch("qwen4_core", "init_one_f32", (1, 1, 1), (1, 1, 1), [ctypes.c_uint64(d_one)])
+    cu.synchronize()
+    one_val = np.frombuffer(cu.copy_dtoh(d_one, 4), dtype=np.float32)[0]
+    assert one_val == 1.0, f"init_one_f32 got {one_val}"
+
+    def dequant_fp8_e4m3_u8(arr_u8: np.ndarray) -> np.ndarray:
+        b = arr_u8.astype(np.uint32)
+        sign = np.where((b >> 7) != 0, -1.0, 1.0)
+        exp = (b >> 3) & 0xF
+        mant = b & 0x7
+        sub = (mant.astype(np.float32) / 512.0) * sign
+        norm = ((1.0 + mant.astype(np.float32) / 8.0) * np.ldexp(np.ones_like(mant, dtype=np.float32), exp.astype(np.int32) - 7)) * sign
+        out = np.where(exp == 0, sub, norm)
+        return np.where((exp == 15) & (mant == 7), 0.0, out).astype(np.float32)
+
+    # 2. derive_bf16_to_fp8_rowwise across K=256 (warp reg), K=512 (warp reg 2x), K=2048 & K=10240 (SMEM 1-pass)
+    for n_rows, k_dim in ((64, 256), (40, 512), (48, 2048), (16, 10240)):
+        w_f32 = round_bf16(rng.normal(0.0, 0.4, size=(n_rows, k_dim)).astype(np.float32))
+        w_f32[0, :] = 0.0  # exercise exact zero row
+        d_src = cu.alloc(w_f32.size * 2)
+        d_fp8 = cu.alloc(w_f32.size)
+        d_sc = cu.alloc(n_rows * 4)
+        cu.copy_htod(d_src, f32_to_bf16_u16(w_f32).tobytes())
+        cu.launch(
+            "qwen4_core", "derive_bf16_to_fp8_rowwise", (1024, 1, 1), (256, 1, 1),
+            [ctypes.c_uint64(d_src), ctypes.c_uint64(d_fp8), ctypes.c_uint64(d_sc), ctypes.c_uint32(n_rows), ctypes.c_uint32(k_dim)],
+        )
+        cu.synchronize()
+        got_u8 = np.frombuffer(cu.copy_dtoh(d_fp8, w_f32.size), dtype=np.uint8).reshape(n_rows, k_dim)
+        got_sc = np.frombuffer(cu.copy_dtoh(d_sc, n_rows * 4), dtype=np.float32)
+        rec = dequant_fp8_e4m3_u8(got_u8) * got_sc[:, None]
+        assert got_sc[0] == 0.0 and np.all(rec[0] == 0.0)
+        cos = float(np.dot(w_f32[1:].ravel(), rec[1:].ravel()) / (np.linalg.norm(w_f32[1:]) * np.linalg.norm(rec[1:]) + 1e-12))
+        assert cos > 0.9985, f"derive_bf16_to_fp8_rowwise ({n_rows},{k_dim}) low cos={cos}"
+
+    # 3. quant_bf16_to_fp8_rowwise (M=5 padded to 16) + bf16_mul_row_col_scale
+    m_rows, m_pad, k_q, n_q = 5, 16, 2048, 256
+    x_q = round_bf16(rng.normal(0.0, 0.5, size=(m_rows, k_q)).astype(np.float32))
+    d_xq = cu.alloc(m_pad * k_q * 2)
+    d_xfp8 = cu.alloc(m_pad * k_q)
+    d_asc = cu.alloc(m_pad * 4)
+    cu.copy_htod(d_xq, f32_to_bf16_u16(x_q).tobytes())
+    cu.launch(
+        "qwen4_core", "quant_bf16_to_fp8_rowwise", (m_pad, 1, 1), (256, 1, 1),
+        [ctypes.c_uint64(d_xq), ctypes.c_uint64(d_xfp8), ctypes.c_uint64(d_asc), ctypes.c_uint32(m_rows), ctypes.c_uint32(k_q)],
+    )
+    cu.synchronize()
+    q_u8 = np.frombuffer(cu.copy_dtoh(d_xfp8, m_pad * k_q), dtype=np.uint8).reshape(m_pad, k_q)
+    q_sc = np.frombuffer(cu.copy_dtoh(d_asc, m_pad * 4), dtype=np.float32)
+    assert np.all(q_u8[m_rows:] == 0) and np.all(q_sc[m_rows:] == 0.0), "padded quant rows must be zero"
+    q_rec = dequant_fp8_e4m3_u8(q_u8[:m_rows]) * q_sc[:m_rows, None]
+    cos_q = float(np.dot(x_q.ravel(), q_rec.ravel()) / (np.linalg.norm(x_q) * np.linalg.norm(q_rec) + 1e-12))
+    assert cos_q > 0.9985, f"quant_bf16_to_fp8_rowwise cos={cos_q}"
+
+    c_in = round_bf16(rng.normal(0.0, 1.0, size=(m_rows, n_q)).astype(np.float32))
+    a_sc = rng.uniform(0.01, 2.0, size=(m_rows,)).astype(np.float32)
+    w_sc = rng.uniform(0.01, 2.0, size=(n_q,)).astype(np.float32)
+    d_c = cu.alloc(c_in.size * 2)
+    d_as = cu.alloc(a_sc.nbytes)
+    d_ws = cu.alloc(w_sc.nbytes)
+    cu.copy_htod(d_c, f32_to_bf16_u16(c_in).tobytes())
+    cu.copy_htod(d_as, a_sc.tobytes())
+    cu.copy_htod(d_ws, w_sc.tobytes())
+    cu.launch(
+        "qwen4_core", "bf16_mul_row_col_scale", ((m_rows * n_q + 2047) // 2048, 1, 1), (256, 1, 1),
+        [ctypes.c_uint64(d_c), ctypes.c_uint64(d_as), ctypes.c_uint64(d_ws), ctypes.c_uint32(m_rows), ctypes.c_uint32(n_q)],
+    )
+    cu.synchronize()
+    c_got = bf16_u16_to_f32(np.frombuffer(cu.copy_dtoh(d_c, c_in.size * 2), dtype=np.uint16)).reshape(m_rows, n_q)
+    c_ref = round_bf16((c_in * a_sc[:, None] * w_sc[None, :]).astype(np.float32))
+    assert float(np.max(np.abs(c_got - c_ref))) == 0.0, "bf16_mul_row_col_scale must be bit-exact"
+
+    # 4. gemm_bf16_fp8_m8_tn (BF16) and gemm_bf16_fp8_m8_tn_f32 (F32) across M in {1, 7, 8}
+    n_g, k_g = 256, 2048
+    w_bf = round_bf16(rng.normal(0.0, 0.35, size=(n_g, k_g)).astype(np.float32))
+    d_wbf = cu.alloc(w_bf.size * 2)
+    d_wfp8 = cu.alloc(w_bf.size)
+    d_wsc = cu.alloc(n_g * 4)
+    cu.copy_htod(d_wbf, f32_to_bf16_u16(w_bf).tobytes())
+    cu.launch(
+        "qwen4_core", "derive_bf16_to_fp8_rowwise", (1024, 1, 1), (256, 1, 1),
+        [ctypes.c_uint64(d_wbf), ctypes.c_uint64(d_wfp8), ctypes.c_uint64(d_wsc), ctypes.c_uint32(n_g), ctypes.c_uint32(k_g)],
+    )
+    cu.synchronize()
+    w_deq = dequant_fp8_e4m3_u8(np.frombuffer(cu.copy_dtoh(d_wfp8, w_bf.size), dtype=np.uint8).reshape(n_g, k_g)) * np.frombuffer(cu.copy_dtoh(d_wsc, n_g * 4), dtype=np.float32)[:, None]
+
+    for m_tok in (1, 7, 8):
+        x_m = round_bf16(rng.normal(0.0, 0.5, size=(m_tok, k_g)).astype(np.float32))
+        d_xm = cu.alloc(x_m.size * 2)
+        d_obf = cu.alloc(m_tok * n_g * 2)
+        d_of32 = cu.alloc(m_tok * n_g * 4)
+        cu.copy_htod(d_xm, f32_to_bf16_u16(x_m).tobytes())
+        cu.launch(
+            "qwen4_core", "gemm_bf16_fp8_m8_tn", ((n_g + 7) // 8, 1, 1), (256, 1, 1),
+            [ctypes.c_uint64(d_xm), ctypes.c_uint64(d_wfp8), ctypes.c_uint64(d_wsc), ctypes.c_uint64(d_obf), ctypes.c_uint32(m_tok), ctypes.c_uint32(n_g), ctypes.c_uint32(k_g)],
+        )
+        cu.launch(
+            "qwen4_core", "gemm_bf16_fp8_m8_tn_f32", ((n_g + 7) // 8, 1, 1), (256, 1, 1),
+            [ctypes.c_uint64(d_xm), ctypes.c_uint64(d_wfp8), ctypes.c_uint64(d_wsc), ctypes.c_uint64(d_of32), ctypes.c_uint32(m_tok), ctypes.c_uint32(n_g), ctypes.c_uint32(k_g)],
+        )
+        cu.synchronize()
+        ref_f32 = (x_m.astype(np.float64) @ w_deq.astype(np.float64).T).astype(np.float32)
+        got_bf = bf16_u16_to_f32(np.frombuffer(cu.copy_dtoh(d_obf, m_tok * n_g * 2), dtype=np.uint16)).reshape(m_tok, n_g)
+        got_f32 = np.frombuffer(cu.copy_dtoh(d_of32, m_tok * n_g * 4), dtype=np.float32).reshape(m_tok, n_g)
+        assert float(np.max(np.abs(got_f32 - ref_f32))) < 2e-4, f"gemm_bf16_fp8_m8_tn_f32 M={m_tok} err"
+        assert float(np.max(np.abs(got_bf - round_bf16(ref_f32)))) < 2e-2, f"gemm_bf16_fp8_m8_tn M={m_tok} err"
+
+    # 5. out_proj_hc_combine_fp8 (M=8, [2048, 4096])
+    m_op = 8
+    x_op = round_bf16(rng.normal(0.0, 0.3, size=(m_op, 4096)).astype(np.float32))
+    w_op = round_bf16(rng.normal(0.0, 0.25, size=(HIDDEN, 4096)).astype(np.float32))
+    hs_in = round_bf16(rng.normal(0.0, 0.4, size=(m_op, HC_COUNT, HIDDEN)).astype(np.float32))
+    inj = rng.uniform(0.5, 1.5, size=(m_op, HC_COUNT)).astype(np.float32)
+    d_xop = cu.alloc(x_op.size * 2)
+    d_wop_bf = cu.alloc(w_op.size * 2)
+    d_wop_fp8 = cu.alloc(w_op.size)
+    d_wop_sc = cu.alloc(HIDDEN * 4)
+    d_hs = cu.alloc(hs_in.size * 2)
+    d_inj = cu.alloc(inj.nbytes)
+    cu.copy_htod(d_xop, f32_to_bf16_u16(x_op).tobytes())
+    cu.copy_htod(d_wop_bf, f32_to_bf16_u16(w_op).tobytes())
+    cu.copy_htod(d_hs, f32_to_bf16_u16(hs_in).tobytes())
+    cu.copy_htod(d_inj, inj.tobytes())
+    cu.launch(
+        "qwen4_core", "derive_bf16_to_fp8_rowwise", (1024, 1, 1), (256, 1, 1),
+        [ctypes.c_uint64(d_wop_bf), ctypes.c_uint64(d_wop_fp8), ctypes.c_uint64(d_wop_sc), ctypes.c_uint32(HIDDEN), ctypes.c_uint32(4096)],
+    )
+    cu.launch(
+        "qwen4_core", "out_proj_hc_combine_fp8", (256, 1, 1), (256, 1, 1),
+        [ctypes.c_uint64(d_xop), ctypes.c_uint64(d_wop_fp8), ctypes.c_uint64(d_wop_sc), ctypes.c_uint64(d_hs), ctypes.c_uint64(d_inj), ctypes.c_uint32(m_op)],
+    )
+    cu.synchronize()
+    wop_deq = dequant_fp8_e4m3_u8(np.frombuffer(cu.copy_dtoh(d_wop_fp8, w_op.size), dtype=np.uint8).reshape(HIDDEN, 4096)) * np.frombuffer(cu.copy_dtoh(d_wop_sc, HIDDEN * 4), dtype=np.float32)[:, None]
+    proj_bf = round_bf16((x_op.astype(np.float64) @ wop_deq.astype(np.float64).T).astype(np.float32))
+    hs_ref = round_bf16((hs_in + inj[:, :, None] * proj_bf[:, None, :]).astype(np.float32))
+    hs_got = bf16_u16_to_f32(np.frombuffer(cu.copy_dtoh(d_hs, hs_in.size * 2), dtype=np.uint16)).reshape(m_op, HC_COUNT, HIDDEN)
+    max_op_err = float(np.max(np.abs(hs_got - hs_ref)))
+    assert max_op_err < 2e-2, f"out_proj_hc_combine_fp8 err={max_op_err}"
+    print(f"L0 GPU FP8 derive/quant/rescale/W8A16 GEMM/out_proj_hc_combine_fp8: PASS (op_err={max_op_err:.3e})")
+
+
 def test_all_gpu_cubins(kernels_dir: Path | None = None, gpu: int = 0) -> None:
     kdir = discover_kernels_dir(kernels_dir)
     rng = np.random.default_rng(1234)
@@ -1957,6 +2102,7 @@ def test_all_gpu_cubins(kernels_dir: Path | None = None, gpu: int = 0) -> None:
         test_gpu_moe_and_cpu_parity(cu, kdir, rng)
         test_gpu_fused_gemm_and_moe_ops(cu, kdir, rng)
         test_gpu_moe_prefill_bm32(cu, rng)
+        test_gpu_fp8_derive_and_gemm_ops(cu, rng)
 
 
 def main() -> None:

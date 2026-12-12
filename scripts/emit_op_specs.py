@@ -1316,10 +1316,86 @@ def main() -> None:
                 "cpu_flops": 0,
                 "nvme_bytes": 0,
             },
+            "init_one_f32": {
+                "engine": "gpu",
+                "op_class": "elementwise_write",
+                "dtype": "fp32",
+                "is_fusable_glue": True,
+                "vram_bytes_read": 0,
+                "vram_bytes_write": 4,
+                "flops": 0,
+                "pcie_bytes": 0,
+                "cpu_dram_bytes": 0,
+                "cpu_flops": 0,
+                "nvme_bytes": 0,
+            },
+            "derive_bf16_to_fp8_rowwise": {
+                "engine": "gpu",
+                "op_class": "elementwise_rw",
+                "dtype": "fp8",
+                "is_fusable_glue": False,
+                "vram_bytes_read": 0,
+                "vram_bytes_write": f"{HIDDEN} * {HIDDEN}",
+                "flops": f"{HIDDEN} * {HIDDEN} * 2",
+                "pcie_bytes": f"{HIDDEN} * {HIDDEN} * 2",
+                "cpu_dram_bytes": f"{HIDDEN} * {HIDDEN} * 2",
+                "cpu_flops": 0,
+                "nvme_bytes": 0,
+            },
+            "out_proj_hc_combine_fp8": {
+                "engine": "gpu",
+                "op_class": "gemm",
+                "dtype": "fp8",
+                "is_fusable_glue": False,
+                "vram_bytes_read": f"tokens * (4096 + {HC_HIDDEN}) * 2 + {HIDDEN} * 4096 + {HIDDEN} * 4 + tokens * 16",
+                "vram_bytes_write": f"tokens * {HC_HIDDEN} * 2",
+                "flops": f"2 * tokens * {HIDDEN} * 4096 + tokens * {HC_HIDDEN} * 2",
+                "pcie_bytes": 0,
+                "cpu_dram_bytes": 0,
+                "cpu_flops": 0,
+                "nvme_bytes": 0,
+            },
+            "dflash_selector_walk_fp8": {
+                "engine": "gpu",
+                "op_class": "elementwise_rw",
+                "dtype": "fp8",
+                "is_fusable_glue": False,
+                "vram_bytes_read": "7 * (17 * 256 + 17 * 4 + 256 * 2 + 16 * 12)",
+                "vram_bytes_write": "8 * 8",
+                "flops": "7 * 16 * 256 * 2",
+                "pcie_bytes": 0,
+                "cpu_dram_bytes": 0,
+                "cpu_flops": 0,
+                "nvme_bytes": 0,
+            },
         }
     )
 
     if manifest is not None:
+        m_consts = manifest.get("constants", {})
+        for op_name in sorted(manifest.get("ops", {}).keys()):
+            if op_name in ops:
+                continue
+            if op_name.startswith(("gemm_fp8_m8_", "gemm_fp8_pf_")):
+                is_f32 = op_name.endswith("_f32")
+                tag = op_name[len("gemm_fp8_m8_") :] if op_name.startswith("gemm_fp8_m8_") else op_name[len("gemm_fp8_pf_") :]
+                if is_f32:
+                    tag = tag[:-4]
+                n_val = int(m_consts.get(tag, HIDDEN))
+                out_b = 4 if is_f32 else 2
+                ops[op_name] = {
+                    "engine": "gpu",
+                    "op_class": "gemm",
+                    "dtype": "fp8",
+                    "is_fusable_glue": False,
+                    "vram_bytes_read": f"tokens * {HIDDEN} * 2 + {n_val} * {HIDDEN} + {n_val} * 4",
+                    "vram_bytes_write": f"tokens * {n_val} * {out_b}",
+                    "flops": f"2 * tokens * {n_val} * {HIDDEN}",
+                    "pcie_bytes": 0,
+                    "cpu_dram_bytes": 0,
+                    "cpu_flops": 0,
+                    "nvme_bytes": 0,
+                }
         manifest_ops = set(manifest.get("ops", {}).keys())
         missing = sorted(manifest_ops - set(ops.keys()))
         if missing:

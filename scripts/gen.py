@@ -537,22 +537,63 @@ def add_dflash_ctx_materialize_calls(
     tok_arg: dict[str, Any],
     dynamic_limit: bool,
     gemm_op: str = "gemm_bf16_tn",
+    use_dflash_fp8: bool = False,
 ) -> None:
-    calls.append(
-        {
-            "label": f"{prefix}.fc",
-            "op": gemm_op,
-            "lane": 0,
-            "args": [
-                {"buf": "df_taps"},
-                {"buf": "w.df.fc"},
-                {"buf": "df_ctx_proj"},
-                tok_arg,
-                {"constant": "HIDDEN"},
-                {"constant": "DFLASH_TAP_WIDTH"},
-            ],
-        }
-    )
+    is_pf = gemm_op == "gemm_bf16_tn_prefill"
+    if use_dflash_fp8:
+        if is_pf:
+            calls.append(
+                {
+                    "label": f"{prefix}.fc",
+                    "op": "gemm_fp8_pf_HIDDEN",
+                    "lane": 0,
+                    "args": [
+                        {"buf": "df_taps"},
+                        {"buf": "w.df.fc"},
+                        {"buf": "w.df.fc.scale"},
+                        {"buf": "df_ctx_proj"},
+                        {"buf": "act_fp8"},
+                        {"buf": "act_scale"},
+                        {"buf": "const_one_f32"},
+                        tok_arg,
+                        {"constant": "HIDDEN"},
+                        {"constant": "DFLASH_TAP_WIDTH"},
+                    ],
+                }
+            )
+        else:
+            calls.append(
+                {
+                    "label": f"{prefix}.fc",
+                    "op": "gemm_fp8_m8_HIDDEN",
+                    "lane": 0,
+                    "args": [
+                        {"buf": "df_taps"},
+                        {"buf": "w.df.fc"},
+                        {"buf": "w.df.fc.scale"},
+                        {"buf": "df_ctx_proj"},
+                        tok_arg,
+                        {"constant": "HIDDEN"},
+                        {"constant": "DFLASH_TAP_WIDTH"},
+                    ],
+                }
+            )
+    else:
+        calls.append(
+            {
+                "label": f"{prefix}.fc",
+                "op": gemm_op,
+                "lane": 0,
+                "args": [
+                    {"buf": "df_taps"},
+                    {"buf": "w.df.fc"},
+                    {"buf": "df_ctx_proj"},
+                    tok_arg,
+                    {"constant": "HIDDEN"},
+                    {"constant": "DFLASH_TAP_WIDTH"},
+                ],
+            }
+        )
     calls.append(
         {
             "label": f"{prefix}.hidden_norm",
@@ -568,21 +609,60 @@ def add_dflash_ctx_materialize_calls(
     )
     store_op = "dflash_ctx_kv_store_dyn" if dynamic_limit else "dflash_ctx_kv_store_static"
     for dl in range(DFLASH_NUM_LAYERS):
-        calls.append(
-            {
-                "label": f"{prefix}.l{dl}.kv_proj",
-                "op": gemm_op,
-                "lane": 0,
-                "args": [
-                    {"buf": "df_ctx_norm"},
-                    {"buf": f"w.df.l{dl}.qkv", "offset": HIDDEN * HIDDEN * 2},
-                    {"buf": "df_ctx_kv"},
-                    tok_arg,
-                    {"constant": "DFLASH_CTX_KV_OUT"},
-                    {"constant": "HIDDEN"},
-                ],
-            }
-        )
+        if use_dflash_fp8:
+            if is_pf:
+                calls.append(
+                    {
+                        "label": f"{prefix}.l{dl}.kv_proj",
+                        "op": "gemm_fp8_pf_DFLASH_CTX_KV_OUT",
+                        "lane": 0,
+                        "args": [
+                            {"buf": "df_ctx_norm"},
+                            {"buf": f"w.df.l{dl}.qkv", "offset": HIDDEN * HIDDEN},
+                            {"buf": f"w.df.l{dl}.qkv.scale", "offset": HIDDEN * 4},
+                            {"buf": "df_ctx_kv"},
+                            {"buf": "act_fp8"},
+                            {"buf": "act_scale"},
+                            {"buf": "const_one_f32"},
+                            tok_arg,
+                            {"constant": "DFLASH_CTX_KV_OUT"},
+                            {"constant": "HIDDEN"},
+                        ],
+                    }
+                )
+            else:
+                calls.append(
+                    {
+                        "label": f"{prefix}.l{dl}.kv_proj",
+                        "op": "gemm_fp8_m8_DFLASH_CTX_KV_OUT",
+                        "lane": 0,
+                        "args": [
+                            {"buf": "df_ctx_norm"},
+                            {"buf": f"w.df.l{dl}.qkv", "offset": HIDDEN * HIDDEN},
+                            {"buf": f"w.df.l{dl}.qkv.scale", "offset": HIDDEN * 4},
+                            {"buf": "df_ctx_kv"},
+                            tok_arg,
+                            {"constant": "DFLASH_CTX_KV_OUT"},
+                            {"constant": "HIDDEN"},
+                        ],
+                    }
+                )
+        else:
+            calls.append(
+                {
+                    "label": f"{prefix}.l{dl}.kv_proj",
+                    "op": gemm_op,
+                    "lane": 0,
+                    "args": [
+                        {"buf": "df_ctx_norm"},
+                        {"buf": f"w.df.l{dl}.qkv", "offset": HIDDEN * HIDDEN * 2},
+                        {"buf": "df_ctx_kv"},
+                        tok_arg,
+                        {"constant": "DFLASH_CTX_KV_OUT"},
+                        {"constant": "HIDDEN"},
+                    ],
+                }
+            )
         store_args: list[dict[str, Any]] = [
             {"buf": "df_ctx_kv"},
             {"buf": "df_ctx_kv", "offset": DFLASH_KV_OUT * 2},
@@ -614,6 +694,7 @@ def build_step_calls(
     tok_buf: str = "token_ids",
     emit_lm_head: bool = True,
     update_max_ctx_on_embed: bool = True,
+    use_dflash_fp8: bool = False,
 ) -> list[dict[str, Any]]:
     calls: list[dict[str, Any]] = []
     has_ple = num_layers >= 2
@@ -1335,7 +1416,9 @@ def build_step_calls(
     # ---- Final HyperConnection Mixer -> Last Row -> LM Head ----
     add_hc_calls(calls, "final", "w.final_hc", False, tok_arg, gemm_op=gemm_op, fused_decode=not is_prefill)
     if capture_dflash_taps and not stage_for_spec_commit:
-        add_dflash_ctx_materialize_calls(calls, "dflash_ctx", tok_arg, dynamic_limit=False, gemm_op=gemm_op)
+        add_dflash_ctx_materialize_calls(
+            calls, "dflash_ctx", tok_arg, dynamic_limit=False, gemm_op=gemm_op, use_dflash_fp8=use_dflash_fp8
+        )
     if emit_lm_head:
         calls.append(
             {
@@ -1363,11 +1446,46 @@ def build_step_calls(
     return calls
 
 
-def build_spec_decode_calls(num_layers: int, topology: str) -> list[dict[str, Any]]:
+def build_spec_decode_calls(num_layers: int, topology: str, use_dflash_fp8: bool = False) -> list[dict[str, Any]]:
     """Fused single-graph Stage 2 DFlash2 draft + 8-token target verify + exact `nacc` state commit."""
     calls: list[dict[str, Any]] = []
     t8 = {"u32": DFLASH_BLOCK}
     t7 = {"u32": DFLASH_PRED_ROWS}
+
+    def add_df_gemm(label: str, x_buf: str, w_buf: str, out_buf: str, m_arg: dict[str, Any], n_const: str, k_const: str) -> None:
+        if use_dflash_fp8:
+            calls.append(
+                {
+                    "label": label,
+                    "op": f"gemm_fp8_m8_{n_const}",
+                    "lane": 0,
+                    "args": [
+                        {"buf": x_buf},
+                        {"buf": w_buf},
+                        {"buf": f"{w_buf}.scale"},
+                        {"buf": out_buf},
+                        m_arg,
+                        {"constant": n_const},
+                        {"constant": k_const},
+                    ],
+                }
+            )
+        else:
+            calls.append(
+                {
+                    "label": label,
+                    "op": "gemm_bf16_tn",
+                    "lane": 0,
+                    "args": [
+                        {"buf": x_buf},
+                        {"buf": w_buf},
+                        {"buf": out_buf},
+                        m_arg,
+                        {"constant": n_const},
+                        {"constant": k_const},
+                    ],
+                }
+            )
 
     # ---- Phase 1: DFlash2 5-layer causal sliding-window GQA drafter + CandidateSelector ----
     calls.append(
@@ -1408,21 +1526,7 @@ def build_spec_decode_calls(num_layers: int, topology: str) -> list[dict[str, An
                     ],
                 }
             )
-        calls.append(
-            {
-                "label": f"df.l{dl}.attn_conv_proj",
-                "op": "gemm_bf16_tn",
-                "lane": 0,
-                "args": [
-                    {"buf": "df_h"},
-                    {"buf": f"w.df.l{dl}.attn_conv_proj"},
-                    {"buf": "df_conv_delta"},
-                    t8,
-                    {"constant": "DFLASH_CONV_OUT"},
-                    {"constant": "HIDDEN"},
-                ],
-            }
-        )
+        add_df_gemm(f"df.l{dl}.attn_conv_proj", "df_h", f"w.df.l{dl}.attn_conv_proj", "df_conv_delta", t8, "DFLASH_CONV_OUT", "HIDDEN")
         calls.append(
             {
                 "label": f"df.l{dl}.attn_conv_prep",
@@ -1437,21 +1541,7 @@ def build_spec_decode_calls(num_layers: int, topology: str) -> list[dict[str, An
                 ],
             }
         )
-        calls.append(
-            {
-                "label": f"df.l{dl}.qkv_proj",
-                "op": "gemm_bf16_tn",
-                "lane": 0,
-                "args": [
-                    {"buf": "df_h"},
-                    {"buf": f"w.df.l{dl}.qkv"},
-                    {"buf": "df_qkv"},
-                    t8,
-                    {"constant": "DFLASH_QKV_OUT"},
-                    {"constant": "HIDDEN"},
-                ],
-            }
-        )
+        add_df_gemm(f"df.l{dl}.qkv_proj", "df_h", f"w.df.l{dl}.qkv", "df_qkv", t8, "DFLASH_QKV_OUT", "HIDDEN")
         calls.append(
             {
                 "label": f"df.l{dl}.qk_norm_rope",
@@ -1488,21 +1578,7 @@ def build_spec_decode_calls(num_layers: int, topology: str) -> list[dict[str, An
                 ],
             }
         )
-        calls.append(
-            {
-                "label": f"df.l{dl}.o_proj",
-                "op": "gemm_bf16_tn",
-                "lane": 0,
-                "args": [
-                    {"buf": "df_attn_out"},
-                    {"buf": f"w.df.l{dl}.o_proj"},
-                    {"buf": "df_o_out"},
-                    t8,
-                    {"constant": "HIDDEN"},
-                    {"constant": "HIDDEN"},
-                ],
-            }
-        )
+        add_df_gemm(f"df.l{dl}.o_proj", "df_attn_out", f"w.df.l{dl}.o_proj", "df_o_out", t8, "HIDDEN", "HIDDEN")
         calls.append(
             {
                 "label": f"df.l{dl}.attn_conv_fin",
@@ -1531,21 +1607,7 @@ def build_spec_decode_calls(num_layers: int, topology: str) -> list[dict[str, An
                 ],
             }
         )
-        calls.append(
-            {
-                "label": f"df.l{dl}.mlp_conv_proj",
-                "op": "gemm_bf16_tn",
-                "lane": 0,
-                "args": [
-                    {"buf": "df_h"},
-                    {"buf": f"w.df.l{dl}.mlp_conv_proj"},
-                    {"buf": "df_conv_delta"},
-                    t8,
-                    {"constant": "DFLASH_CONV_OUT"},
-                    {"constant": "HIDDEN"},
-                ],
-            }
-        )
+        add_df_gemm(f"df.l{dl}.mlp_conv_proj", "df_h", f"w.df.l{dl}.mlp_conv_proj", "df_conv_delta", t8, "DFLASH_CONV_OUT", "HIDDEN")
         calls.append(
             {
                 "label": f"df.l{dl}.mlp_conv_prep",
@@ -1560,21 +1622,7 @@ def build_spec_decode_calls(num_layers: int, topology: str) -> list[dict[str, An
                 ],
             }
         )
-        calls.append(
-            {
-                "label": f"df.l{dl}.mlp_gate_up",
-                "op": "gemm_bf16_tn",
-                "lane": 0,
-                "args": [
-                    {"buf": "df_h"},
-                    {"buf": f"w.df.l{dl}.mlp_gate_up"},
-                    {"buf": "df_mlp_gate_up"},
-                    t8,
-                    {"constant": "DFLASH_MLP_GATE_UP"},
-                    {"constant": "HIDDEN"},
-                ],
-            }
-        )
+        add_df_gemm(f"df.l{dl}.mlp_gate_up", "df_h", f"w.df.l{dl}.mlp_gate_up", "df_mlp_gate_up", t8, "DFLASH_MLP_GATE_UP", "HIDDEN")
         calls.append(
             {
                 "label": f"df.l{dl}.mlp_silu",
@@ -1583,21 +1631,7 @@ def build_spec_decode_calls(num_layers: int, topology: str) -> list[dict[str, An
                 "args": [{"buf": "df_mlp_gate_up"}, {"buf": "df_mlp_inter"}],
             }
         )
-        calls.append(
-            {
-                "label": f"df.l{dl}.mlp_down",
-                "op": "gemm_bf16_tn",
-                "lane": 0,
-                "args": [
-                    {"buf": "df_mlp_inter"},
-                    {"buf": f"w.df.l{dl}.mlp_down"},
-                    {"buf": "df_mlp_out"},
-                    t8,
-                    {"constant": "HIDDEN"},
-                    {"constant": "DFLASH_MLP_INTER"},
-                ],
-            }
-        )
+        add_df_gemm(f"df.l{dl}.mlp_down", "df_mlp_inter", f"w.df.l{dl}.mlp_down", "df_mlp_out", t8, "HIDDEN", "DFLASH_MLP_INTER")
         calls.append(
             {
                 "label": f"df.l{dl}.mlp_conv_fin",
@@ -1644,21 +1678,7 @@ def build_spec_decode_calls(num_layers: int, topology: str) -> list[dict[str, An
             ],
         }
     )
-    calls.append(
-        {
-            "label": "df.sel_hproj",
-            "op": "gemm_bf16_tn",
-            "lane": 0,
-            "args": [
-                {"buf": "df_pred_h"},
-                {"buf": "w.df.sel_hproj"},
-                {"buf": "df_hidden_r"},
-                t7,
-                {"constant": "DFLASH_SEL_RANK"},
-                {"constant": "HIDDEN"},
-            ],
-        }
-    )
+    add_df_gemm("df.sel_hproj", "df_pred_h", "w.df.sel_hproj", "df_hidden_r", t7, "DFLASH_SEL_RANK", "HIDDEN")
     calls.append(
         {
             "label": "df.logits_topk16",
@@ -1672,22 +1692,42 @@ def build_spec_decode_calls(num_layers: int, topology: str) -> list[dict[str, An
             ],
         }
     )
-    calls.append(
-        {
-            "label": "df.selector_walk",
-            "op": "dflash_selector_walk",
-            "lane": 0,
-            "args": [
-                {"buf": "df_cand_ids"},
-                {"buf": "df_cand_vals"},
-                {"buf": "df_hidden_r"},
-                {"buf": "w.df.sel_pred"},
-                {"buf": "w.df.sel_succ"},
-                {"buf": "token_ids"},
-                {"buf": "spec_tokens"},
-            ],
-        }
-    )
+    if use_dflash_fp8:
+        calls.append(
+            {
+                "label": "df.selector_walk",
+                "op": "dflash_selector_walk_fp8",
+                "lane": 0,
+                "args": [
+                    {"buf": "df_cand_ids"},
+                    {"buf": "df_cand_vals"},
+                    {"buf": "df_hidden_r"},
+                    {"buf": "w.df.sel_pred"},
+                    {"buf": "w.df.sel_pred.scale"},
+                    {"buf": "w.df.sel_succ"},
+                    {"buf": "w.df.sel_succ.scale"},
+                    {"buf": "token_ids"},
+                    {"buf": "spec_tokens"},
+                ],
+            }
+        )
+    else:
+        calls.append(
+            {
+                "label": "df.selector_walk",
+                "op": "dflash_selector_walk",
+                "lane": 0,
+                "args": [
+                    {"buf": "df_cand_ids"},
+                    {"buf": "df_cand_vals"},
+                    {"buf": "df_hidden_r"},
+                    {"buf": "w.df.sel_pred"},
+                    {"buf": "w.df.sel_succ"},
+                    {"buf": "token_ids"},
+                    {"buf": "spec_tokens"},
+                ],
+            }
+        )
 
     # ---- Phase 2: Target 8-token verify (`commit_state = 0`, stage GDN/QSA, capture taps) ----
     target_calls = build_step_calls(
@@ -1814,7 +1854,9 @@ def build_spec_decode_calls(num_layers: int, topology: str) -> list[dict[str, An
             ],
         }
     )
-    add_dflash_ctx_materialize_calls(calls, "spec.dflash_ctx", t8, dynamic_limit=True, gemm_op="gemm_bf16_tn")
+    add_dflash_ctx_materialize_calls(
+        calls, "spec.dflash_ctx", t8, dynamic_limit=True, gemm_op="gemm_bf16_tn", use_dflash_fp8=use_dflash_fp8
+    )
     return calls
 
 
@@ -1828,6 +1870,7 @@ def generate_qwen4_manifest(
     max_tokens_override: int | None = None,
     kv_dtype_override: str | None = None,
     idx_dtype_override: str | None = None,
+    dflash_dtype_override: str | None = None,
     topology_override: str | None = None,
     offload_frac_q16_override: str | int | None = None,
     cpu_workers_override: int | None = None,
@@ -1879,6 +1922,10 @@ def generate_qwen4_manifest(
         raise SystemExit(f"Unsupported idx_dtype `{idx_dtype}` (expected bf16|fp8_e4m3).")
     use_fp8_idx = idx_dtype == "fp8_e4m3"
 
+    dflash_dtype = str(dflash_dtype_override or profile_cfg.get("dflash_dtype", "fp8_e4m3")).strip().lower()
+    if dflash_dtype not in {"bf16", "fp8_e4m3"}:
+        raise SystemExit(f"Unsupported dflash_dtype `{dflash_dtype}` (expected bf16|fp8_e4m3).")
+
     max_tokens = int(max_tokens_override or profile_cfg.get("max_tokens", 1024))
     max_context = int(max_context_override or profile_cfg.get("max_context", 1048576))
     if max_context < 4096 or (max_context % QSA_PAGE_TOKENS) != 0:
@@ -1893,6 +1940,8 @@ def generate_qwen4_manifest(
     has_ple = num_layers >= 2
     spec_tokens = int(profile_cfg.get("spec_tokens", 1))
     has_dflash = spec_tokens > 1
+    use_dflash_fp8 = has_dflash and (dflash_dtype == "fp8_e4m3")
+    has_fp8_weights = use_dflash_fp8
 
     if num_qsa == 0 or num_gdn == 0:
         raise SystemExit(f"Profile `{profile_name}` must include both GDN and QSA layers (got num_layers={num_layers}).")
@@ -2295,6 +2344,38 @@ def generate_qwen4_manifest(
             "align": 64,
         },
     )
+    if has_fp8_weights:
+        mb.add_buffer(
+            "const_one_f32",
+            {
+                "arena": "vram",
+                "dtype": "f32",
+                "shape": [1],
+                "kind": "carry",
+                "preserve_on_reset": True,
+                "align": 64,
+            },
+        )
+        mb.add_buffer(
+            "act_fp8",
+            {
+                "arena": "vram",
+                "dtype": "fp8e4m3",
+                "shape": ["MAX_TOKENS", "DFLASH_TAP_WIDTH" if has_dflash else "GDN_V_DIM"],
+                "kind": "workspace",
+                "align": 64,
+            },
+        )
+        mb.add_buffer(
+            "act_scale",
+            {
+                "arena": "vram",
+                "dtype": "f32",
+                "shape": ["MAX_TOKENS"],
+                "kind": "workspace",
+                "align": 64,
+            },
+        )
 
     # ---- VRAM Scratch Buffers ----
     for bname, dtype, shape in (
@@ -2440,11 +2521,40 @@ def generate_qwen4_manifest(
         )
 
     # ---- Bound Checkpoint Weight Buffers ----
+    derive_calls: list[dict[str, Any]] = []
+
     def add_w(name: str, arena: str, dtype: str, shape: list[Any], bind: Any, align: int = 64) -> None:
         bind_list = [bind] if isinstance(bind, str) else bind
         mb.add_buffer(
             name,
             {"arena": arena, "dtype": dtype, "shape": shape, "kind": "weight", "bind": bind_list, "align": align},
+        )
+
+    def add_fp8_derived_w(name: str, shape_nk: list[Any], bind: Any, align: int = 64) -> None:
+        bind_list = [bind] if isinstance(bind, str) else bind
+        src_name = f"src.{name}"
+        sc_name = f"{name}.scale"
+        mb.add_buffer(
+            src_name,
+            {"arena": "ram_pool", "dtype": "bf16", "shape": shape_nk, "kind": "source", "bind": bind_list, "align": align},
+        )
+        mb.add_buffer(
+            name,
+            {"arena": "vram", "dtype": "fp8e4m3", "shape": shape_nk, "kind": "weight", "align": align},
+        )
+        mb.add_buffer(
+            sc_name,
+            {"arena": "vram", "dtype": "f32", "shape": [shape_nk[0]], "kind": "weight", "align": align},
+        )
+        n_arg = {"constant": shape_nk[0]} if isinstance(shape_nk[0], str) else {"u32": int(shape_nk[0])}
+        k_arg = {"constant": shape_nk[1]} if isinstance(shape_nk[1], str) else {"u32": int(shape_nk[1])}
+        derive_calls.append(
+            {
+                "label": f"derive.{name}",
+                "op": "derive_bf16_to_fp8_rowwise",
+                "lane": 0,
+                "args": [{"buf": src_name}, {"buf": name}, {"buf": sc_name}, n_arg, k_arg],
+            }
         )
 
     add_w("w.embed", "vram", "bf16", ["VOCAB", "HIDDEN"], "model.language_model.embed_tokens.weight")
@@ -2583,22 +2693,26 @@ def generate_qwen4_manifest(
         add_w("w.gdn_dt_bias_all", "vram", "bf16", ["NUM_GDN_LAYERS", "GDN_V_HEADS"], gdn_dt_bind)
         add_w("w.qsa_idx_knorm_all", "vram", "bf16", ["NUM_QSA_LAYERS", 128], qsa_knorm_bind)
 
-        add_w("w.df.fc", "vram", "bf16", ["HIDDEN", "DFLASH_TAP_WIDTH"], "draft::fc.weight")
+        def add_df_w(name: str, shape_nk: list[Any], bind: Any) -> None:
+            if use_dflash_fp8:
+                add_fp8_derived_w(name, shape_nk, bind)
+            else:
+                add_w(name, "vram", "bf16", shape_nk, bind)
+
+        add_df_w("w.df.fc", ["HIDDEN", "DFLASH_TAP_WIDTH"], "draft::fc.weight")
         add_w("w.df.hidden_norm", "vram", "bf16", ["HIDDEN"], "draft::hidden_norm.weight")
         add_w("w.df.norm", "vram", "bf16", ["HIDDEN"], "draft::norm.weight")
-        add_w("w.df.sel_hproj", "vram", "bf16", ["DFLASH_SEL_RANK", "HIDDEN"], "draft::candidate_selector.hidden_projection.weight")
-        add_w("w.df.sel_pred", "vram", "bf16", ["VOCAB", "DFLASH_SEL_RANK"], "draft::candidate_selector.predecessor_codebook")
-        add_w("w.df.sel_succ", "vram", "bf16", ["VOCAB", "DFLASH_SEL_RANK"], "draft::candidate_selector.successor_codebook")
+        add_df_w("w.df.sel_hproj", ["DFLASH_SEL_RANK", "HIDDEN"], "draft::candidate_selector.hidden_projection.weight")
+        add_df_w("w.df.sel_pred", ["VOCAB", "DFLASH_SEL_RANK"], "draft::candidate_selector.predecessor_codebook")
+        add_df_w("w.df.sel_succ", ["VOCAB", "DFLASH_SEL_RANK"], "draft::candidate_selector.successor_codebook")
         for dl in range(DFLASH_NUM_LAYERS):
             dp = f"draft::layers.{dl}"
             add_w(f"w.df.l{dl}.in_norm", "vram", "bf16", ["HIDDEN"], f"{dp}.input_layernorm.weight")
             add_w(f"w.df.l{dl}.post_norm", "vram", "bf16", ["HIDDEN"], f"{dp}.post_attention_layernorm.weight")
             add_w(f"w.df.l{dl}.attn_conv_base", "vram", "bf16", [2, 2, "HIDDEN"], f"{dp}.attention_conv.base_kernel")
-            add_w(f"w.df.l{dl}.attn_conv_proj", "vram", "bf16", ["DFLASH_CONV_OUT", "HIDDEN"], f"{dp}.attention_conv.kernel_projection.weight")
-            add_w(
+            add_df_w(f"w.df.l{dl}.attn_conv_proj", ["DFLASH_CONV_OUT", "HIDDEN"], f"{dp}.attention_conv.kernel_projection.weight")
+            add_df_w(
                 f"w.df.l{dl}.qkv",
-                "vram",
-                "bf16",
                 ["DFLASH_QKV_OUT", "HIDDEN"],
                 [
                     f"{dp}.self_attn.q_proj.weight",
@@ -2606,22 +2720,20 @@ def generate_qwen4_manifest(
                     f"{dp}.self_attn.v_proj.weight",
                 ],
             )
-            add_w(f"w.df.l{dl}.o_proj", "vram", "bf16", ["HIDDEN", "HIDDEN"], f"{dp}.self_attn.o_proj.weight")
+            add_df_w(f"w.df.l{dl}.o_proj", ["HIDDEN", "HIDDEN"], f"{dp}.self_attn.o_proj.weight")
             add_w(f"w.df.l{dl}.q_norm", "vram", "bf16", [DFLASH_HEAD_DIM], f"{dp}.self_attn.q_norm.weight")
             add_w(f"w.df.l{dl}.k_norm", "vram", "bf16", [DFLASH_HEAD_DIM], f"{dp}.self_attn.k_norm.weight")
             add_w(f"w.df.l{dl}.mlp_conv_base", "vram", "bf16", [2, 2, "HIDDEN"], f"{dp}.mlp_conv.base_kernel")
-            add_w(f"w.df.l{dl}.mlp_conv_proj", "vram", "bf16", ["DFLASH_CONV_OUT", "HIDDEN"], f"{dp}.mlp_conv.kernel_projection.weight")
-            add_w(
+            add_df_w(f"w.df.l{dl}.mlp_conv_proj", ["DFLASH_CONV_OUT", "HIDDEN"], f"{dp}.mlp_conv.kernel_projection.weight")
+            add_df_w(
                 f"w.df.l{dl}.mlp_gate_up",
-                "vram",
-                "bf16",
                 ["DFLASH_MLP_GATE_UP", "HIDDEN"],
                 [
                     f"{dp}.mlp.gate_proj.weight",
                     f"{dp}.mlp.up_proj.weight",
                 ],
             )
-            add_w(f"w.df.l{dl}.mlp_down", "vram", "bf16", ["HIDDEN", "DFLASH_MLP_INTER"], f"{dp}.mlp.down_proj.weight")
+            add_df_w(f"w.df.l{dl}.mlp_down", ["HIDDEN", "DFLASH_MLP_INTER"], f"{dp}.mlp.down_proj.weight")
 
     # ---- Modules ----
     idx_mods = build_index["modules"]
@@ -2750,6 +2862,152 @@ def generate_qwen4_manifest(
             },
         },
     )
+    if has_fp8_weights:
+        prefill_fp8_m_expr = {"add": [{"clamp": ["tokens", 16, "MAX_TOKENS"]}, 16]}
+        mb.add_op(
+            "init_one_f32",
+            {
+                "params": ["out buffer<f32>@vram"],
+                "impl": {
+                    "launches": [
+                        {
+                            "module": "qwen4_core",
+                            "entry": "init_one_f32",
+                            "grid": [1, 1, 1],
+                            "block": [1, 1, 1],
+                        }
+                    ]
+                },
+            },
+        )
+        mb.add_op(
+            "derive_bf16_to_fp8_rowwise",
+            {
+                "params": [
+                    "in buffer<bf16>@ram_pool",
+                    "out buffer<fp8e4m3>@vram",
+                    "out buffer<f32>@vram",
+                    "u32",
+                    "u32",
+                ],
+                "impl": {
+                    "launches": [
+                        {
+                            "module": "qwen4_core",
+                            "entry": "derive_bf16_to_fp8_rowwise",
+                            "grid": [1024, 1, 1],
+                            "block": [256, 1, 1],
+                        }
+                    ]
+                },
+            },
+        )
+
+        def add_fp8_m8_op(n_const: str, f32_out: bool = False) -> None:
+            op_name = f"gemm_fp8_m8_{n_const}_f32" if f32_out else f"gemm_fp8_m8_{n_const}"
+            entry = "gemm_bf16_fp8_m8_tn_f32" if f32_out else "gemm_bf16_fp8_m8_tn"
+            out_ty = "out buffer<f32>@vram" if f32_out else "out buffer<bf16>@vram"
+            mb.add_op(
+                op_name,
+                {
+                    "params": [
+                        "in buffer<bf16>@vram",
+                        "in buffer<fp8e4m3>@vram",
+                        "in buffer<f32>@vram",
+                        out_ty,
+                        "u32",
+                        "u32",
+                        "u32",
+                    ],
+                    "impl": {
+                        "launches": [
+                            {
+                                "module": "qwen4_core",
+                                "entry": entry,
+                                "grid": [{"ceil_div": [n_const, 8]}, 1, 1],
+                                "block": [256, 1, 1],
+                            }
+                        ]
+                    },
+                },
+            )
+
+        def add_fp8_prefill_op(n_const: str) -> None:
+            mb.add_op(
+                f"gemm_fp8_pf_{n_const}",
+                {
+                    "params": [
+                        "in buffer<bf16>@vram",
+                        "in buffer<fp8e4m3>@vram",
+                        "in buffer<f32>@vram",
+                        "out buffer<bf16>@vram",
+                        "inout buffer<fp8e4m3>@vram",
+                        "inout buffer<f32>@vram",
+                        "in buffer<f32>@vram",
+                        "u32",
+                        "u32",
+                        "u32",
+                    ],
+                    "impl": {
+                        "launches": [
+                            {
+                                "module": "qwen4_core",
+                                "entry": "quant_bf16_to_fp8_rowwise",
+                                "params": [
+                                    "in buffer<bf16>@vram",
+                                    "out buffer<fp8e4m3>@vram",
+                                    "out buffer<f32>@vram",
+                                    "u32",
+                                    "u32",
+                                ],
+                                "grid": [prefill_fp8_m_expr, 1, 1],
+                                "block": [256, 1, 1],
+                                "args": [{"param": 0}, {"param": 4}, {"param": 5}, {"param": 7}, {"param": 9}],
+                            },
+                            {
+                                "entry": "extern:cublaslt_fp8_tn",
+                                "args": [
+                                    {"param": 4},
+                                    {"param": 1},
+                                    {"param": 3},
+                                    {"param": 6},
+                                    {"param": 6},
+                                    {"expr": prefill_fp8_m_expr},
+                                    {"param": 8},
+                                    {"param": 9},
+                                ],
+                            },
+                            {
+                                "module": "qwen4_core",
+                                "entry": "bf16_mul_row_col_scale",
+                                "params": [
+                                    "inout buffer<bf16>@vram",
+                                    "in buffer<f32>@vram",
+                                    "in buffer<f32>@vram",
+                                    "u32",
+                                    "u32",
+                                ],
+                                "grid": [{"ceil_div": [{"mul": ["tokens", n_const]}, 2048]}, 1, 1],
+                                "block": [256, 1, 1],
+                                "args": [{"param": 3}, {"param": 5}, {"param": 2}, {"param": 7}, {"param": 8}],
+                            },
+                        ]
+                    },
+                },
+            )
+
+        if use_dflash_fp8:
+            for nc in (
+                "HIDDEN",
+                "DFLASH_CTX_KV_OUT",
+                "DFLASH_CONV_OUT",
+                "DFLASH_QKV_OUT",
+                "DFLASH_MLP_GATE_UP",
+                "DFLASH_SEL_RANK",
+            ):
+                add_fp8_m8_op(nc, f32_out=False)
+            for nc in ("HIDDEN", "DFLASH_CTX_KV_OUT"):
+                add_fp8_prefill_op(nc)
 
     # 3. Core / HyperConnection / PLE ops
     mb.add_op(
@@ -4638,48 +4896,96 @@ def generate_qwen4_manifest(
                 },
             },
         )
-        mb.add_op(
-            "dflash_selector_walk",
-            {
-                "params": [
-                    "in buffer<i64>@vram",
-                    "in buffer<f32>@vram",
-                    "in buffer<bf16>@vram",
-                    "in buffer<bf16>@vram",
-                    "in buffer<bf16>@vram",
-                    "in buffer<i64>@vram",
-                    "out buffer<i64>@vram",
-                ],
-                "impl": {
-                    "launches": [
-                        {
-                            "module": "qwen4_dflash2",
-                            "entry": "dflash_selector_walk",
-                            "params": ["bytes<64>"],
-                            "grid": [1, 1, 1],
-                            "block": [DFLASH_SEL_RANK, 1, 1],
-                            "args": [
-                                {
-                                    "pack": {
-                                        "size": 64,
-                                        "fields": [
-                                            {"at": 0, "param": 0},
-                                            {"at": 8, "param": 1},
-                                            {"at": 16, "param": 2},
-                                            {"at": 24, "param": 3},
-                                            {"at": 32, "param": 4},
-                                            {"at": 40, "param": 5},
-                                            {"at": 48, "param": 6},
-                                            {"at": 56, "u64": 0},
-                                        ],
+        if use_dflash_fp8:
+            mb.add_op(
+                "dflash_selector_walk_fp8",
+                {
+                    "params": [
+                        "in buffer<i64>@vram",
+                        "in buffer<f32>@vram",
+                        "in buffer<bf16>@vram",
+                        "in buffer<fp8e4m3>@vram",
+                        "in buffer<f32>@vram",
+                        "in buffer<fp8e4m3>@vram",
+                        "in buffer<f32>@vram",
+                        "in buffer<i64>@vram",
+                        "out buffer<i64>@vram",
+                    ],
+                    "impl": {
+                        "launches": [
+                            {
+                                "module": "qwen4_dflash2",
+                                "entry": "dflash_selector_walk_fp8",
+                                "params": ["bytes<80>"],
+                                "grid": [1, 1, 1],
+                                "block": [DFLASH_SEL_RANK, 1, 1],
+                                "args": [
+                                    {
+                                        "pack": {
+                                            "size": 80,
+                                            "fields": [
+                                                {"at": 0, "param": 0},
+                                                {"at": 8, "param": 1},
+                                                {"at": 16, "param": 2},
+                                                {"at": 24, "param": 3},
+                                                {"at": 32, "param": 4},
+                                                {"at": 40, "param": 5},
+                                                {"at": 48, "param": 6},
+                                                {"at": 56, "param": 7},
+                                                {"at": 64, "param": 8},
+                                                {"at": 72, "u64": 0},
+                                            ],
+                                        }
                                     }
-                                }
-                            ],
-                        }
-                    ]
+                                ],
+                            }
+                        ]
+                    },
                 },
-            },
-        )
+            )
+        else:
+            mb.add_op(
+                "dflash_selector_walk",
+                {
+                    "params": [
+                        "in buffer<i64>@vram",
+                        "in buffer<f32>@vram",
+                        "in buffer<bf16>@vram",
+                        "in buffer<bf16>@vram",
+                        "in buffer<bf16>@vram",
+                        "in buffer<i64>@vram",
+                        "out buffer<i64>@vram",
+                    ],
+                    "impl": {
+                        "launches": [
+                            {
+                                "module": "qwen4_dflash2",
+                                "entry": "dflash_selector_walk",
+                                "params": ["bytes<64>"],
+                                "grid": [1, 1, 1],
+                                "block": [DFLASH_SEL_RANK, 1, 1],
+                                "args": [
+                                    {
+                                        "pack": {
+                                            "size": 64,
+                                            "fields": [
+                                                {"at": 0, "param": 0},
+                                                {"at": 8, "param": 1},
+                                                {"at": 16, "param": 2},
+                                                {"at": 24, "param": 3},
+                                                {"at": 32, "param": 4},
+                                                {"at": 40, "param": 5},
+                                                {"at": 48, "param": 6},
+                                                {"at": 56, "u64": 0},
+                                            ],
+                                        }
+                                    }
+                                ],
+                            }
+                        ]
+                    },
+                },
+            )
         mb.add_op(
             "dflash_verify_argmax",
             {
@@ -4995,6 +5301,17 @@ def generate_qwen4_manifest(
             ],
         },
     ]
+    if has_fp8_weights:
+        init_calls.append(
+            {
+                "label": "init_const_one_f32",
+                "op": "init_one_f32",
+                "preserve_on_reset": True,
+                "args": [{"buf": "const_one_f32"}],
+            }
+        )
+    if derive_calls:
+        mb.add_program("derive_weights", {"derive": True, "calls": derive_calls})
     mb.add_program("init", {"init": True, "calls": init_calls})
 
     prefill_calls = build_step_calls(
@@ -5004,6 +5321,7 @@ def generate_qwen4_manifest(
         commit_state=1,
         is_prefill=True,
         capture_dflash_taps=has_dflash,
+        use_dflash_fp8=use_dflash_fp8,
     )
     decode_calls = build_step_calls(
         num_layers,
@@ -5012,6 +5330,7 @@ def generate_qwen4_manifest(
         commit_state=1,
         is_prefill=False,
         capture_dflash_taps=has_dflash,
+        use_dflash_fp8=use_dflash_fp8,
     )
 
     mb.add_program(
@@ -5033,7 +5352,7 @@ def generate_qwen4_manifest(
         },
     )
     if has_dflash:
-        spec_calls = build_spec_decode_calls(num_layers, topology)
+        spec_calls = build_spec_decode_calls(num_layers, topology, use_dflash_fp8=use_dflash_fp8)
         mb.add_program(
             "spec_decode",
             {
@@ -5128,6 +5447,12 @@ def main() -> None:
         help="Reversible QSA indexer comp_k cache dtype (default: fp8_e4m3, 330 MiB @ 1M; bf16 = 640 MiB @ 1M)",
     )
     ap.add_argument(
+        "--dflash-dtype",
+        choices=("bf16", "fp8_e4m3"),
+        default=None,
+        help="Reversible DFlash2 draft weight dtype via derive: true (default: fp8_e4m3, -377 MiB VRAM; 0.0 target KL)",
+    )
+    ap.add_argument(
         "--topology",
         choices=("uva", "dma"),
         default=None,
@@ -5193,6 +5518,7 @@ def main() -> None:
         max_tokens_override=args.max_tokens,
         kv_dtype_override=args.kv_dtype,
         idx_dtype_override=args.idx_dtype,
+        dflash_dtype_override=args.dflash_dtype,
         topology_override=args.topology,
         offload_frac_q16_override=args.offload_frac_q16,
         cpu_workers_override=args.cpu_workers,

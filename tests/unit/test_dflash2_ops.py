@@ -808,7 +808,33 @@ def test_dflash_gqa8_and_topk16_split16(cu: CudaDriver, rng: np.random.Generator
     assert cu.copy_dtoh(d_ci1, PRED_ROWS * D_TOP_K * 8) == cu.copy_dtoh(d_ci2, PRED_ROWS * D_TOP_K * 8), "topk16_split16 ids mismatch!"
     assert cu.copy_dtoh(d_cv1, PRED_ROWS * D_TOP_K * 4) == cu.copy_dtoh(d_cv2, PRED_ROWS * D_TOP_K * 4), "topk16_split16 vals mismatch!"
     assert int(np.max(np.frombuffer(cu.copy_dtoh(d_cnt, 16 * 4), dtype=np.uint32))) == 0
-    print("L0 GPU dflash2 gqa8 sliding attn + split16 topk16 (BIT-EXACT): PASS")
+
+    # 3. dflash_selector_walk_fp8 vs dflash_selector_walk (FP8 derived codebooks, exact token match on clear margins)
+    small_v = 1024
+    pred_cb = round_bf16(rng.normal(0.0, 0.35, size=(small_v, D_SEL_RANK)).astype(np.float32))
+    succ_cb = round_bf16(rng.normal(0.0, 0.35, size=(small_v, D_SEL_RANK)).astype(np.float32))
+    hidden_r = round_bf16(rng.normal(0.0, 0.4, size=(PRED_ROWS, D_SEL_RANK)).astype(np.float32))
+    cand_ids = rng.integers(0, small_v, size=(PRED_ROWS, D_TOP_K), dtype=np.int64)
+    cand_vals = rng.normal(0.0, 1.5, size=(PRED_ROWS, D_TOP_K)).astype(np.float32)
+    in_tok = np.array([42] + [0] * (BLOCK - 1), dtype=np.int64)
+    d_pbf = cu.alloc(pred_cb.size * 2); cu.copy_htod(d_pbf, f32_to_bf16_u16(pred_cb).tobytes())
+    d_sbf = cu.alloc(succ_cb.size * 2); cu.copy_htod(d_sbf, f32_to_bf16_u16(succ_cb).tobytes())
+    d_pfp8 = cu.alloc(pred_cb.size); d_psc = cu.alloc(small_v * 4)
+    d_sfp8 = cu.alloc(succ_cb.size); d_ssc = cu.alloc(small_v * 4)
+    d_hr = cu.alloc(hidden_r.size * 2); cu.copy_htod(d_hr, f32_to_bf16_u16(hidden_r).tobytes())
+    d_cids = cu.alloc(cand_ids.nbytes); cu.copy_htod(d_cids, cand_ids.tobytes())
+    d_cvals = cu.alloc(cand_vals.nbytes); cu.copy_htod(d_cvals, cand_vals.tobytes())
+    d_intok = cu.alloc(in_tok.nbytes); cu.copy_htod(d_intok, in_tok.tobytes())
+    d_spec_bf = cu.alloc(BLOCK * 8); d_spec_fp8 = cu.alloc(BLOCK * 8)
+    cu.launch("qwen4_core", "derive_bf16_to_fp8_rowwise", (1024, 1, 1), (256, 1, 1), [ctypes.c_uint64(d_pbf), ctypes.c_uint64(d_pfp8), ctypes.c_uint64(d_psc), ctypes.c_uint32(small_v), ctypes.c_uint32(D_SEL_RANK)])
+    cu.launch("qwen4_core", "derive_bf16_to_fp8_rowwise", (1024, 1, 1), (256, 1, 1), [ctypes.c_uint64(d_sbf), ctypes.c_uint64(d_sfp8), ctypes.c_uint64(d_ssc), ctypes.c_uint32(small_v), ctypes.c_uint32(D_SEL_RANK)])
+    launch_pack(cu, "qwen4_dflash2", "dflash_selector_walk", (1, 1, 1), (D_SEL_RANK, 1, 1), struct.pack("<8Q", d_cids, d_cvals, d_hr, d_pbf, d_sbf, d_intok, d_spec_bf, 0))
+    launch_pack(cu, "qwen4_dflash2", "dflash_selector_walk_fp8", (1, 1, 1), (D_SEL_RANK, 1, 1), struct.pack("<10Q", d_cids, d_cvals, d_hr, d_pfp8, d_psc, d_sfp8, d_ssc, d_intok, d_spec_fp8, 0))
+    cu.synchronize()
+    spec_bf = np.frombuffer(cu.copy_dtoh(d_spec_bf, BLOCK * 8), dtype=np.int64)
+    spec_fp8 = np.frombuffer(cu.copy_dtoh(d_spec_fp8, BLOCK * 8), dtype=np.int64)
+    assert spec_fp8[0] == 42 and np.array_equal(spec_bf, spec_fp8), f"selector_walk_fp8 mismatch: bf={spec_bf} fp8={spec_fp8}"
+    print("L0 GPU dflash2 gqa8 sliding attn + split16 topk16 + selector_walk_fp8: PASS")
 
 
 def test_all_dflash2_cubins(kernels_dir: Path | None = None, gpu: int = 0) -> None:
