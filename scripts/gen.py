@@ -914,7 +914,7 @@ def build_step_calls(
                             {"buf": "position"},
                             {"buf": "slot"},
                             {"state": "rec_state"},
-                            {"state": "idx_cache"},
+                            {"state": "qsa_idx_cache"},
                             {"buf": "idx_host"},
                             {"buf": "idx_cap"},
                             {"u32": qsa_idx},
@@ -936,7 +936,7 @@ def build_step_calls(
                             {"buf": "position"},
                             {"buf": "slot"},
                             {"state": "rec_state"},
-                            {"state": "idx_cache"},
+                            {"state": "qsa_idx_cache"},
                             {"buf": "idx_host"},
                             {"buf": "idx_cap"},
                             {"u32": qsa_idx},
@@ -955,7 +955,7 @@ def build_step_calls(
                         {"buf": f"w.l{layer}.qsa.idx_q_norm"},
                         {"buf": "position"},
                         {"buf": "slot"},
-                        {"state": "idx_cache"},
+                        {"state": "qsa_idx_cache"},
                         {"buf": "idx_host"},
                         {"buf": "idx_cap"},
                         {"buf": "qsa_scores"},
@@ -1805,7 +1805,7 @@ def build_spec_decode_calls(num_layers: int, topology: str) -> list[dict[str, An
                 {"buf": "slot"},
                 {"buf": "accepted_count"},
                 {"state": "rec_state"},
-                {"state": "idx_cache"},
+                {"state": "qsa_idx_cache"},
                 {"buf": "idx_host"},
                 {"buf": "idx_cap"},
             ],
@@ -1824,11 +1824,41 @@ def generate_qwen4_manifest(
     max_context_override: int | None = None,
     max_tokens_override: int | None = None,
     kv_dtype_override: str | None = None,
+    topology_override: str | None = None,
+    offload_frac_q16_override: str | int | None = None,
+    cpu_workers_override: int | None = None,
+    numa_override: str | None = None,
 ) -> dict[str, Any]:
     num_layers = int(num_layers_override or profile_cfg.get("num_layers", 40))
-    topology = str(profile_cfg.get("topology", "uva")).strip().lower()
+    topology = str(topology_override or profile_cfg.get("topology", "uva")).strip().lower()
     if topology not in {"uva", "dma"}:
         raise SystemExit(f"Unsupported topology `{topology}` in profile `{profile_name}` (expected uva|dma).")
+
+    numa_raw = str(numa_override or profile_cfg.get("numa", "gpu_local")).strip().lower()
+    if numa_raw == "interleave":
+        numa_policy = "numa_tp"
+    elif numa_raw in {"gpu_local", "numa_tp", "any"}:
+        numa_policy = numa_raw
+    else:
+        raise SystemExit(f"Unsupported NUMA policy `{numa_raw}` (expected gpu_local|numa_tp|interleave|any).")
+
+    offload_use_machine = False
+    offload_frac_int: int | None = None
+    if offload_frac_q16_override is not None:
+        raw_frac = str(offload_frac_q16_override).strip().lower()
+        if raw_frac == "machine":
+            offload_use_machine = True
+        else:
+            try:
+                offload_frac_int = int(raw_frac)
+            except ValueError as exc:
+                raise SystemExit(
+                    f"--offload-frac-q16 must be an integer in [0, 65536] or `machine` (got `{offload_frac_q16_override}`)."
+                ) from exc
+            if not (0 <= offload_frac_int <= 65536):
+                raise SystemExit(f"--offload-frac-q16 must be in [0, 65536] (got {offload_frac_int}).")
+    if cpu_workers_override is not None and not (1 <= cpu_workers_override <= 64):
+        raise SystemExit(f"--cpu-workers must be in [1, 64] (got {cpu_workers_override}).")
 
     kv_dtype = str(kv_dtype_override or profile_cfg.get("kv_dtype", "bf16")).strip().lower()
     if kv_dtype not in {"bf16", "fp8_e4m3"}:
@@ -1932,14 +1962,39 @@ def generate_qwen4_manifest(
         mb.add_constant(k, v)
 
     # ---- Calib ----
+    default_cpu_workers = int(profile_cfg.get("cpu_workers", 12))
+    cpu_workers_val = default_cpu_workers if cpu_workers_override is None else int(cpu_workers_override)
     mb.add_calib(
         "CPU_WORKERS",
         {
             "dtype": "u32",
             "role": "cpu_workers",
-            "default": 12,
-            "min": 1,
-            "max": 64,
+            "default": cpu_workers_val,
+            "min": cpu_workers_val if cpu_workers_override is not None else 1,
+            "max": cpu_workers_val if cpu_workers_override is not None else 64,
+        },
+    )
+    default_offload_cfg = profile_cfg.get("offload_frac_q16", 65536)
+    if offload_use_machine or str(default_offload_cfg).strip().lower() == "machine":
+        offload_frac_val = 34497
+        offload_frac_min = 0
+        offload_frac_max = 65536
+    elif offload_frac_int is not None:
+        offload_frac_val = offload_frac_int
+        offload_frac_min = offload_frac_int
+        offload_frac_max = offload_frac_int
+    else:
+        offload_frac_val = int(default_offload_cfg)
+        offload_frac_min = offload_frac_val
+        offload_frac_max = offload_frac_val
+    mb.add_calib(
+        "OFFLOAD_FRAC_Q16",
+        {
+            "dtype": "u32",
+            "role": "offload_frac_q16",
+            "default": offload_frac_val,
+            "min": offload_frac_min,
+            "max": offload_frac_max,
         },
     )
     mb.add_calib(
@@ -1966,7 +2021,7 @@ def generate_qwen4_manifest(
     # ---- Arenas (5-tier hierarchy) ----
     mb.add_arena("vram", {"tier": "vram_static"})
     mb.add_arena("vram_vmm", {"tier": "vram_vmm", "chunk_mib": 2})
-    mb.add_arena("ram_pool", {"tier": "host_pinned", "numa": "gpu_local", "pin_strategy": "pin_after_fill"})
+    mb.add_arena("ram_pool", {"tier": "host_pinned", "numa": numa_policy, "pin_strategy": "pin_after_fill"})
     mb.add_arena("mailbox", {"tier": "host_mapped"})
     if has_ple:
         mb.add_arena("ssd_ro", {"tier": "nvme_direct", "io_engine": "auto", "align_bytes": 4096})
@@ -2012,7 +2067,7 @@ def generate_qwen4_manifest(
         },
     )
     mb.add_state(
-        "idx_cache",
+        "qsa_idx_cache",
         {
             "kind": "paged_tokens",
             "arena": "vram_vmm",
@@ -2104,7 +2159,7 @@ def generate_qwen4_manifest(
             "shape": [1],
             "kind": "input",
             "fill": "state_capacity",
-            "domain": {"capacity_of": "idx_cache"},
+            "domain": {"capacity_of": "qsa_idx_cache"},
         },
     )
     mb.add_buffer(
@@ -3775,13 +3830,13 @@ def generate_qwen4_manifest(
                     {
                         "module": "qwen4_moe",
                         "entry": "moe_topk_plan_and_publish",
-                        "params": ["bytes<136>"],
+                        "params": ["bytes<144>"],
                         "grid": [1, 1, 1],
                         "block": [NUM_EXPERTS, 1, 1],
                         "args": [
                             {
                                 "pack": {
-                                    "size": 136,
+                                    "size": 144,
                                     "fields": [
                                         {"at": 0, "param": 0},
                                         {"at": 8, "param": 1},
@@ -3802,6 +3857,8 @@ def generate_qwen4_manifest(
                                         {"at": 124, "param": 15},
                                         {"at": 128, "constant": "MAX_CACHE_SLOTS"},
                                         {"at": 132, "param": 16},
+                                        {"at": 136, "calib": "OFFLOAD_FRAC_Q16"},
+                                        {"at": 140, "u32": 0},
                                     ],
                                 }
                             }
@@ -3839,13 +3896,13 @@ def generate_qwen4_manifest(
                     {
                         "module": "qwen4_moe",
                         "entry": "moe_plan_and_publish",
-                        "params": ["bytes<136>"],
+                        "params": ["bytes<144>"],
                         "grid": [1, 1, 1],
                         "block": [NUM_EXPERTS, 1, 1],
                         "args": [
                             {
                                 "pack": {
-                                    "size": 136,
+                                    "size": 144,
                                     "fields": [
                                         {"at": 0, "param": 0},
                                         {"at": 8, "param": 1},
@@ -3866,6 +3923,8 @@ def generate_qwen4_manifest(
                                         {"at": 124, "param": 16},
                                         {"at": 128, "constant": "MAX_CACHE_SLOTS"},
                                         {"at": 132, "param": 17},
+                                        {"at": 136, "calib": "OFFLOAD_FRAC_Q16"},
+                                        {"at": 140, "u32": 0},
                                     ],
                                 }
                             }
@@ -4775,7 +4834,7 @@ def generate_qwen4_manifest(
         "cpu_moe_worker",
         {
             "device": "cpu",
-            "numa": "gpu_local",
+            "numa": numa_policy,
             "threads": {"calib": "CPU_WORKERS"},
             "spin_budget": 32768,
             "watch": {"buf": "mb.cpu_ready", "mode": "nonzero_u64", "clear_on_ack": True},
@@ -4989,6 +5048,30 @@ def main() -> None:
         default=None,
         help="Reversible QSA KV cache dtype (default: bf16; fp8_e4m3 uses per-32-dim FP16 scales)",
     )
+    ap.add_argument(
+        "--topology",
+        choices=("uva", "dma"),
+        default=None,
+        help="Override MoE expert fetch topology from profile (uva or hardware dma Copy Engine)",
+    )
+    ap.add_argument(
+        "--offload-frac-q16",
+        type=str,
+        default=None,
+        help="Override OFFLOAD_FRAC_Q16: integer in [0, 65536] (0=100%% CPU misses, 65536=100%% GPU promo) or `machine`",
+    )
+    ap.add_argument(
+        "--cpu-workers",
+        type=int,
+        default=None,
+        help="Override CPU_WORKERS thread count in [1, 64]",
+    )
+    ap.add_argument(
+        "--numa",
+        choices=("gpu_local", "numa_tp", "interleave", "any"),
+        default=None,
+        help="Override ram_pool and cpu_moe_worker NUMA policy (interleave maps to edge-1 numa_tp)",
+    )
     ap.add_argument("--build-index", type=Path, default=None, help="Optional explicit build_index.json path")
     ap.add_argument("--write-config", action="store_true", help="Write local gitignored kern-edge.toml")
     ap.add_argument("--out", type=Path, default=None, help="Output manifest JSON path")
@@ -5023,6 +5106,10 @@ def main() -> None:
         max_context_override=args.max_context,
         max_tokens_override=args.max_tokens,
         kv_dtype_override=args.kv_dtype,
+        topology_override=args.topology,
+        offload_frac_q16_override=args.offload_frac_q16,
+        cpu_workers_override=args.cpu_workers,
+        numa_override=args.numa,
     )
 
     out_path = args.out or (ROOT / "artifacts" / "manifests" / target_triple / f"{args.profile}.json")

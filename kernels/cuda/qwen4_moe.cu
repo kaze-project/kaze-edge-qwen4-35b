@@ -597,7 +597,7 @@ struct DmaBatchEntry {
 };
 static_assert(sizeof(DmaBatchEntry) == 24u, "DmaBatchEntry size mismatch");
 
-// Packed launch struct for `moe_plan_and_publish` (136 B).
+// Packed launch struct for `moe_plan_and_publish` (144 B).
 struct MoePlanArgs {
     const __nv_bfloat16* x_in;      // [tokens, 2048]
     const int32_t* top_ids;         // [tokens, 8]
@@ -618,8 +618,10 @@ struct MoePlanArgs {
     uint32_t tokens;
     uint32_t max_cache_slots;
     uint32_t write_dma_plan;
+    uint32_t default_frac_q16; // Calibrated OFFLOAD_FRAC_Q16 fallback if offload_policy == nullptr
+    uint32_t pad;
 };
-static_assert(sizeof(MoePlanArgs) == 136u, "MoePlanArgs size mismatch");
+static_assert(sizeof(MoePlanArgs) == 144u, "MoePlanArgs size mismatch");
 
 // Packed launch struct for `moe_gpu_nvfp4_gate_up` (56 B).
 struct MoeGpuGateUpArgs {
@@ -769,6 +771,7 @@ __device__ __forceinline__ void moe_plan_and_publish_core(MoePlanArgs a, const f
     __shared__ uint32_t s_shrink_hi;
     __shared__ uint32_t s_empty_cur;
     __shared__ uint32_t s_frac_q16;
+    __shared__ uint32_t s_promote_min_k;
     __shared__ uint32_t s_need_cpu;
     __shared__ uint32_t s_cand_cnt;
     __shared__ uint32_t s_b_cut;
@@ -810,12 +813,14 @@ __device__ __forceinline__ void moe_plan_and_publish_core(MoePlanArgs a, const f
         if (live > a.max_cache_slots) {
             live = a.max_cache_slots;
         }
-        uint32_t frac = a.offload_policy[0];
+        uint32_t frac = (a.offload_policy != nullptr) ? a.offload_policy[0] : a.default_frac_q16;
         if (frac > 65536u) {
             frac = 65536u;
         }
+        uint32_t promote_min_k = (a.offload_policy != nullptr) ? a.offload_policy[1] : 0u;
         s_live_slots = live;
         s_frac_q16 = frac;
+        s_promote_min_k = promote_min_k;
         s_clk0 = a.lru_clock[0];
         uint64_t meta = a.lru_clock[1];
         uint32_t enc_prev = static_cast<uint32_t>(meta & 0xFFFFFFFFULL);
@@ -844,6 +849,7 @@ __device__ __forceinline__ void moe_plan_and_publish_core(MoePlanArgs a, const f
     uint32_t shrink_hi = s_shrink_hi;
     uint32_t empty_cur = s_empty_cur;
     uint32_t frac_q16 = s_frac_q16;
+    uint32_t promote_min_k = s_promote_min_k;
     uint64_t clk = s_clk0;
 
     // 1. Parallel invalidation of any slots above `live_slots` ONLY when VMM tail shrinks (`live_slots < prev_live`).
@@ -968,25 +974,44 @@ __device__ __forceinline__ void moe_plan_and_publish_core(MoePlanArgs a, const f
 
     uint32_t n_hits = 0u;
     uint32_t h_idx = block_excl_scan_256(is_hit, s_warp_tot, n_hits);
-    uint32_t n_miss = 0u;
-    uint32_t m_idx = block_excl_scan_256(is_miss, s_warp_tot, n_miss);
-
     if (is_hit != 0u) {
         hit_ids[h_idx] = tid;
         hit_slots[h_idx] = static_cast<uint32_t>(hit_sl);
         a.slot_last_used[hit_sl] = clk + 1ULL + static_cast<uint64_t>(h_idx);
-    } else if (is_miss != 0u) {
-        miss_ids[m_idx] = tid;
+    }
+
+    // Partition misses so high-reuse experts (`cnt >= promote_min_k`) are promoted to GPU first
+    // and low-reuse cold misses go to CPU offload first, keeping deterministic ascending expert ID order.
+    uint32_t n_miss = 0u;
+    if (promote_min_k <= 1u) {
+        uint32_t m_idx = block_excl_scan_256(is_miss, s_warp_tot, n_miss);
+        if (is_miss != 0u) {
+            miss_ids[m_idx] = tid;
+        }
+    } else {
+        uint32_t is_miss_hi = (is_miss != 0u && cnt_e >= promote_min_k) ? 1u : 0u;
+        uint32_t is_miss_lo = (is_miss != 0u && cnt_e < promote_min_k) ? 1u : 0u;
+        uint32_t n_miss_hi = 0u;
+        uint32_t n_miss_lo = 0u;
+        uint32_t hi_idx = block_excl_scan_256(is_miss_hi, s_warp_tot, n_miss_hi);
+        uint32_t lo_idx = block_excl_scan_256(is_miss_lo, s_warp_tot, n_miss_lo);
+        n_miss = n_miss_hi + n_miss_lo;
+        if (is_miss_hi != 0u) {
+            miss_ids[hi_idx] = tid;
+        } else if (is_miss_lo != 0u) {
+            miss_ids[n_miss_hi + lo_idx] = tid;
+        }
     }
     clk += static_cast<uint64_t>(n_hits);
     __syncthreads();
 
     // Compute GPU fetch count `q` out of `n_miss` misses (FreeToken anti-starvation floor).
+    // Treat both 65535 (runtime VMM policy max u16) and 65536 as 100% GPU promotion.
     uint32_t q = (n_miss * frac_q16) >> 16u;
     if (n_miss > 0u && q == 0u && live_slots > 0u && frac_q16 > 0u) {
         q = 1u;
     }
-    if (frac_q16 >= 65536u) {
+    if (frac_q16 >= 65535u) {
         q = n_miss;
     }
     uint32_t avail_slots = (live_slots > n_hits) ? (live_slots - n_hits) : 0u;
