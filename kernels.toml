@@ -73,7 +73,7 @@ entries = [
 ]
 
 [cuda_kernels.qwen4_qsa]
-sha256 = { sm_89 = "2ca37a8513697795a38ef7370c6e5f1a6e1b1dd7a434cb12166321d8f6b36530" }
+sha256 = { sm_89 = "0ccb3e90ec5948dc7fbe0618ebcc3f4a5810fcd77c743fb648829351b0c6a1d5" }
 source = "kernels/cuda/qwen4_qsa.cu"
 includes = ["kernels/cpu"]
 entries = [

@@ -1295,7 +1295,78 @@ def test_gpu_qsa_ops(cu: CudaDriver, rng: np.random.Generator) -> None:
     cu.synchronize()
     assert cu.copy_dtoh(d_aout_fp8, t_len * 16 * 256 * 2) == fp8_pf_vram_bytes, "FP8 KV dual-tier spill not bit-exact!"
 
-    print(f"L0 GPU qwen4_qsa (1M on-the-fly RoPE + dual-tier KV/idx spill + chunked MMA idx + GQA MMA + FP8 KV): PASS (max_err={err_dense:.2e}, cos_pf={cos_pf:.6f}, cos_fp8={cos_fp8_pf:.6f})")
+    # Part F: Q8_0 (k8v8) and K8V4 quantized KV caches (accuracy vs FP64 + dual-tier VRAM/host spill parity!)
+    for kv_tag, kv_pb, cos_min in (("_q8", fp8_page_bytes, 0.9995), ("_k8v4", 13312, 0.990)):
+        d_kv_q = cu.alloc(2 * kv_pb)
+        d_kv_qh = cu.alloc(2 * kv_pb)
+        d_kv_qc = cu.alloc(8)
+        cu.copy_htod(d_kv_q, bytes(2 * kv_pb))
+        cu.copy_htod(d_kv_qh, bytes(2 * kv_pb))
+        cu.copy_htod(d_kv_qc, struct.pack("<Q", 2 * kv_pb))
+        launch_pack(
+            cu, "qwen4_qsa", f"qsa_qk_norm_rope_cache{kv_tag}", (t_len, 18, 1), (256, 1, 1),
+            struct.pack(
+                "<QQQQQQQQQQQQIIIIII",
+                d_qg, d_kin, d_vin, d_qnw, d_knw, d_pos, d_slot, d_kv_q, d_kv_qh, d_kv_qc,
+                d_qout_fp8, d_gout_fp8, 0, 1, t_len, max_ctx, 0, 0,
+            ),
+        )
+        for sk in (1, 8):
+            launch_pack(
+                cu, "qwen4_qsa", f"qsa_sparse_gqa_attn_mma{kv_tag}", (t_len, 2, sk), (128, 1, 1),
+                struct.pack(
+                    "<QQQQQQQQQQQQIIII",
+                    d_qout_fp8, d_gout_fp8, d_kv_q, d_kv_qh, d_kv_qc, d_pos, d_slot, d_tk_g, d_tk_c,
+                    d_aout_fp8, d_pacc, d_pml, 0, 1, t_len, max_ctx,
+                ),
+            )
+            if sk > 1:
+                launch_pack(
+                    cu, "qwen4_qsa", "qsa_sparse_gqa_reduce_gate", (t_len, 16, 1), (256, 1, 1),
+                    struct.pack("<QQQQII", d_pacc, d_pml, d_gout_fp8, d_aout_fp8, t_len, sk),
+                )
+            cu.synchronize()
+            got_q = bf16_u16_to_f32(np.frombuffer(cu.copy_dtoh(d_aout_fp8, t_len * 16 * 256 * 2), dtype=np.uint16).reshape(t_len, 16, 256))
+            cos_q = float(np.dot(got_q.ravel(), ref_attn.ravel()) / (np.linalg.norm(got_q) * np.linalg.norm(ref_attn) + 1e-12))
+            assert cos_q > cos_min, f"KV{kv_tag} MMA (sk={sk}) cosine too low: {cos_q}"
+
+        launch_pack(
+            cu, "qwen4_qsa", f"qsa_sparse_gqa_prefill_mma{kv_tag}", ((t_len + 3) // 4, 2, 1), (128, 1, 1),
+            struct.pack(
+                "<QQQQQQQQQQQQIIII",
+                d_qout_fp8, d_gout_fp8, d_kv_q, d_kv_qh, d_kv_qc, d_pos, d_slot, d_tk_g, d_tk_c,
+                d_aout_fp8, d_pacc, d_pml, 0, 1, t_len, max_ctx,
+            ),
+        )
+        cu.synchronize()
+        q_pf_vram = cu.copy_dtoh(d_aout_fp8, t_len * 16 * 256 * 2)
+        got_q_pf = bf16_u16_to_f32(np.frombuffer(q_pf_vram, dtype=np.uint16).reshape(t_len, 16, 256))
+        cos_q_pf = float(np.dot(got_q_pf.ravel(), ref_attn.ravel()) / (np.linalg.norm(got_q_pf) * np.linalg.norm(ref_attn) + 1e-12))
+        assert cos_q_pf > cos_min, f"KV{kv_tag} prefill MMA cosine too low: {cos_q_pf}"
+
+        cu.copy_htod(d_kv_q, bytes(2 * kv_pb))
+        cu.copy_htod(d_kv_qh, bytes(2 * kv_pb))
+        cu.copy_htod(d_kv_qc, struct.pack("<Q", 0))
+        launch_pack(
+            cu, "qwen4_qsa", f"qsa_qk_norm_rope_cache{kv_tag}", (t_len, 18, 1), (256, 1, 1),
+            struct.pack(
+                "<QQQQQQQQQQQQIIIIII",
+                d_qg, d_kin, d_vin, d_qnw, d_knw, d_pos, d_slot, d_kv_q, d_kv_qh, d_kv_qc,
+                d_qout_fp8, d_gout_fp8, 0, 1, t_len, max_ctx, 0, 0,
+            ),
+        )
+        launch_pack(
+            cu, "qwen4_qsa", f"qsa_sparse_gqa_prefill_mma{kv_tag}", ((t_len + 3) // 4, 2, 1), (128, 1, 1),
+            struct.pack(
+                "<QQQQQQQQQQQQIIII",
+                d_qout_fp8, d_gout_fp8, d_kv_q, d_kv_qh, d_kv_qc, d_pos, d_slot, d_tk_g, d_tk_c,
+                d_aout_fp8, d_pacc, d_pml, 0, 1, t_len, max_ctx,
+            ),
+        )
+        cu.synchronize()
+        assert cu.copy_dtoh(d_aout_fp8, t_len * 16 * 256 * 2) == q_pf_vram, f"KV{kv_tag} dual-tier spill not bit-exact!"
+
+    print(f"L0 GPU qwen4_qsa (1M on-the-fly RoPE + dual-tier KV/idx spill + chunked MMA idx + GQA MMA + FP8/Q8/K8V4 KV): PASS (max_err={err_dense:.2e}, cos_pf={cos_pf:.6f}, cos_fp8={cos_fp8_pf:.6f})")
 
 
 def test_gpu_moe_and_cpu_parity(cu: CudaDriver, kernels_dir: Path, rng: np.random.Generator) -> None:

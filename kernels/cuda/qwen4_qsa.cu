@@ -25,10 +25,18 @@ constexpr uint64_t kFp8DataPageBytes = static_cast<uint64_t>(kQsaPageTokens) * k
 constexpr uint64_t kFp8ScalePageBytes =
     static_cast<uint64_t>(kQsaPageTokens) * kQsaKvHeads * kQsaFp8NumGrps * sizeof(__half); // 512 B
 constexpr uint64_t kFp8HalfPageBytes = kFp8DataPageBytes + kFp8ScalePageBytes;             // 8,704 B
-constexpr uint64_t kIdxGroupsPerPageConst = kQsaPageTokens / kQsaCompressRatio;            // 4
-constexpr uint64_t kIdxFp8DataPageBytes = kIdxGroupsPerPageConst * kQsaIdxDim;             // 512 B
-constexpr uint64_t kIdxFp8ScalePageBytes = kIdxGroupsPerPageConst * sizeof(float);         // 16 B
-constexpr uint64_t kIdxFp8LayerPageBytes = kIdxFp8DataPageBytes + kIdxFp8ScalePageBytes;   // 528 B (16B aligned)
+constexpr uint64_t kQ4DataPageBytes =
+    static_cast<uint64_t>(kQsaPageTokens) * kQsaKvHeads * (kQsaHeadDim >> 1u); // 4,096 B
+constexpr uint64_t kQ4HalfPageBytes = kQ4DataPageBytes + kFp8ScalePageBytes;   // 4,608 B
+constexpr uint64_t kK8V4LayerPageBytes = kFp8HalfPageBytes + kQ4HalfPageBytes; // 13,312 B (13 KiB)
+constexpr int kKvModeBf16 = 0;
+constexpr int kKvModeFp8 = 1;
+constexpr int kKvModeQ8 = 2;
+constexpr int kKvModeK8V4 = 3;
+constexpr uint64_t kIdxGroupsPerPageConst = kQsaPageTokens / kQsaCompressRatio;          // 4
+constexpr uint64_t kIdxFp8DataPageBytes = kIdxGroupsPerPageConst * kQsaIdxDim;           // 512 B
+constexpr uint64_t kIdxFp8ScalePageBytes = kIdxGroupsPerPageConst * sizeof(float);       // 16 B
+constexpr uint64_t kIdxFp8LayerPageBytes = kIdxFp8DataPageBytes + kIdxFp8ScalePageBytes; // 528 B (16B aligned)
 
 __device__ __forceinline__ uint8_t f32_to_fp8_e4m3_dev(float x) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
@@ -125,6 +133,71 @@ __device__ __forceinline__ uint4 unpack_fp8x8_to_bf16x8(uint2 raw, float sc) {
     memcpy(&out.z, &b2, sizeof(b2));
     memcpy(&out.w, &b3, sizeof(b3));
     return out;
+}
+
+// Fast bit-exact PRMT-FP32 Q8_0 dequant (0 slow I2F.S8): `u = v + 128`, `float(0x4B000000 | u) - 8388736.0f == v`.
+__device__ __forceinline__ uint4 unpack_q8x8_to_bf16x8(uint2 raw, float sc) {
+    uint32_t ux = raw.x ^ 0x80808080u;
+    uint32_t uy = raw.y ^ 0x80808080u;
+    constexpr uint32_t kMagic = 0x4B000000u; // 8388608.0f (LSB = 1.0)
+    constexpr float kBias = 8388736.0f;      // 8388608.0f + 128.0f
+    float f0 = (__uint_as_float(__byte_perm(ux, kMagic, 0x7650u)) - kBias) * sc;
+    float f1 = (__uint_as_float(__byte_perm(ux, kMagic, 0x7651u)) - kBias) * sc;
+    float f2 = (__uint_as_float(__byte_perm(ux, kMagic, 0x7652u)) - kBias) * sc;
+    float f3 = (__uint_as_float(__byte_perm(ux, kMagic, 0x7653u)) - kBias) * sc;
+    float f4 = (__uint_as_float(__byte_perm(uy, kMagic, 0x7650u)) - kBias) * sc;
+    float f5 = (__uint_as_float(__byte_perm(uy, kMagic, 0x7651u)) - kBias) * sc;
+    float f6 = (__uint_as_float(__byte_perm(uy, kMagic, 0x7652u)) - kBias) * sc;
+    float f7 = (__uint_as_float(__byte_perm(uy, kMagic, 0x7653u)) - kBias) * sc;
+    __nv_bfloat162 b0 = __floats2bfloat162_rn(f0, f1);
+    __nv_bfloat162 b1 = __floats2bfloat162_rn(f2, f3);
+    __nv_bfloat162 b2 = __floats2bfloat162_rn(f4, f5);
+    __nv_bfloat162 b3 = __floats2bfloat162_rn(f6, f7);
+    uint4 out;
+    memcpy(&out.x, &b0, sizeof(b0));
+    memcpy(&out.y, &b1, sizeof(b1));
+    memcpy(&out.z, &b2, sizeof(b2));
+    memcpy(&out.w, &b3, sizeof(b3));
+    return out;
+}
+
+// Fast bit-exact PRMT-FP32 Q4_0 dequant: `nib in [0..15]`, `float(0x4B000000 | nib) - 8388616.0f == nib - 8`.
+__device__ __forceinline__ uint4 unpack_q4x8_to_bf16x8(uint32_t raw, float sc) {
+    uint32_t e = raw & 0x0F0F0F0Fu;
+    uint32_t o = (raw >> 4u) & 0x0F0F0F0Fu;
+    uint32_t lo4 = __byte_perm(e, o, 0x5140u);
+    uint32_t hi4 = __byte_perm(e, o, 0x7362u);
+    constexpr uint32_t kMagic = 0x4B000000u;
+    constexpr float kBias = 8388616.0f; // 8388608.0f + 8.0f
+    float f0 = (__uint_as_float(__byte_perm(lo4, kMagic, 0x7650u)) - kBias) * sc;
+    float f1 = (__uint_as_float(__byte_perm(lo4, kMagic, 0x7651u)) - kBias) * sc;
+    float f2 = (__uint_as_float(__byte_perm(lo4, kMagic, 0x7652u)) - kBias) * sc;
+    float f3 = (__uint_as_float(__byte_perm(lo4, kMagic, 0x7653u)) - kBias) * sc;
+    float f4 = (__uint_as_float(__byte_perm(hi4, kMagic, 0x7650u)) - kBias) * sc;
+    float f5 = (__uint_as_float(__byte_perm(hi4, kMagic, 0x7651u)) - kBias) * sc;
+    float f6 = (__uint_as_float(__byte_perm(hi4, kMagic, 0x7652u)) - kBias) * sc;
+    float f7 = (__uint_as_float(__byte_perm(hi4, kMagic, 0x7653u)) - kBias) * sc;
+    __nv_bfloat162 b0 = __floats2bfloat162_rn(f0, f1);
+    __nv_bfloat162 b1 = __floats2bfloat162_rn(f2, f3);
+    __nv_bfloat162 b2 = __floats2bfloat162_rn(f4, f5);
+    __nv_bfloat162 b3 = __floats2bfloat162_rn(f6, f7);
+    uint4 out;
+    memcpy(&out.x, &b0, sizeof(b0));
+    memcpy(&out.y, &b1, sizeof(b1));
+    memcpy(&out.z, &b2, sizeof(b2));
+    memcpy(&out.w, &b3, sizeof(b3));
+    return out;
+}
+
+__device__ __forceinline__ uint8_t quant_q8_dev(float x, float inv_sc) {
+    int32_t q = __float2int_rn(x * inv_sc);
+    if (q > 127) {
+        q = 127;
+    }
+    if (q < -127) {
+        q = -127;
+    }
+    return static_cast<uint8_t>(static_cast<int8_t>(q));
 }
 
 __device__ __forceinline__ float sigmoid_dev(float x) {
@@ -687,7 +760,7 @@ static_assert(sizeof(QsaReduceGateArgs) == 40u, "QsaReduceGateArgs size mismatch
 
 } // extern "C"
 
-template <bool FP8_KV> __device__ __forceinline__ void qsa_qk_norm_rope_cache_impl(QsaPrepArgs a) {
+template <int KV_MODE> __device__ __forceinline__ void qsa_qk_norm_rope_cache_impl(QsaPrepArgs a) {
     __shared__ float smem[256];
     __shared__ float s_cos[kQsaRopeHalf];
     __shared__ float s_sin[kQsaRopeHalf];
@@ -760,7 +833,7 @@ template <bool FP8_KV> __device__ __forceinline__ void qsa_qk_norm_rope_cache_im
         if (a.slot[0] > 0) {
             uint64_t page = static_cast<uint64_t>(p) >> 4u;
             uint64_t off = static_cast<uint64_t>(p) & 15u;
-            if constexpr (!FP8_KV) {
+            if constexpr (KV_MODE == kKvModeBf16) {
                 constexpr uint64_t kVPageOffset = static_cast<uint64_t>(kQsaPageTokens) * kQsaKvHeads * kQsaHeadDim;
                 uint64_t page_stride = static_cast<uint64_t>(a.num_qsa_layers) * (2ULL * kVPageOffset);
                 uint64_t page_bytes = page_stride * sizeof(__nv_bfloat16);
@@ -774,7 +847,10 @@ template <bool FP8_KV> __device__ __forceinline__ void qsa_qk_norm_rope_cache_im
                 kv_tier[layer_off + elem_in_kv] = __float2bfloat16(out_k);
                 kv_tier[layer_off + kVPageOffset + elem_in_kv] = vv;
             } else {
-                // Per-32-dim group FP8 E4M3FN quantization with FP16 group scales (each warp == 1 exact 32-dim group!).
+                // Per-32-dim group quantized KV (each warp == 1 exact 32-dim group!):
+                //   kKvModeFp8  -> FP8 E4M3FN K & V + FP16 scales (170 KiB/page)
+                //   kKvModeQ8   -> symmetric Q8_0 (int8 [-127..127]) K & V + FP16 scales (170 KiB/page)
+                //   kKvModeK8V4 -> symmetric Q8_0 K + symmetric int4 [-7..7] V + FP16 scales (130 KiB/page)
                 uint32_t grp = d >> 5u;
                 uint32_t lane = d & 31u;
                 float kf = __bfloat162float(__float2bfloat16(out_k));
@@ -786,8 +862,12 @@ template <bool FP8_KV> __device__ __forceinline__ void qsa_qk_norm_rope_cache_im
                     k_max = fmaxf(k_max, __shfl_xor_sync(0xFFFFFFFFu, k_max, offset));
                     v_max = fmaxf(v_max, __shfl_xor_sync(0xFFFFFFFFu, v_max, offset));
                 }
-                __half k_sc_h = __float2half_rn(k_max * (1.0f / 448.0f));
-                __half v_sc_h = __float2half_rn(v_max * (1.0f / 448.0f));
+                constexpr float kInvKMax = (KV_MODE == kKvModeFp8) ? (1.0f / 448.0f) : (1.0f / 127.0f);
+                constexpr float kInvVMax = (KV_MODE == kKvModeFp8)
+                                               ? (1.0f / 448.0f)
+                                               : ((KV_MODE == kKvModeK8V4) ? (1.0f / 7.0f) : (1.0f / 127.0f));
+                __half k_sc_h = __float2half_rn(k_max * kInvKMax);
+                __half v_sc_h = __float2half_rn(v_max * kInvVMax);
                 float k_sc_f = __half2float(k_sc_h);
                 float v_sc_f = __half2float(v_sc_h);
                 if (k_max > 0.0f && k_sc_f == 0.0f) {
@@ -800,23 +880,57 @@ template <bool FP8_KV> __device__ __forceinline__ void qsa_qk_norm_rope_cache_im
                 }
                 float k_inv = (k_sc_f > 0.0f) ? (1.0f / k_sc_f) : 0.0f;
                 float v_inv = (v_sc_f > 0.0f) ? (1.0f / v_sc_f) : 0.0f;
-                uint8_t k_q = f32_to_fp8_e4m3_dev(kf * k_inv);
-                uint8_t v_q = f32_to_fp8_e4m3_dev(vf * v_inv);
 
-                uint64_t page_bytes = static_cast<uint64_t>(a.num_qsa_layers) * (2ULL * kFp8HalfPageBytes);
+                constexpr uint64_t kLayerPageBytes =
+                    (KV_MODE == kKvModeK8V4) ? kK8V4LayerPageBytes : (2ULL * kFp8HalfPageBytes);
+                uint64_t page_bytes = static_cast<uint64_t>(a.num_qsa_layers) * kLayerPageBytes;
                 uint64_t live_vram_pages = (a.kv_cap != nullptr) ? (a.kv_cap[0] / page_bytes) : 0xFFFFFFFFFFFFFFFFULL;
                 uint8_t* kv_tier =
                     (page < live_vram_pages)
                         ? (reinterpret_cast<uint8_t*>(a.kv_cache) + page * page_bytes)
                         : (reinterpret_cast<uint8_t*>(a.kv_host) + (page - live_vram_pages) * page_bytes);
-                uint8_t* layer_base = kv_tier + static_cast<uint64_t>(a.qsa_layer_idx) * (2ULL * kFp8HalfPageBytes);
+                uint8_t* layer_base = kv_tier + static_cast<uint64_t>(a.qsa_layer_idx) * kLayerPageBytes;
                 uint64_t row_idx = off * kQsaKvHeads + kh;
-                layer_base[row_idx * kQsaHeadDim + d] = k_q;
-                layer_base[kFp8HalfPageBytes + row_idx * kQsaHeadDim + d] = v_q;
-                if (lane == 0u) {
-                    reinterpret_cast<__half*>(layer_base + kFp8DataPageBytes)[row_idx * kQsaFp8NumGrps + grp] = k_sc_h;
-                    reinterpret_cast<__half*>(layer_base + kFp8HalfPageBytes +
-                                              kFp8DataPageBytes)[row_idx * kQsaFp8NumGrps + grp] = v_sc_h;
+
+                if constexpr (KV_MODE == kKvModeFp8) {
+                    layer_base[row_idx * kQsaHeadDim + d] = f32_to_fp8_e4m3_dev(kf * k_inv);
+                    layer_base[kFp8HalfPageBytes + row_idx * kQsaHeadDim + d] = f32_to_fp8_e4m3_dev(vf * v_inv);
+                    if (lane == 0u) {
+                        reinterpret_cast<__half*>(layer_base + kFp8DataPageBytes)[row_idx * kQsaFp8NumGrps + grp] =
+                            k_sc_h;
+                        reinterpret_cast<__half*>(layer_base + kFp8HalfPageBytes +
+                                                  kFp8DataPageBytes)[row_idx * kQsaFp8NumGrps + grp] = v_sc_h;
+                    }
+                } else if constexpr (KV_MODE == kKvModeQ8) {
+                    layer_base[row_idx * kQsaHeadDim + d] = quant_q8_dev(kf, k_inv);
+                    layer_base[kFp8HalfPageBytes + row_idx * kQsaHeadDim + d] = quant_q8_dev(vf, v_inv);
+                    if (lane == 0u) {
+                        reinterpret_cast<__half*>(layer_base + kFp8DataPageBytes)[row_idx * kQsaFp8NumGrps + grp] =
+                            k_sc_h;
+                        reinterpret_cast<__half*>(layer_base + kFp8HalfPageBytes +
+                                                  kFp8DataPageBytes)[row_idx * kQsaFp8NumGrps + grp] = v_sc_h;
+                    }
+                } else {
+                    layer_base[row_idx * kQsaHeadDim + d] = quant_q8_dev(kf, k_inv);
+                    int32_t vq = __float2int_rn(vf * v_inv);
+                    if (vq > 7) {
+                        vq = 7;
+                    }
+                    if (vq < -7) {
+                        vq = -7;
+                    }
+                    uint32_t vnib = static_cast<uint32_t>(vq + 8);
+                    uint32_t vnib_hi = __shfl_down_sync(0xFFFFFFFFu, vnib, 1);
+                    if ((d & 1u) == 0u) {
+                        layer_base[kFp8HalfPageBytes + row_idx * (kQsaHeadDim >> 1u) + (d >> 1u)] =
+                            static_cast<uint8_t>(vnib | (vnib_hi << 4u));
+                    }
+                    if (lane == 0u) {
+                        reinterpret_cast<__half*>(layer_base + kFp8DataPageBytes)[row_idx * kQsaFp8NumGrps + grp] =
+                            k_sc_h;
+                        reinterpret_cast<__half*>(layer_base + kFp8HalfPageBytes +
+                                                  kQ4DataPageBytes)[row_idx * kQsaFp8NumGrps + grp] = v_sc_h;
+                    }
                 }
             }
         }
@@ -828,13 +942,22 @@ extern "C" {
 // Fused Q/gate split, (1+w) QK RMSNorm, partial RoPE (64/256), and paged BF16 KV cache append.
 // Grid: (tokens, 18, 1), Block: (256, 1, 1).
 __global__ void qsa_qk_norm_rope_cache(QsaPrepArgs a) {
-    qsa_qk_norm_rope_cache_impl<false>(a);
+    qsa_qk_norm_rope_cache_impl<kKvModeBf16>(a);
 }
 
 // Fused Q/gate split, (1+w) QK RMSNorm, partial RoPE (64/256), and paged FP8 E4M3FN KV cache append.
-// Grid: (tokens, 18, 1), Block: (256, 1, 1).
 __global__ void qsa_qk_norm_rope_cache_fp8(QsaPrepArgs a) {
-    qsa_qk_norm_rope_cache_impl<true>(a);
+    qsa_qk_norm_rope_cache_impl<kKvModeFp8>(a);
+}
+
+// Fused Q/gate split, (1+w) QK RMSNorm, partial RoPE (64/256), and paged Q8_0 (k8v8) KV cache append.
+__global__ void qsa_qk_norm_rope_cache_q8(QsaPrepArgs a) {
+    qsa_qk_norm_rope_cache_impl<kKvModeQ8>(a);
+}
+
+// Fused Q/gate split, (1+w) QK RMSNorm, partial RoPE (64/256), and paged K8V4 KV cache append.
+__global__ void qsa_qk_norm_rope_cache_k8v4(QsaPrepArgs a) {
+    qsa_qk_norm_rope_cache_impl<kKvModeK8V4>(a);
 }
 
 } // extern "C"
@@ -3206,7 +3329,10 @@ __global__ void __launch_bounds__(256, 3) qsa_sparse_gqa_attn_and_gate(QsaAttnAr
 
 } // extern "C"
 
-template <bool FP8_KV> __device__ __forceinline__ void qsa_sparse_gqa_attn_mma_impl(QsaAttnMmaArgs a) {
+template <int KV_MODE> __device__ __forceinline__ void qsa_sparse_gqa_attn_mma_impl(QsaAttnMmaArgs a) {
+    constexpr bool kIsQuantKv = (KV_MODE != kKvModeBf16);
+    constexpr uint64_t kQuantLayerPageBytes =
+        (KV_MODE == kKvModeK8V4) ? kK8V4LayerPageBytes : (2ULL * kFp8HalfPageBytes);
     // 4,352 B: all 8 Q heads for `kh`, split into lo [0..127] and hi [128..255], stride 136 (0 bank conflicts).
     alignas(16) __shared__ __nv_bfloat16 s_q[2][8][136];
     // 34,816 B union: double-buffered per-warp [16, 128] K/V half-tiles vs final 4-warp merge buffer.
@@ -3292,17 +3418,17 @@ template <bool FP8_KV> __device__ __forceinline__ void qsa_sparse_gqa_attn_mma_i
         const __nv_bfloat16* kv_vram_base = reinterpret_cast<const __nv_bfloat16*>(a.kv_cache) + layer_head_off;
         const __nv_bfloat16* kv_host_base = reinterpret_cast<const __nv_bfloat16*>(a.kv_host) + layer_head_off;
         uint64_t page_stride = static_cast<uint64_t>(a.num_qsa_layers) * (2ULL * kVPageOffset);
-        uint64_t fp8_layer_off = static_cast<uint64_t>(a.qsa_layer_idx) * (2ULL * kFp8HalfPageBytes);
+        uint64_t fp8_layer_off = static_cast<uint64_t>(a.qsa_layer_idx) * kQuantLayerPageBytes;
         const uint8_t* kv_vram_fp8 = reinterpret_cast<const uint8_t*>(a.kv_cache) + fp8_layer_off;
         const uint8_t* kv_host_fp8 = reinterpret_cast<const uint8_t*>(a.kv_host) + fp8_layer_off;
-        uint64_t fp8_page_bytes = static_cast<uint64_t>(a.num_qsa_layers) * (2ULL * kFp8HalfPageBytes);
-        uint64_t page_bytes = FP8_KV ? fp8_page_bytes : (page_stride * sizeof(__nv_bfloat16));
+        uint64_t fp8_page_bytes = static_cast<uint64_t>(a.num_qsa_layers) * kQuantLayerPageBytes;
+        uint64_t page_bytes = kIsQuantKv ? fp8_page_bytes : (page_stride * sizeof(__nv_bfloat16));
         uint64_t live_vram_pages = (a.kv_cap != nullptr) ? (a.kv_cap[0] / page_bytes) : 0xFFFFFFFFFFFFFFFFULL;
 
         auto group_k_ptr = [&](uint32_t g, bool& is_vram) -> const __nv_bfloat16* {
             uint64_t page = static_cast<uint64_t>(g >> 2u);
             is_vram = (page < live_vram_pages);
-            if constexpr (!FP8_KV) {
+            if constexpr (!kIsQuantKv) {
                 const __nv_bfloat16* pbase = is_vram ? (kv_vram_base + page * page_stride)
                                                      : (kv_host_base + (page - live_vram_pages) * page_stride);
                 return pbase + (static_cast<uint64_t>(g & 3u) << 11u);
@@ -3342,7 +3468,7 @@ template <bool FP8_KV> __device__ __forceinline__ void qsa_sparse_gqa_attn_mma_i
             uint32_t ldsm_vt_col = ((lane >> 3u) & 1u) * 8u;
 
             auto build_tile_desc = [&](uint32_t step, const __nv_bfloat16* gp[4], uint32_t& mask) {
-                mask = FP8_KV ? 0u : 0x000F0000u;
+                mask = kIsQuantKv ? 0u : 0x000F0000u;
                 gp[0] = nullptr;
                 gp[1] = nullptr;
                 gp[2] = nullptr;
@@ -3359,7 +3485,7 @@ template <bool FP8_KV> __device__ __forceinline__ void qsa_sparse_gqa_attn_mma_i
                                 bool is_vram = true;
                                 gp[sub] = group_k_ptr(static_cast<uint32_t>(g), is_vram);
                                 mask |= (0xFu << (sub * 4u));
-                                if constexpr (!FP8_KV) {
+                                if constexpr (!kIsQuantKv) {
                                     if (!is_vram) {
                                         mask &= ~(1u << (16u + sub));
                                     }
@@ -3374,7 +3500,7 @@ template <bool FP8_KV> __device__ __forceinline__ void qsa_sparse_gqa_attn_mma_i
                     uint64_t page = static_cast<uint64_t>(tail_start) >> 4u;
                     uint64_t off = static_cast<uint64_t>(tail_start) & 15u;
                     bool is_vram = (page < live_vram_pages);
-                    if constexpr (!FP8_KV) {
+                    if constexpr (!kIsQuantKv) {
                         gp[0] = (is_vram ? (kv_vram_base + page * page_stride)
                                          : (kv_host_base + (page - live_vram_pages) * page_stride)) +
                                 off * kTokStride;
@@ -3399,7 +3525,7 @@ template <bool FP8_KV> __device__ __forceinline__ void qsa_sparse_gqa_attn_mma_i
             auto issue_half_tile = [&](const __nv_bfloat16* const gp[4], uint32_t mask, uint64_t elem_off,
                                        uint32_t buf) {
                 uint4 z = {0u, 0u, 0u, 0u};
-                if constexpr (!FP8_KV) {
+                if constexpr (!kIsQuantKv) {
                     if ((mask & 0x000F0000u) == 0x000F0000u) {
 #pragma unroll
                         for (uint32_t rb = 0u; rb < 16u; rb += 2u) {
@@ -3434,9 +3560,58 @@ template <bool FP8_KV> __device__ __forceinline__ void qsa_sparse_gqa_attn_mma_i
                     }
                     cp_async_commit();
                 } else {
-                    uint64_t half_byte_off = (elem_off >= kVPageOffset) ? kFp8HalfPageBytes : 0ULL;
+                    bool is_v = (elem_off >= kVPageOffset);
+                    uint64_t half_byte_off = is_v ? kFp8HalfPageBytes : 0ULL;
                     uint32_t col_off = static_cast<uint32_t>(elem_off & 128ULL) + cp_col;
                     uint32_t grp_idx = col_off >> 5u;
+                    if constexpr (KV_MODE == kKvModeK8V4) {
+                        if (is_v) {
+#pragma unroll
+                            for (uint32_t rb_blk = 0u; rb_blk < 16u; rb_blk += 8u) {
+                                uint32_t raw0 = 0u;
+                                uint32_t raw1 = 0u;
+                                uint32_t raw2 = 0u;
+                                uint32_t raw3 = 0u;
+                                __half sc0, sc1, sc2, sc3;
+                                uint32_t r0 = rb_blk + 0u + cp_r0;
+                                uint32_t r1 = rb_blk + 2u + cp_r0;
+                                uint32_t r2 = rb_blk + 4u + cp_r0;
+                                uint32_t r3 = rb_blk + 6u + cp_r0;
+                                bool v0 = ((mask >> r0) & 1u) != 0u;
+                                bool v1 = ((mask >> r1) & 1u) != 0u;
+                                bool v2 = ((mask >> r2) & 1u) != 0u;
+                                bool v3 = ((mask >> r3) & 1u) != 0u;
+                                auto ld_v4 = [&](uint32_t r, bool valid, uint32_t& raw, __half& sc) {
+                                    if (valid) {
+                                        uint32_t sub = r >> 2u;
+                                        uint32_t j = r & 3u;
+                                        uint32_t tok0 = (mask >> (16u + sub * 4u)) & 0xFu;
+                                        uint32_t row_idx = (tok0 + j) * kQsaKvHeads + kh;
+                                        const uint8_t* hp =
+                                            reinterpret_cast<const uint8_t*>(gp[sub]) + kFp8HalfPageBytes;
+                                        raw = *reinterpret_cast<const uint32_t*>(
+                                            hp + static_cast<uint64_t>(row_idx) * (kQsaHeadDim >> 1u) +
+                                            (col_off >> 1u));
+                                        sc = reinterpret_cast<const __half*>(
+                                            hp + kQ4DataPageBytes)[row_idx * kQsaFp8NumGrps + grp_idx];
+                                    }
+                                };
+                                ld_v4(r0, v0, raw0, sc0);
+                                ld_v4(r1, v1, raw1, sc1);
+                                ld_v4(r2, v2, raw2, sc2);
+                                ld_v4(r3, v3, raw3, sc3);
+                                *reinterpret_cast<uint4*>(&s_u.tile[warp][buf][r0][cp_col]) =
+                                    v0 ? unpack_q4x8_to_bf16x8(raw0, __half2float(sc0)) : z;
+                                *reinterpret_cast<uint4*>(&s_u.tile[warp][buf][r1][cp_col]) =
+                                    v1 ? unpack_q4x8_to_bf16x8(raw1, __half2float(sc1)) : z;
+                                *reinterpret_cast<uint4*>(&s_u.tile[warp][buf][r2][cp_col]) =
+                                    v2 ? unpack_q4x8_to_bf16x8(raw2, __half2float(sc2)) : z;
+                                *reinterpret_cast<uint4*>(&s_u.tile[warp][buf][r3][cp_col]) =
+                                    v3 ? unpack_q4x8_to_bf16x8(raw3, __half2float(sc3)) : z;
+                            }
+                            return;
+                        }
+                    }
 #pragma unroll
                     for (uint32_t rb_blk = 0u; rb_blk < 16u; rb_blk += 8u) {
                         uint2 raw0, raw1, raw2, raw3;
@@ -3456,24 +3631,31 @@ template <bool FP8_KV> __device__ __forceinline__ void qsa_sparse_gqa_attn_mma_i
                                 uint32_t tok0 = (mask >> (16u + sub * 4u)) & 0xFu;
                                 uint32_t row_idx = (tok0 + j) * kQsaKvHeads + kh;
                                 const uint8_t* hp = reinterpret_cast<const uint8_t*>(gp[sub]) + half_byte_off;
-                                raw = *reinterpret_cast<const uint2*>(
-                                    hp + static_cast<uint64_t>(row_idx) * kQsaHeadDim + col_off);
-                                sc = reinterpret_cast<const __half*>(
-                                    hp + kFp8DataPageBytes)[row_idx * kQsaFp8NumGrps + grp_idx];
+                                raw = __ldg(reinterpret_cast<const uint2*>(
+                                    hp + static_cast<uint64_t>(row_idx) * kQsaHeadDim + col_off));
+                                sc = __ldg(reinterpret_cast<const __half*>(hp + kFp8DataPageBytes) +
+                                           row_idx * kQsaFp8NumGrps + grp_idx);
                             }
                         };
                         ld_row(r0, v0, raw0, sc0);
                         ld_row(r1, v1, raw1, sc1);
                         ld_row(r2, v2, raw2, sc2);
                         ld_row(r3, v3, raw3, sc3);
+                        auto unpack8 = [](uint2 raw, float sc) -> uint4 {
+                            if constexpr (KV_MODE == kKvModeFp8) {
+                                return unpack_fp8x8_to_bf16x8(raw, sc);
+                            } else {
+                                return unpack_q8x8_to_bf16x8(raw, sc);
+                            }
+                        };
                         *reinterpret_cast<uint4*>(&s_u.tile[warp][buf][r0][cp_col]) =
-                            v0 ? unpack_fp8x8_to_bf16x8(raw0, __half2float(sc0)) : z;
+                            v0 ? unpack8(raw0, __half2float(sc0)) : z;
                         *reinterpret_cast<uint4*>(&s_u.tile[warp][buf][r1][cp_col]) =
-                            v1 ? unpack_fp8x8_to_bf16x8(raw1, __half2float(sc1)) : z;
+                            v1 ? unpack8(raw1, __half2float(sc1)) : z;
                         *reinterpret_cast<uint4*>(&s_u.tile[warp][buf][r2][cp_col]) =
-                            v2 ? unpack_fp8x8_to_bf16x8(raw2, __half2float(sc2)) : z;
+                            v2 ? unpack8(raw2, __half2float(sc2)) : z;
                         *reinterpret_cast<uint4*>(&s_u.tile[warp][buf][r3][cp_col]) =
-                            v3 ? unpack_fp8x8_to_bf16x8(raw3, __half2float(sc3)) : z;
+                            v3 ? unpack8(raw3, __half2float(sc3)) : z;
                     }
                 }
             };
@@ -3488,7 +3670,7 @@ template <bool FP8_KV> __device__ __forceinline__ void qsa_sparse_gqa_attn_mma_i
 
             for (uint32_t step = 0u; step < my_tiles; ++step) {
                 // Stage 1: Wait K_lo (buf 0) -> compute Q_lo @ K_lo^T -> issue V_lo into buf 0.
-                if constexpr (!FP8_KV) {
+                if constexpr (!kIsQuantKv) {
                     cp_async_wait_1();
                 }
                 __syncwarp();
@@ -3509,7 +3691,7 @@ template <bool FP8_KV> __device__ __forceinline__ void qsa_sparse_gqa_attn_mma_i
                 issue_half_tile(cur_gp, cur_mask, kVPageOffset, 0u);
 
                 // Stage 2: Wait K_hi (buf 1) -> compute Q_hi @ K_hi^T -> issue V_hi into buf 1.
-                if constexpr (!FP8_KV) {
+                if constexpr (!kIsQuantKv) {
                     cp_async_wait_1();
                 }
                 __syncwarp();
@@ -3608,7 +3790,7 @@ template <bool FP8_KV> __device__ __forceinline__ void qsa_sparse_gqa_attn_mma_i
                 }
 
                 // Stage 4a: Wait V_lo (buf 0) -> compute (P_hi + P_lo) @ V_lo -> prefetch next tile's K_lo into buf 0.
-                if constexpr (!FP8_KV) {
+                if constexpr (!kIsQuantKv) {
                     cp_async_wait_1();
                 }
                 __syncwarp();
@@ -3630,10 +3812,10 @@ template <bool FP8_KV> __device__ __forceinline__ void qsa_sparse_gqa_attn_mma_i
                 if (has_nxt) {
                     build_tile_desc(step + 1u, nxt_gp, nxt_mask);
                     issue_half_tile(nxt_gp, nxt_mask, 0ULL, 0u);
-                    if constexpr (!FP8_KV) {
+                    if constexpr (!kIsQuantKv) {
                         cp_async_wait_1();
                     }
-                } else if constexpr (!FP8_KV) {
+                } else if constexpr (!kIsQuantKv) {
                     cp_async_wait_all();
                 }
                 __syncwarp();
@@ -3756,12 +3938,22 @@ extern "C" {
 
 // GQA 8:1 head-fused BF16 Tensor Core (`mma.sync.aligned.m16n8k16`) FlashAttention + Split-K FlashDecoding.
 __global__ void __launch_bounds__(128, 2) qsa_sparse_gqa_attn_mma(QsaAttnMmaArgs a) {
-    qsa_sparse_gqa_attn_mma_impl<false>(a);
+    qsa_sparse_gqa_attn_mma_impl<kKvModeBf16>(a);
 }
 
 // GQA 8:1 head-fused FP8 E4M3FN KV -> BF16 Tensor Core FlashAttention + Split-K FlashDecoding.
 __global__ void __launch_bounds__(128, 2) qsa_sparse_gqa_attn_mma_fp8(QsaAttnMmaArgs a) {
-    qsa_sparse_gqa_attn_mma_impl<true>(a);
+    qsa_sparse_gqa_attn_mma_impl<kKvModeFp8>(a);
+}
+
+// GQA 8:1 head-fused Q8_0 (k8v8) KV -> BF16 Tensor Core FlashAttention + Split-K FlashDecoding.
+__global__ void __launch_bounds__(128, 2) qsa_sparse_gqa_attn_mma_q8(QsaAttnMmaArgs a) {
+    qsa_sparse_gqa_attn_mma_impl<kKvModeQ8>(a);
+}
+
+// GQA 8:1 head-fused K8V4 KV -> BF16 Tensor Core FlashAttention + Split-K FlashDecoding.
+__global__ void __launch_bounds__(128, 2) qsa_sparse_gqa_attn_mma_k8v4(QsaAttnMmaArgs a) {
+    qsa_sparse_gqa_attn_mma_impl<kKvModeK8V4>(a);
 }
 
 // Split-K online-softmax reduction + BF16 rounding + sigmoid output gating for `qsa_sparse_gqa_attn_mma`.
@@ -3809,7 +4001,10 @@ __global__ void qsa_sparse_gqa_reduce_gate(QsaReduceGateArgs a) {
 
 } // extern "C"
 
-template <bool FP8_KV> __device__ __forceinline__ void qsa_sparse_gqa_prefill_mma_impl(QsaAttnMmaArgs a) {
+template <int KV_MODE> __device__ __forceinline__ void qsa_sparse_gqa_prefill_mma_impl(QsaAttnMmaArgs a) {
+    constexpr bool kIsQuantKv = (KV_MODE != kKvModeBf16);
+    constexpr uint64_t kQuantLayerPageBytes =
+        (KV_MODE == kKvModeK8V4) ? kK8V4LayerPageBytes : (2ULL * kFp8HalfPageBytes);
     constexpr uint32_t kUnionCap = 2048u; // Exact bitmask union covers contexts up to 8192 tokens!
     // 17,408 B: 4 tokens x 2 D-halves x 8 Q heads x 136 BF16 stride (0 bank conflicts).
     alignas(16) __shared__ __nv_bfloat16 s_q[4][2][8][136];
@@ -3927,17 +4122,17 @@ template <bool FP8_KV> __device__ __forceinline__ void qsa_sparse_gqa_prefill_mm
         const __nv_bfloat16* kv_vram_base = reinterpret_cast<const __nv_bfloat16*>(a.kv_cache) + layer_head_off;
         const __nv_bfloat16* kv_host_base = reinterpret_cast<const __nv_bfloat16*>(a.kv_host) + layer_head_off;
         uint64_t page_stride = static_cast<uint64_t>(a.num_qsa_layers) * (2ULL * kVPageOffset);
-        uint64_t fp8_layer_off = static_cast<uint64_t>(a.qsa_layer_idx) * (2ULL * kFp8HalfPageBytes);
+        uint64_t fp8_layer_off = static_cast<uint64_t>(a.qsa_layer_idx) * kQuantLayerPageBytes;
         const uint8_t* kv_vram_fp8 = reinterpret_cast<const uint8_t*>(a.kv_cache) + fp8_layer_off;
         const uint8_t* kv_host_fp8 = reinterpret_cast<const uint8_t*>(a.kv_host) + fp8_layer_off;
-        uint64_t fp8_page_bytes = static_cast<uint64_t>(a.num_qsa_layers) * (2ULL * kFp8HalfPageBytes);
-        uint64_t page_bytes = FP8_KV ? fp8_page_bytes : (page_stride * sizeof(__nv_bfloat16));
+        uint64_t fp8_page_bytes = static_cast<uint64_t>(a.num_qsa_layers) * kQuantLayerPageBytes;
+        uint64_t page_bytes = kIsQuantKv ? fp8_page_bytes : (page_stride * sizeof(__nv_bfloat16));
         uint64_t live_vram_pages = (a.kv_cap != nullptr) ? (a.kv_cap[0] / page_bytes) : 0xFFFFFFFFFFFFFFFFULL;
 
         auto group_k_ptr = [&](uint32_t g, bool& is_vram) -> const __nv_bfloat16* {
             uint64_t page = static_cast<uint64_t>(g >> 2u);
             is_vram = (page < live_vram_pages);
-            if constexpr (!FP8_KV) {
+            if constexpr (!kIsQuantKv) {
                 const __nv_bfloat16* pbase = is_vram ? (kv_vram_base + page * page_stride)
                                                      : (kv_host_base + (page - live_vram_pages) * page_stride);
                 return pbase + (static_cast<uint64_t>(g & 3u) << 11u);
@@ -3961,7 +4156,7 @@ template <bool FP8_KV> __device__ __forceinline__ void qsa_sparse_gqa_prefill_mm
 
         auto issue_shared_half = [&](const __nv_bfloat16* my_gp, uint32_t my_lmask4, uint64_t elem_off, uint32_t buf) {
             uint4 z = {0u, 0u, 0u, 0u};
-            if constexpr (!FP8_KV) {
+            if constexpr (!kIsQuantKv) {
                 if ((my_lmask4 & 0x10u) != 0u) {
 #pragma unroll
                     for (uint32_t dr = 0u; dr < 2u; ++dr) {
@@ -3989,7 +4184,8 @@ template <bool FP8_KV> __device__ __forceinline__ void qsa_sparse_gqa_prefill_mm
                 }
                 cp_async_commit();
             } else {
-                uint64_t half_byte_off = (elem_off >= kVPageOffset) ? kFp8HalfPageBytes : 0ULL;
+                bool is_v = (elem_off >= kVPageOffset);
+                uint64_t half_byte_off = is_v ? kFp8HalfPageBytes : 0ULL;
                 uint32_t col_off = static_cast<uint32_t>(elem_off & 128ULL) + cp_col;
                 uint32_t grp_idx = col_off >> 5u;
                 uint32_t tok0 = (my_lmask4 >> 4u) & 0xFu;
@@ -4000,22 +4196,57 @@ template <bool FP8_KV> __device__ __forceinline__ void qsa_sparse_gqa_prefill_mm
                 bool v0 = ((my_lmask4 >> j0) & 1u) != 0u;
                 bool v1 = ((my_lmask4 >> j1) & 1u) != 0u;
                 const uint8_t* hp = reinterpret_cast<const uint8_t*>(my_gp) + half_byte_off;
+                if constexpr (KV_MODE == kKvModeK8V4) {
+                    if (is_v) {
+                        uint32_t raw0 = 0u;
+                        uint32_t raw1 = 0u;
+                        __half sc0, sc1;
+                        if (v0) {
+                            uint32_t row0 = (tok0 + j0) * kQsaKvHeads + kh;
+                            raw0 = *reinterpret_cast<const uint32_t*>(
+                                hp + static_cast<uint64_t>(row0) * (kQsaHeadDim >> 1u) + (col_off >> 1u));
+                            sc0 =
+                                reinterpret_cast<const __half*>(hp + kQ4DataPageBytes)[row0 * kQsaFp8NumGrps + grp_idx];
+                        }
+                        if (v1) {
+                            uint32_t row1 = (tok0 + j1) * kQsaKvHeads + kh;
+                            raw1 = *reinterpret_cast<const uint32_t*>(
+                                hp + static_cast<uint64_t>(row1) * (kQsaHeadDim >> 1u) + (col_off >> 1u));
+                            sc1 =
+                                reinterpret_cast<const __half*>(hp + kQ4DataPageBytes)[row1 * kQsaFp8NumGrps + grp_idx];
+                        }
+                        *reinterpret_cast<uint4*>(&s_kv[buf][r0][cp_col]) =
+                            v0 ? unpack_q4x8_to_bf16x8(raw0, __half2float(sc0)) : z;
+                        *reinterpret_cast<uint4*>(&s_kv[buf][r1][cp_col]) =
+                            v1 ? unpack_q4x8_to_bf16x8(raw1, __half2float(sc1)) : z;
+                        return;
+                    }
+                }
                 uint2 raw0, raw1;
                 __half sc0, sc1;
                 if (v0) {
                     uint32_t row0 = (tok0 + j0) * kQsaKvHeads + kh;
-                    raw0 = *reinterpret_cast<const uint2*>(hp + static_cast<uint64_t>(row0) * kQsaHeadDim + col_off);
-                    sc0 = reinterpret_cast<const __half*>(hp + kFp8DataPageBytes)[row0 * kQsaFp8NumGrps + grp_idx];
+                    raw0 =
+                        __ldg(reinterpret_cast<const uint2*>(hp + static_cast<uint64_t>(row0) * kQsaHeadDim + col_off));
+                    sc0 = __ldg(reinterpret_cast<const __half*>(hp + kFp8DataPageBytes) + row0 * kQsaFp8NumGrps +
+                                grp_idx);
                 }
                 if (v1) {
                     uint32_t row1 = (tok0 + j1) * kQsaKvHeads + kh;
-                    raw1 = *reinterpret_cast<const uint2*>(hp + static_cast<uint64_t>(row1) * kQsaHeadDim + col_off);
-                    sc1 = reinterpret_cast<const __half*>(hp + kFp8DataPageBytes)[row1 * kQsaFp8NumGrps + grp_idx];
+                    raw1 =
+                        __ldg(reinterpret_cast<const uint2*>(hp + static_cast<uint64_t>(row1) * kQsaHeadDim + col_off));
+                    sc1 = __ldg(reinterpret_cast<const __half*>(hp + kFp8DataPageBytes) + row1 * kQsaFp8NumGrps +
+                                grp_idx);
                 }
-                *reinterpret_cast<uint4*>(&s_kv[buf][r0][cp_col]) =
-                    v0 ? unpack_fp8x8_to_bf16x8(raw0, __half2float(sc0)) : z;
-                *reinterpret_cast<uint4*>(&s_kv[buf][r1][cp_col]) =
-                    v1 ? unpack_fp8x8_to_bf16x8(raw1, __half2float(sc1)) : z;
+                auto unpack8 = [](uint2 raw, float sc) -> uint4 {
+                    if constexpr (KV_MODE == kKvModeFp8) {
+                        return unpack_fp8x8_to_bf16x8(raw, sc);
+                    } else {
+                        return unpack_q8x8_to_bf16x8(raw, sc);
+                    }
+                };
+                *reinterpret_cast<uint4*>(&s_kv[buf][r0][cp_col]) = v0 ? unpack8(raw0, __half2float(sc0)) : z;
+                *reinterpret_cast<uint4*>(&s_kv[buf][r1][cp_col]) = v1 ? unpack8(raw1, __half2float(sc1)) : z;
             }
         };
 
@@ -4232,7 +4463,7 @@ template <bool FP8_KV> __device__ __forceinline__ void qsa_sparse_gqa_prefill_mm
                     uint64_t page = static_cast<uint64_t>(ts) >> 4u;
                     uint64_t off = static_cast<uint64_t>(ts) & 15u;
                     bool is_vram = (page < live_vram_pages);
-                    if constexpr (!FP8_KV) {
+                    if constexpr (!kIsQuantKv) {
                         my_gp = (is_vram ? (kv_vram_base + page * page_stride)
                                          : (kv_host_base + (page - live_vram_pages) * page_stride)) +
                                 off * kTokStride;
@@ -4248,7 +4479,7 @@ template <bool FP8_KV> __device__ __forceinline__ void qsa_sparse_gqa_prefill_mm
                         }
                     }
                     mmask = my_lmask4 << (warp << 2u);
-                    if constexpr (!FP8_KV) {
+                    if constexpr (!kIsQuantKv) {
                         if (is_vram) {
                             my_lmask4 |= 0x10u;
                         }
@@ -4262,7 +4493,7 @@ template <bool FP8_KV> __device__ __forceinline__ void qsa_sparse_gqa_prefill_mm
                 if (my_g < max_fg && (my_g * kQsaCompressRatio + 3u) < a.max_context) {
                     bool is_vram = true;
                     my_gp = group_k_ptr(my_g, is_vram);
-                    my_lmask4 = FP8_KV ? (0x0Fu | ((my_g & 3u) << 6u)) : (is_vram ? 0x1Fu : 0x0Fu);
+                    my_lmask4 = kIsQuantKv ? (0x0Fu | ((my_g & 3u) << 6u)) : (is_vram ? 0x1Fu : 0x0Fu);
                 }
 #pragma unroll
                 for (uint32_t sub = 0u; sub < 4u; ++sub) {
@@ -4278,7 +4509,7 @@ template <bool FP8_KV> __device__ __forceinline__ void qsa_sparse_gqa_prefill_mm
                     uint32_t my_g = static_cast<uint32_t>(s_ugrp[my_idx]);
                     bool is_vram = true;
                     my_gp = group_k_ptr(my_g, is_vram);
-                    my_lmask4 = FP8_KV ? (0x0Fu | ((my_g & 3u) << 6u)) : (is_vram ? 0x1Fu : 0x0Fu);
+                    my_lmask4 = kIsQuantKv ? (0x0Fu | ((my_g & 3u) << 6u)) : (is_vram ? 0x1Fu : 0x0Fu);
                 }
 #pragma unroll
                 for (uint32_t sub = 0u; sub < 4u; ++sub) {
@@ -4308,7 +4539,7 @@ template <bool FP8_KV> __device__ __forceinline__ void qsa_sparse_gqa_prefill_mm
                         bool is_vram = true;
                         my_gp = group_k_ptr(static_cast<uint32_t>(g), is_vram);
                         my_lmask4 =
-                            FP8_KV ? (0x0Fu | ((static_cast<uint32_t>(g) & 3u) << 6u)) : (is_vram ? 0x1Fu : 0x0Fu);
+                            kIsQuantKv ? (0x0Fu | ((static_cast<uint32_t>(g) & 3u) << 6u)) : (is_vram ? 0x1Fu : 0x0Fu);
                     }
                 }
                 if (warp == tw) {
@@ -4337,7 +4568,7 @@ template <bool FP8_KV> __device__ __forceinline__ void qsa_sparse_gqa_prefill_mm
 
 #pragma unroll 1
             for (uint32_t ti = 0u; ti < total_tiles; ++ti) {
-                if constexpr (!FP8_KV) {
+                if constexpr (!kIsQuantKv) {
                     cp_async_wait_1();
                 }
                 __syncthreads();
@@ -4359,7 +4590,7 @@ template <bool FP8_KV> __device__ __forceinline__ void qsa_sparse_gqa_prefill_mm
                 __syncthreads();
                 issue_shared_half(cur_gp, cur_lmask4, kVPageOffset, 0u);
 
-                if constexpr (!FP8_KV) {
+                if constexpr (!kIsQuantKv) {
                     cp_async_wait_1();
                 }
                 __syncthreads();
@@ -4380,7 +4611,7 @@ template <bool FP8_KV> __device__ __forceinline__ void qsa_sparse_gqa_prefill_mm
                 uint32_t pb0_hi, pb1_hi, pb0_lo, pb1_lo;
                 run_softmax_and_pv(s0, s1, s2, s3, cur_my_mask, pb0_hi, pb1_hi, pb0_lo, pb1_lo);
 
-                if constexpr (!FP8_KV) {
+                if constexpr (!kIsQuantKv) {
                     cp_async_wait_1();
                 }
                 __syncthreads();
@@ -4402,10 +4633,10 @@ template <bool FP8_KV> __device__ __forceinline__ void qsa_sparse_gqa_prefill_mm
                 if (has_nxt) {
                     get_tile_desc(ti + 1u, nxt_gp, nxt_lmask4, nxt_my_mask);
                     issue_shared_half(nxt_gp, nxt_lmask4, 0ULL, 0u);
-                    if constexpr (!FP8_KV) {
+                    if constexpr (!kIsQuantKv) {
                         cp_async_wait_1();
                     }
-                } else if constexpr (!FP8_KV) {
+                } else if constexpr (!kIsQuantKv) {
                     cp_async_wait_all();
                 }
                 __syncthreads();
@@ -4464,12 +4695,22 @@ extern "C" {
 
 // 4-token-per-CTA shared-KV GQA 8:1 BF16 Tensor Core prefill FlashAttention + fused sigmoid gate.
 __global__ void __launch_bounds__(128, 2) qsa_sparse_gqa_prefill_mma(QsaAttnMmaArgs a) {
-    qsa_sparse_gqa_prefill_mma_impl<false>(a);
+    qsa_sparse_gqa_prefill_mma_impl<kKvModeBf16>(a);
 }
 
 // 4-token-per-CTA shared-KV GQA 8:1 FP8 E4M3FN KV -> BF16 Tensor Core prefill FlashAttention + fused sigmoid gate.
 __global__ void __launch_bounds__(128, 2) qsa_sparse_gqa_prefill_mma_fp8(QsaAttnMmaArgs a) {
-    qsa_sparse_gqa_prefill_mma_impl<true>(a);
+    qsa_sparse_gqa_prefill_mma_impl<kKvModeFp8>(a);
+}
+
+// 4-token-per-CTA shared-KV GQA 8:1 Q8_0 (k8v8) KV -> BF16 Tensor Core prefill FlashAttention + fused sigmoid gate.
+__global__ void __launch_bounds__(128, 2) qsa_sparse_gqa_prefill_mma_q8(QsaAttnMmaArgs a) {
+    qsa_sparse_gqa_prefill_mma_impl<kKvModeQ8>(a);
+}
+
+// 4-token-per-CTA shared-KV GQA 8:1 K8V4 KV -> BF16 Tensor Core prefill FlashAttention + fused sigmoid gate.
+__global__ void __launch_bounds__(128, 2) qsa_sparse_gqa_prefill_mma_k8v4(QsaAttnMmaArgs a) {
+    qsa_sparse_gqa_prefill_mma_impl<kKvModeK8V4>(a);
 }
 
 } // extern "C"

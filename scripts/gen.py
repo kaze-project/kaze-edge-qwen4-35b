@@ -1870,10 +1870,9 @@ def generate_qwen4_manifest(
     if cpu_workers_override is not None and not (1 <= cpu_workers_override <= 64):
         raise SystemExit(f"--cpu-workers must be in [1, 64] (got {cpu_workers_override}).")
 
-    kv_dtype = str(kv_dtype_override or profile_cfg.get("kv_dtype", "bf16")).strip().lower()
-    if kv_dtype not in {"bf16", "fp8_e4m3"}:
-        raise SystemExit(f"Unsupported kv_dtype `{kv_dtype}` (expected bf16|fp8_e4m3).")
-    use_fp8_kv = kv_dtype == "fp8_e4m3"
+    kv_dtype = str(kv_dtype_override or profile_cfg.get("kv_dtype", "q8_0")).strip().lower()
+    if kv_dtype not in {"bf16", "fp8_e4m3", "q8_0", "k8v4"}:
+        raise SystemExit(f"Unsupported kv_dtype `{kv_dtype}` (expected bf16|q8_0|k8v4|fp8_e4m3).")
 
     idx_dtype = str(idx_dtype_override or profile_cfg.get("idx_dtype", "fp8_e4m3")).strip().lower()
     if idx_dtype not in {"bf16", "fp8_e4m3"}:
@@ -1909,12 +1908,15 @@ def generate_qwen4_manifest(
 
     rec = compute_rec_layout(num_gdn, num_qsa, has_ple, has_dflash=has_dflash)
 
-    if use_fp8_kv:
-        # Per-32-dim FP8 E4M3FN + FP16 scale: 256B data + 16B scale = 272B/head -> 10,880 B/tok (170 KiB/page) for 40L.
+    if kv_dtype in {"fp8_e4m3", "q8_0"}:
+        # Per-32-dim Q8_0 (int8) or FP8 E4M3FN + FP16 scale: 256B data + 16B scale = 272B/head -> 10,880 B/tok (170 KiB/page).
         kv_bytes_per_token = num_qsa * 2 * QSA_KV_HEADS * (QSA_HEAD_DIM + (QSA_HEAD_DIM // 32) * 2)
+    elif kv_dtype == "k8v4":
+        # Per-32-dim Q8_0 K (272B/head) + Q4 V (128B data + 16B scale = 144B/head) -> 8,320 B/tok (130 KiB/page).
+        kv_bytes_per_token = num_qsa * QSA_KV_HEADS * ((QSA_HEAD_DIM + (QSA_HEAD_DIM // 32) * 2) + ((QSA_HEAD_DIM // 2) + (QSA_HEAD_DIM // 32) * 2))
     else:
         kv_bytes_per_token = num_qsa * 2 * QSA_KV_HEADS * QSA_HEAD_DIM * 2  # 20,480 B/tok for 40L BF16
-    kv_page_bytes = QSA_PAGE_TOKENS * kv_bytes_per_token  # 320 KiB (BF16) or 170 KiB (FP8 E4M3)
+    kv_page_bytes = QSA_PAGE_TOKENS * kv_bytes_per_token  # 320 KiB (BF16), 170 KiB (Q8_0/FP8), or 130 KiB (K8V4)
     if use_fp8_idx:
         # Per-128-dim FP8 E4M3FN + FP32 scale: 4*(128+4) = 528 B/layer/page -> 330 B/tok (330 MiB at 1M) for 40L!
         idx_bytes_per_token = num_qsa * ((128 + 4) // QSA_COMPRESS_RATIO)
@@ -3421,9 +3423,10 @@ def generate_qwen4_manifest(
     )
 
     # 5. QSA ops
-    qsa_prep_entry = "qsa_qk_norm_rope_cache_fp8" if use_fp8_kv else "qsa_qk_norm_rope_cache"
-    qsa_mma_entry = "qsa_sparse_gqa_attn_mma_fp8" if use_fp8_kv else "qsa_sparse_gqa_attn_mma"
-    qsa_prefill_entry = "qsa_sparse_gqa_prefill_mma_fp8" if use_fp8_kv else "qsa_sparse_gqa_prefill_mma"
+    kv_suffix = {"bf16": "", "fp8_e4m3": "_fp8", "q8_0": "_q8", "k8v4": "_k8v4"}[kv_dtype]
+    qsa_prep_entry = f"qsa_qk_norm_rope_cache{kv_suffix}"
+    qsa_mma_entry = f"qsa_sparse_gqa_attn_mma{kv_suffix}"
+    qsa_prefill_entry = f"qsa_sparse_gqa_prefill_mma{kv_suffix}"
     qsa_idx_update_entry = "qsa_indexer_update_k_fp8" if use_fp8_idx else "qsa_indexer_update_k"
     qsa_idx_split_entry = "qsa_indexer_score_split_fp8" if use_fp8_idx else "qsa_indexer_score_split"
     qsa_idx_chunked_entry = "qsa_indexer_score_topk_chunked_fp8" if use_fp8_idx else "qsa_indexer_score_topk_chunked"
@@ -5114,9 +5117,9 @@ def main() -> None:
     ap.add_argument("--max-tokens", type=int, default=None, help="Override max_tokens chunk size (default from profile)")
     ap.add_argument(
         "--kv-dtype",
-        choices=("bf16", "fp8_e4m3"),
+        choices=("bf16", "q8_0", "k8v4", "fp8_e4m3"),
         default=None,
-        help="Reversible QSA KV cache dtype (default: bf16; fp8_e4m3 uses per-32-dim FP16 scales)",
+        help="Reversible QSA KV cache dtype (default: q8_0 [k8v8, 10.6 KiB/tok]; opt-in k8v4 [8.1 KiB/tok], bf16, fp8_e4m3)",
     )
     ap.add_argument(
         "--idx-dtype",

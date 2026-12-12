@@ -600,6 +600,7 @@ def compute_scenario_totals(
     miss_frac: float | None = None,
     ple_in_ram: bool = False,
     idx_fp8: bool = False,
+    kv_bytes_per_tok_layer: int = 2048,
 ) -> dict[str, Any]:
     """Exact 4-engine analytical totals for one step of Qwen4-35B-A3B-NVFP4."""
     tokens = rows * seqs
@@ -647,7 +648,7 @@ def compute_scenario_totals(
     qsa_w = ((8192 + 512 + 512 + 640) * HIDDEN + HIDDEN * 4096) * 2
     eff_ctx = min(context, 2051)
     idx_grp_bytes = 132 if idx_fp8 else 256
-    kv_r = eff_ctx * 2 * 2 * 256 * 2 + (context // 4) * idx_grp_bytes
+    kv_r = eff_ctx * kv_bytes_per_tok_layer + (context // 4) * idx_grp_bytes
     vram_r += num_qsa * (qsa_w + kv_r + tokens * (HIDDEN + 8192) * 2)
     vram_w += num_qsa * (tokens * (4096 + 4096 + 512 + 512 + HIDDEN) * 2)
     flops += num_qsa * (
@@ -728,6 +729,7 @@ def main() -> None:
     manifest = None
     ple_in_ram = False
     idx_fp8 = False
+    kv_bytes_per_tok_layer = 2048
     if args.manifest is not None and args.manifest.is_file():
         manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
         consts = manifest.get("constants", {})
@@ -737,6 +739,9 @@ def main() -> None:
         ple_in_ram = str(ple_arena.get("tier", "")) == "host_pinned"
         idx_st = manifest.get("states", {}).get("qsa_idx_cache", {})
         idx_fp8 = int(idx_st.get("bytes_per_token", 640)) <= num_layers // 4 * 33
+        kv_st = manifest.get("states", {}).get("kv_cache", {})
+        if "bytes_per_token" in kv_st and num_layers >= 4:
+            kv_bytes_per_tok_layer = int(kv_st["bytes_per_token"]) // (num_layers // 4)
 
     num_qsa = num_layers // 4
     num_gdn = num_layers - num_qsa
@@ -1355,6 +1360,7 @@ def main() -> None:
             miss_frac=obs_miss,
             ple_in_ram=ple_in_ram,
             idx_fp8=idx_fp8,
+            kv_bytes_per_tok_layer=kv_bytes_per_tok_layer,
         )
 
     doc = {
