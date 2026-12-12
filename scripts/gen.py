@@ -1035,7 +1035,7 @@ def build_step_calls(
             calls.append(
                 {
                     "label": f"l{layer}.gdn.recurrence",
-                    "op": "gdn_recurrence_f32",
+                    "op": "gdn_recurrence_prefill_f32" if is_prefill else "gdn_recurrence_f32",
                     "lane": 0,
                     "args": [
                         {"buf": "gdn_qkv_conv"},
@@ -1052,6 +1052,7 @@ def build_step_calls(
                         {"u32": gdn_idx},
                         tok_arg,
                         {"u32": commit_state},
+                        *(({"buf": "gdn_wy_ws"},) if is_prefill else ()),
                     ],
                 }
             )
@@ -2190,6 +2191,7 @@ def generate_qwen4_manifest(
         "GDN_V_DIM": GDN_V_DIM,
         "GDN_V_HEADS": GDN_V_HEADS,
         "GDN_IN_ALL": GDN_IN_ALL,
+        "GDN_WY_WS_ELEMS": ((max_tokens + 63) // 64) * GDN_V_HEADS * 10432,
         "QSA_O_IN": QSA_O_IN,
         "QSA_QKV_IDX": QSA_QKV_IDX,
         "MAX_TOKENS": max_tokens,
@@ -2611,6 +2613,7 @@ def generate_qwen4_manifest(
         ("gdn_in_all", "bf16", ["MAX_TOKENS", "GDN_IN_ALL"]),
         ("gdn_qkv_conv", "bf16", ["MAX_TOKENS", "GDN_CONV_DIM"]),
         ("gdn_out", "bf16", ["MAX_TOKENS", "GDN_V_DIM"]),
+        ("gdn_wy_ws", "f32", ["GDN_WY_WS_ELEMS"]),
         ("qsa_qkv_idx", "bf16", ["MAX_TOKENS", "QSA_QKV_IDX"]),
         ("qsa_q", "bf16", ["MAX_TOKENS", "QSA_O_IN"]),
         ("qsa_gate", "bf16", ["MAX_TOKENS", "QSA_O_IN"]),
@@ -2794,7 +2797,7 @@ def generate_qwen4_manifest(
         )
         mb.add_buffer(
             sc_name,
-            {"arena": "vram", "dtype": "f32", "shape": [shape_nk[0], k_val // 128], "kind": "weight", "align": align},
+            {"arena": "vram", "dtype": "f32", "shape": [k_val // 128, shape_nk[0]], "kind": "weight", "align": align},
         )
         n_arg = {"constant": shape_nk[0]} if isinstance(shape_nk[0], str) else {"u32": int(shape_nk[0])}
         k_arg = {"constant": shape_nk[1]} if isinstance(shape_nk[1], str) else {"u32": int(shape_nk[1])}
@@ -3367,6 +3370,10 @@ def generate_qwen4_manifest(
             )
 
         def add_q8_prefill_op(n_const: str) -> None:
+            use_128 = n_const in {"GDN_IN_ALL", "QSA_QKV_IDX", "HIDDEN"}
+            entry = "gemm_q8b128_prefill_mma_128x128" if use_128 else "gemm_q8b128_prefill_mma"
+            tile = 128 if use_128 else 64
+            blk = 256 if use_128 else 128
             mb.add_op(
                 f"gemm_q8_pf_{n_const}",
                 {
@@ -3399,7 +3406,7 @@ def generate_qwen4_manifest(
                             },
                             {
                                 "module": "qwen4_core",
-                                "entry": "gemm_q8b128_prefill_mma",
+                                "entry": entry,
                                 "params": [
                                     "in buffer<i8>@vram",
                                     "in buffer<f32>@vram",
@@ -3410,8 +3417,8 @@ def generate_qwen4_manifest(
                                     "u32",
                                     "u32",
                                 ],
-                                "grid": [{"ceil_div": [n_const, 64]}, {"ceil_div": ["tokens", 64]}, 1],
-                                "block": [128, 1, 1],
+                                "grid": [{"ceil_div": [n_const, tile]}, {"ceil_div": ["tokens", tile]}, 1],
+                                "block": [blk, 1, 1],
                                 "args": [
                                     {"param": 4},
                                     {"param": 5},
@@ -3648,7 +3655,7 @@ def generate_qwen4_manifest(
                         "module": "qwen4_core",
                         "entry": "hc_mix_and_inject_gate",
                         "params": ["bytes<56>"],
-                        "grid": ["tokens", 5, 1],
+                        "grid": ["tokens", 1, 1],
                         "block": [256, 1, 1],
                         "args": [
                             {
@@ -3952,6 +3959,29 @@ def generate_qwen4_manifest(
         )
 
     # 4. GDN ops
+    gdn_conv_pack = {
+        "pack": {
+            "size": 112,
+            "fields": [
+                {"at": 0, "param": 0},
+                {"at": 8, "param": 1},
+                {"at": 16, "param": 2},
+                {"at": 24, "param": 3},
+                {"at": 32, "param": 4},
+                {"at": 40, "param": 5},
+                {"at": 48, "u64": 0},
+                {"at": 56, "u64": 0},
+                {"at": 64, "u64": 0},
+                {"at": 72, "u64": 0},
+                {"at": 80, "constant": "REC_SLOT_STRIDE", "width": 8},
+                {"at": 88, "constant": "OFF_GDN_CONV", "width": 8},
+                {"at": 96, "param": 6},
+                {"at": 100, "param": 7},
+                {"at": 104, "param": 8},
+                {"at": 108, "constant": "GDN_IN_ALL"},
+            ],
+        }
+    }
     mb.add_op(
         "gdn_conv1d_silu",
         {
@@ -3972,34 +4002,29 @@ def generate_qwen4_manifest(
                         "module": "qwen4_gdn",
                         "entry": "gdn_conv1d_silu",
                         "params": ["bytes<112>"],
-                        "grid": [32, 1, 1],
-                        "block": [256, 1, 1],
-                        "args": [
-                            {
-                                "pack": {
-                                    "size": 112,
-                                    "fields": [
-                                        {"at": 0, "param": 0},
-                                        {"at": 8, "param": 1},
-                                        {"at": 16, "param": 2},
-                                        {"at": 24, "param": 3},
-                                        {"at": 32, "param": 4},
-                                        {"at": 40, "param": 5},
-                                        {"at": 48, "u64": 0},
-                                        {"at": 56, "u64": 0},
-                                        {"at": 64, "u64": 0},
-                                        {"at": 72, "u64": 0},
-                                        {"at": 80, "constant": "REC_SLOT_STRIDE", "width": 8},
-                                        {"at": 88, "constant": "OFF_GDN_CONV", "width": 8},
-                                        {"at": 96, "param": 6},
-                                        {"at": 100, "param": 7},
-                                        {"at": 104, "param": 8},
-                                        {"at": 108, "constant": "GDN_IN_ALL"},
-                                    ],
-                                }
-                            }
-                        ],
-                    }
+                        "grid": [128, 1, 1],
+                        "block": [64, 1, 1],
+                        "when": {"var": "tokens", "max": 64},
+                        "args": [gdn_conv_pack],
+                    },
+                    {
+                        "module": "qwen4_gdn",
+                        "entry": "gdn_conv1d_silu_prefill",
+                        "params": ["bytes<112>"],
+                        "grid": [16, {"ceil_div": ["tokens", 64]}, 1],
+                        "block": [64, 1, 1],
+                        "when": {"var": "tokens", "min": 65},
+                        "args": [gdn_conv_pack],
+                    },
+                    {
+                        "module": "qwen4_gdn",
+                        "entry": "gdn_conv1d_commit_state",
+                        "params": ["bytes<112>"],
+                        "grid": [16, 1, 1],
+                        "block": [64, 1, 1],
+                        "when": {"var": "tokens", "min": 65},
+                        "args": [gdn_conv_pack],
+                    },
                 ]
             },
         },
@@ -4029,8 +4054,8 @@ def generate_qwen4_manifest(
                             "module": "qwen4_gdn",
                             "entry": "gdn_conv1d_silu",
                             "params": ["bytes<112>"],
-                            "grid": [32, 1, 1],
-                            "block": [256, 1, 1],
+                            "grid": [128, 1, 1],
+                            "block": [64, 1, 1],
                             "args": [
                                 {
                                     "pack": {
@@ -4125,6 +4150,106 @@ def generate_qwen4_manifest(
                         "block": [256, 1, 1],
                         "when": {"var": "tokens", "min": 2},
                         "args": [gdn_rec_pack],
+                    },
+                    {
+                        "module": "qwen4_gdn",
+                        "entry": "gdn_rmsnorm_gated",
+                        "params": [
+                            "inout buffer<bf16>@vram",
+                            "in buffer<bf16>@vram",
+                            "in buffer<bf16>@vram",
+                            "u32",
+                            "u32",
+                        ],
+                        "grid": ["tokens", GDN_V_HEADS, 1],
+                        "block": [32, 1, 1],
+                        "when": {"var": "tokens", "min": 2},
+                        "args": [{"param": 10}, {"param": 1}, {"param": 6}, {"param": 12}, {"constant": "GDN_IN_ALL"}],
+                    },
+                ]
+            },
+        },
+    )
+    gdn_wy_pack = {
+        "pack": {
+            "size": 112,
+            "fields": [
+                {"at": 0, "param": 0},
+                {"at": 8, "param": 2},
+                {"at": 16, "param": 3},
+                {"at": 24, "param": 4},
+                {"at": 32, "param": 5},
+                {"at": 40, "param": 7},
+                {"at": 48, "param": 8},
+                {"at": 56, "param": 9},
+                {"at": 64, "param": 10},
+                {"at": 72, "param": 14},
+                {"at": 80, "constant": "REC_SLOT_STRIDE", "width": 8},
+                {"at": 88, "constant": "OFF_GDN_SSM", "width": 8},
+                {"at": 96, "param": 11},
+                {"at": 100, "param": 12},
+                {"at": 104, "param": 13},
+                {"at": 108, "constant": "GDN_IN_ALL"},
+            ],
+        }
+    }
+    mb.add_op(
+        "gdn_recurrence_prefill_f32",
+        {
+            "params": [
+                "in buffer<bf16>@vram",
+                "in buffer<bf16>@vram",
+                "in buffer<bf16>@vram",
+                "in buffer<bf16>@vram",
+                "in buffer<bf16>@vram",
+                "in buffer<bf16>@vram",
+                "in buffer<bf16>@vram",
+                "in buffer<i32>@vram",
+                "in buffer<i32>@vram",
+                "inout state@vram_vmm",
+                "out buffer<bf16>@vram",
+                "u32",
+                "u32",
+                "u32",
+                "inout buffer<f32>@vram",
+            ],
+            "impl": {
+                "launches": [
+                    {
+                        "module": "qwen4_gdn",
+                        "entry": "gdn_recurrence_f32",
+                        "params": ["bytes<128>"],
+                        "grid": [GDN_V_HEADS, 1, 1],
+                        "block": [512, 1, 1],
+                        "when": {"var": "tokens", "max": 1},
+                        "args": [gdn_rec_pack],
+                    },
+                    {
+                        "module": "qwen4_gdn",
+                        "entry": "gdn_recurrence_vsplit_f32",
+                        "params": ["bytes<128>"],
+                        "grid": [GDN_V_HEADS, 4, 1],
+                        "block": [256, 1, 1],
+                        "when": {"var": "tokens", "min": 2, "max": 16},
+                        "args": [gdn_rec_pack],
+                    },
+                    {
+                        "module": "qwen4_gdn",
+                        "entry": "gdn_chunk64_wy_prep",
+                        "params": ["bytes<112>"],
+                        "grid": [GDN_V_HEADS, {"ceil_div": ["tokens", 64]}, 1],
+                        "block": [256, 1, 1],
+                        "when": {"var": "tokens", "min": 17},
+                        "args": [gdn_wy_pack],
+                    },
+                    {
+                        "module": "qwen4_gdn",
+                        "entry": "gdn_chunk64_state_scan_f32",
+                        "params": ["bytes<112>"],
+                        "grid": [GDN_V_HEADS, 4, 1],
+                        "block": [256, 1, 1],
+                        "when": {"var": "tokens", "min": 17},
+                        "args": [gdn_wy_pack],
                     },
                     {
                         "module": "qwen4_gdn",

@@ -45,7 +45,7 @@ avx512_vnni = ["\\bvdpbf16ps\\b", "\\bvcvtne2ps2bf16\\b", "\\bvcvtneps2bf16\\b",
 avx512_bf16 = ["\\btdpbf16ps\\b", "\\btdpbssd\\b"]
 
 [cuda_kernels.qwen4_core]
-sha256 = { sm_89 = "a80003c1d780221ba00c3b33dbbc625d2373b741cb37e694511f74bca6cd3d63" }
+sha256 = { sm_89 = "0e41f65712eff03d00d2cfa17ba5676c0a9557ffa939b31ba2addab16c63743b" }
 source = "kernels/cuda/qwen4_core.cu"
 includes = ["kernels/cpu"]
 entries = [
@@ -64,7 +64,7 @@ entries = [
 ]
 
 [cuda_kernels.qwen4_gdn]
-sha256 = { sm_89 = "b6cc488f0845239202f958c849dc8a735afab07009b6d5a6a49bcb44300643d7" }
+sha256 = { sm_89 = "2799d7548ba26c08e50d4492657b676c9d09eabb2248d9a9ba7e77bdfdcb4673" }
 source = "kernels/cuda/qwen4_gdn.cu"
 includes = ["kernels/cpu"]
 entries = [
@@ -73,7 +73,7 @@ entries = [
 ]
 
 [cuda_kernels.qwen4_qsa]
-sha256 = { sm_89 = "0ccb3e90ec5948dc7fbe0618ebcc3f4a5810fcd77c743fb648829351b0c6a1d5" }
+sha256 = { sm_89 = "4b8589630421a8f97aa36ef3fdf2763bffc87fe035fd93efd809a9b1b4c3f7c9" }
 source = "kernels/cuda/qwen4_qsa.cu"
 includes = ["kernels/cpu"]
 entries = [
@@ -84,7 +84,7 @@ entries = [
 ]
 
 [cuda_kernels.qwen4_moe]
-sha256 = { sm_89 = "f1834589cc2f4dc07e9200e6775586e9c38f9a4d245851f08eebc6c0e87709db" }
+sha256 = { sm_89 = "09b54b9d8c8865df5400b93e65352c186f5ab60440542b69c8588a46cb55b1fe" }
 source = "kernels/cuda/qwen4_moe.cu"
 includes = ["kernels/cpu"]
 entries = [

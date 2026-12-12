@@ -2653,7 +2653,8 @@ __global__ void __launch_bounds__(256, 2) moe_gpu_nvfp4_gate_up_prefill(MoeGpuGa
     __shared__ uint32_t s_tok_idx[32];
     __shared__ alignas(16) union {
         uint32_t x_bf2[4][32][34];   // 17,408 B (Path 1: cnt <= 8)
-        uint16_t a_bf16[2][32][136]; // 17,408 B (Path 2: BM=32, BK=128 double-buffered, 0 bank conflicts)
+        uint16_t a_bf16[2][32][136]; // 17,408 B (Path 2: BM=32, BK=128 double-buffered)
+        uint16_t ep_bf16[32][64];    //  4,096 B (Path 2: 128B coalesced uint4 epilogue)
     } s_buf;
 
     uint32_t num_exp = a.plan->num_gpu_experts;
@@ -2899,36 +2900,33 @@ __global__ void __launch_bounds__(256, 2) moe_gpu_nvfp4_gate_up_prefill(MoeGpuGa
                 }
             }
 
-            uint32_t col = r_base + tid_in_grp * 2u;
+            __syncthreads();
+            uint32_t ep_col = warp * 8u + tid_in_grp * 2u;
             if (group_id < m_cnt) {
-                float h0 = silu_dev(g0 * s2_g) * (u0 * s2_u);
-                float h1 = silu_dev(g1 * s2_g) * (u1 * s2_u);
-                *reinterpret_cast<__nv_bfloat162*>(
-                    a.gpu_inter + static_cast<uint64_t>(assign_base + group_id) * QWEN4_MOE_INTER + col) =
-                    __floats2bfloat162_rn(h0, h1);
+                *reinterpret_cast<__nv_bfloat162*>(&s_buf.ep_bf16[group_id][ep_col]) =
+                    __floats2bfloat162_rn(silu_dev(g0 * s2_g) * (u0 * s2_u), silu_dev(g1 * s2_g) * (u1 * s2_u));
             }
             if (group_id + 8u < m_cnt) {
-                float h2 = silu_dev(g2 * s2_g) * (u2 * s2_u);
-                float h3 = silu_dev(g3 * s2_g) * (u3 * s2_u);
-                *reinterpret_cast<__nv_bfloat162*>(
-                    a.gpu_inter + static_cast<uint64_t>(assign_base + group_id + 8u) * QWEN4_MOE_INTER + col) =
-                    __floats2bfloat162_rn(h2, h3);
+                *reinterpret_cast<__nv_bfloat162*>(&s_buf.ep_bf16[group_id + 8u][ep_col]) =
+                    __floats2bfloat162_rn(silu_dev(g2 * s2_g) * (u2 * s2_u), silu_dev(g3 * s2_g) * (u3 * s2_u));
             }
             if (has_m1) {
                 if (group_id + 16u < m_cnt) {
-                    float h4 = silu_dev(g4 * s2_g) * (u4 * s2_u);
-                    float h5 = silu_dev(g5 * s2_g) * (u5 * s2_u);
-                    *reinterpret_cast<__nv_bfloat162*>(
-                        a.gpu_inter + static_cast<uint64_t>(assign_base + group_id + 16u) * QWEN4_MOE_INTER + col) =
-                        __floats2bfloat162_rn(h4, h5);
+                    *reinterpret_cast<__nv_bfloat162*>(&s_buf.ep_bf16[group_id + 16u][ep_col]) =
+                        __floats2bfloat162_rn(silu_dev(g4 * s2_g) * (u4 * s2_u), silu_dev(g5 * s2_g) * (u5 * s2_u));
                 }
                 if (group_id + 24u < m_cnt) {
-                    float h6 = silu_dev(g6 * s2_g) * (u6 * s2_u);
-                    float h7 = silu_dev(g7 * s2_g) * (u7 * s2_u);
-                    *reinterpret_cast<__nv_bfloat162*>(
-                        a.gpu_inter + static_cast<uint64_t>(assign_base + group_id + 24u) * QWEN4_MOE_INTER + col) =
-                        __floats2bfloat162_rn(h6, h7);
+                    *reinterpret_cast<__nv_bfloat162*>(&s_buf.ep_bf16[group_id + 24u][ep_col]) =
+                        __floats2bfloat162_rn(silu_dev(g6 * s2_g) * (u6 * s2_u), silu_dev(g7 * s2_g) * (u7 * s2_u));
                 }
+            }
+            __syncthreads();
+            uint32_t er0 = tid >> 3u;
+            uint32_t ec4 = tid & 7u;
+            if (er0 < m_cnt) {
+                *reinterpret_cast<uint4*>(a.gpu_inter + static_cast<uint64_t>(assign_base + er0) * QWEN4_MOE_INTER +
+                                          n_tile * kP2NTile + ec4 * 8u) =
+                    reinterpret_cast<const uint4*>(s_buf.ep_bf16[er0])[ec4];
             }
             __syncthreads();
         } else {

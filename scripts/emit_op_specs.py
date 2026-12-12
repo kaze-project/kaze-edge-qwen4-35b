@@ -388,6 +388,19 @@ def build_base_ops(num_layers: int, num_gdn: int, num_qsa: int, frac_q16: int) -
             "cpu_flops": 0,
             "nvme_bytes": 0,
         },
+        "gdn_recurrence_prefill_f32": {
+            "engine": "gpu",
+            "op_class": "attention",
+            "dtype": "bf16",
+            "is_fusable_glue": False,
+            "vram_bytes_read": "32 * 128 * 128 * 4 + tokens * (8192 + 4096 + 64) * 2",
+            "vram_bytes_write": "32 * 128 * 128 * 4 + tokens * 4096 * 2",
+            "flops": "tokens * 32 * 128 * 128 * 11",
+            "pcie_bytes": 0,
+            "cpu_dram_bytes": 0,
+            "cpu_flops": 0,
+            "nvme_bytes": 0,
+        },
         # QSA ops
         "qsa_qk_norm_rope_cache": {
             "engine": "gpu",

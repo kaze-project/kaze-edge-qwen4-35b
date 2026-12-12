@@ -334,7 +334,7 @@ def test_gpu_core_ops(cu: CudaDriver, rng: np.random.Generator) -> None:
         cu,
         "qwen4_core",
         "hc_mix_and_inject_gate",
-        (tokens, 5, 1),
+        (tokens, 1, 1),
         (256, 1, 1),
         struct.pack("<QQQQQIIQ", d_hn, d_mu, d_iw, d_mix, d_inj, tokens, 1, 0),
     )
@@ -734,7 +734,121 @@ def test_gpu_gdn_ops(cu: CudaDriver, rng: np.random.Generator) -> None:
     )
     cu.synchronize()
     assert all(b == 0 for b in cu.copy_dtoh(d_rec, 1024)), "GDN vsplit modified null slot 0!"
-    print(f"L0 GPU qwen4_gdn (conv1d + FP32/vsplit recurrence + rmsnorm_gated + chunk==seq): PASS (max_err={err_vsplit:.2e})")
+
+    # Verify chunkwise parallel WY-GDN (`gdn_chunk64_wy_prep` + `gdn_chunk64_state_scan_f32`, TF32 MMA, FP32 state)
+    # across partial-tail multi-chunk `t_wy = 133` (64 + 64 + 5) AND `70 + 63` continuation vs exact sequential vsplit!
+    wy_rng = np.random.default_rng(42064)
+    t_wy = 133
+    qkv_wy = bf16_u16_to_f32(f32_to_bf16_u16(wy_rng.standard_normal((t_wy, 8192)).astype(np.float32) * 0.25))
+    z_wy = bf16_u16_to_f32(f32_to_bf16_u16(wy_rng.standard_normal((t_wy, 4096)).astype(np.float32) * 0.25))
+    a_wy = bf16_u16_to_f32(f32_to_bf16_u16(wy_rng.standard_normal((t_wy, 32)).astype(np.float32) * 0.5))
+    b_wy = bf16_u16_to_f32(f32_to_bf16_u16(wy_rng.standard_normal((t_wy, 32)).astype(np.float32) * 0.5))
+    d_qkv_wy = cu.alloc(qkv_wy.size * 2)
+    d_z_wy = cu.alloc(z_wy.size * 2)
+    d_a_wy = cu.alloc(a_wy.size * 2)
+    d_b_wy = cu.alloc(b_wy.size * 2)
+    d_pos_wy = cu.alloc(t_wy * 4)
+    d_out_ref_wy = cu.alloc(t_wy * 4096 * 2)
+    d_out_wy = cu.alloc(t_wy * 4096 * 2)
+    d_rec_ref_wy = cu.alloc(2 * rec_stride)
+    d_rec_wy = cu.alloc(2 * rec_stride)
+    wy_chunks = (t_wy + 63) // 64
+    d_wy_ws = cu.alloc(wy_chunks * 32 * 10432 * 4)
+
+    cu.copy_htod(d_qkv_wy, f32_to_bf16_u16(qkv_wy).tobytes())
+    cu.copy_htod(d_z_wy, f32_to_bf16_u16(z_wy).tobytes())
+    cu.copy_htod(d_a_wy, f32_to_bf16_u16(a_wy).tobytes())
+    cu.copy_htod(d_b_wy, f32_to_bf16_u16(b_wy).tobytes())
+    cu.copy_htod(d_pos_wy, np.arange(t_wy, dtype=np.int32).tobytes())
+    cu.copy_htod(d_slot, struct.pack("<i", 1))
+    zeros_rec = bytes(2 * rec_stride)
+    cu.copy_htod(d_rec_ref_wy, zeros_rec)
+    cu.copy_htod(d_rec_wy, zeros_rec)
+
+    launch_pack(
+        cu, "qwen4_gdn", "gdn_recurrence_vsplit_f32", (32, 4, 1), (256, 1, 1),
+        struct.pack(
+            "<QQQQQQQQQQQQQIIIIII",
+            d_qkv_wy, d_z_wy, d_a_wy, d_b_wy, d_alog, d_dt, d_nw, d_pos_wy, d_slot, d_rec_ref_wy, d_out_ref_wy,
+            rec_stride, 0, 0, t_wy, 1, 0, 0, 0,
+        ),
+    )
+    cu.launch(
+        "qwen4_gdn", "gdn_rmsnorm_gated", (t_wy, 32, 1), (32, 1, 1),
+        [ctypes.c_uint64(d_out_ref_wy), ctypes.c_uint64(d_z_wy), ctypes.c_uint64(d_nw), ctypes.c_uint32(t_wy), ctypes.c_uint32(0)],
+    )
+
+    wy_pack = struct.pack(
+        "<QQQQQQQQQQQQIIII",
+        d_qkv_wy, d_a_wy, d_b_wy, d_alog, d_dt, d_pos_wy, d_slot, d_rec_wy, d_out_wy, d_wy_ws,
+        rec_stride, 0, 0, t_wy, 1, 0,
+    )
+    launch_pack(cu, "qwen4_gdn", "gdn_chunk64_wy_prep", (32, wy_chunks, 1), (256, 1, 1), wy_pack)
+    launch_pack(cu, "qwen4_gdn", "gdn_chunk64_state_scan_f32", (32, 4, 1), (256, 1, 1), wy_pack)
+    cu.launch(
+        "qwen4_gdn", "gdn_rmsnorm_gated", (t_wy, 32, 1), (32, 1, 1),
+        [ctypes.c_uint64(d_out_wy), ctypes.c_uint64(d_z_wy), ctypes.c_uint64(d_nw), ctypes.c_uint32(t_wy), ctypes.c_uint32(0)],
+    )
+    cu.synchronize()
+
+    ref_wy = bf16_u16_to_f32(np.frombuffer(cu.copy_dtoh(d_out_ref_wy, t_wy * 4096 * 2), dtype=np.uint16).reshape(t_wy, 4096))
+    got_wy = bf16_u16_to_f32(np.frombuffer(cu.copy_dtoh(d_out_wy, t_wy * 4096 * 2), dtype=np.uint16).reshape(t_wy, 4096))
+    st_ref_wy = np.frombuffer(cu.copy_dtoh(d_rec_ref_wy + rec_stride, 32 * 128 * 128 * 4), dtype=np.float32)
+    st_got_wy = np.frombuffer(cu.copy_dtoh(d_rec_wy + rec_stride, 32 * 128 * 128 * 4), dtype=np.float32)
+    wy_rel_out = float(np.linalg.norm(got_wy - ref_wy) / (np.linalg.norm(ref_wy) + 1e-12))
+    wy_rel_st = float(np.linalg.norm(st_got_wy - st_ref_wy) / (np.linalg.norm(st_ref_wy) + 1e-12))
+    wy_max_out = float(np.max(np.abs(got_wy - ref_wy)))
+    assert wy_rel_out < 7e-3 and wy_rel_st < 5e-3, (
+        f"GDN WY chunk64 mismatch: rel_out={wy_rel_out:.3e} rel_st={wy_rel_st:.3e} max_out={wy_max_out:.3e}"
+    )
+
+    # Multi-chunk continuation (70 + 63 == 133) with non-zero initial FP32 state
+    cu.copy_htod(d_rec_wy, zeros_rec)
+    wy_parts = []
+    for s0, s1 in ((0, 70), (70, t_wy)):
+        cl = s1 - s0
+        cc = (cl + 63) // 64
+        cu.copy_htod(d_pos_wy, np.arange(s0, s1, dtype=np.int32).tobytes())
+        pack_p = struct.pack(
+            "<QQQQQQQQQQQQIIII",
+            d_qkv_wy + s0 * 8192 * 2, d_a_wy + s0 * 32 * 2, d_b_wy + s0 * 32 * 2,
+            d_alog, d_dt, d_pos_wy, d_slot, d_rec_wy, d_out_wy, d_wy_ws,
+            rec_stride, 0, 0, cl, 1, 0,
+        )
+        launch_pack(cu, "qwen4_gdn", "gdn_chunk64_wy_prep", (32, cc, 1), (256, 1, 1), pack_p)
+        launch_pack(cu, "qwen4_gdn", "gdn_chunk64_state_scan_f32", (32, 4, 1), (256, 1, 1), pack_p)
+        cu.launch(
+            "qwen4_gdn", "gdn_rmsnorm_gated", (cl, 32, 1), (32, 1, 1),
+            [ctypes.c_uint64(d_out_wy), ctypes.c_uint64(d_z_wy + s0 * 4096 * 2), ctypes.c_uint64(d_nw), ctypes.c_uint32(cl), ctypes.c_uint32(0)],
+        )
+        cu.synchronize()
+        wy_parts.append(bf16_u16_to_f32(np.frombuffer(cu.copy_dtoh(d_out_wy, cl * 4096 * 2), dtype=np.uint16).reshape(cl, 4096)))
+    wy_cont = np.concatenate(wy_parts, axis=0)
+    wy_cont_rel = float(np.linalg.norm(wy_cont - ref_wy) / (np.linalg.norm(ref_wy) + 1e-12))
+    assert wy_cont_rel < 7e-3, f"GDN WY chunk64 continuation drift: rel={wy_cont_rel:.3e}"
+
+    # Verify 2D uint4 `gdn_conv1d_silu_prefill` + `gdn_conv1d_commit_state` is 100% bit-exact with `gdn_conv1d_silu`!
+    d_conv_ref = cu.alloc(t_wy * 8192 * 2)
+    d_conv_pf = cu.alloc(t_wy * 8192 * 2)
+    cu.copy_htod(d_pos_wy, np.arange(t_wy, dtype=np.int32).tobytes())
+    cu.copy_htod(d_rec_ref_wy, zeros_rec)
+    cu.copy_htod(d_rec_wy, zeros_rec)
+    c_pack_ref = struct.pack(
+        "<QQQQQQQQQQQQIIII", d_qkv_wy, d_cw, d_pos_wy, d_slot, d_rec_ref_wy, d_conv_ref, 0, 0, 0, 0, rec_stride, 2097152, 0, t_wy, 1, 0
+    )
+    c_pack_pf = struct.pack(
+        "<QQQQQQQQQQQQIIII", d_qkv_wy, d_cw, d_pos_wy, d_slot, d_rec_wy, d_conv_pf, 0, 0, 0, 0, rec_stride, 2097152, 0, t_wy, 1, 0
+    )
+    launch_pack(cu, "qwen4_gdn", "gdn_conv1d_silu", (128, 1, 1), (64, 1, 1), c_pack_ref)
+    launch_pack(cu, "qwen4_gdn", "gdn_conv1d_silu_prefill", (16, wy_chunks, 1), (64, 1, 1), c_pack_pf)
+    launch_pack(cu, "qwen4_gdn", "gdn_conv1d_commit_state", (16, 1, 1), (64, 1, 1), c_pack_pf)
+    cu.synchronize()
+    assert cu.copy_dtoh(d_conv_pf, t_wy * 8192 * 2) == cu.copy_dtoh(d_conv_ref, t_wy * 8192 * 2), "conv1d_prefill out mismatch!"
+    assert cu.copy_dtoh(d_rec_wy + rec_stride + 2097152, 3 * 8192 * 2) == cu.copy_dtoh(d_rec_ref_wy + rec_stride + 2097152, 3 * 8192 * 2), "conv1d_prefill state mismatch!"
+    print(
+        f"L0 GPU qwen4_gdn (conv1d + FP32/vsplit + WY-chunk64 + rmsnorm_gated): PASS "
+        f"(vsplit_err={err_vsplit:.2e}, wy_rel_out={wy_rel_out:.2e}, wy_rel_st={wy_rel_st:.2e}, wy_cont={wy_cont_rel:.2e})"
+    )
 
 
 def test_gpu_qsa_ops(cu: CudaDriver, rng: np.random.Generator) -> None:
@@ -2107,7 +2221,7 @@ def test_gpu_q8b128_derive_and_gemm_ops(cu: CudaDriver, rng: np.random.Generator
         )
         cu.synchronize()
         got_i8 = np.frombuffer(cu.copy_dtoh(d_q8, w_f32.size), dtype=np.int8).reshape(n_rows, num_g, 128)
-        got_sc = np.frombuffer(cu.copy_dtoh(d_sc, n_rows * num_g * 4), dtype=np.float32).reshape(n_rows, num_g)
+        got_sc = np.frombuffer(cu.copy_dtoh(d_sc, n_rows * num_g * 4), dtype=np.float32).reshape(num_g, n_rows).T
         rec = (got_i8.astype(np.float32) * got_sc[:, :, None]).reshape(n_rows, k_dim)
         assert np.all(got_sc[0] == 0.0) and np.all(rec[0] == 0.0)
         cos = float(np.dot(w_f32[1:].ravel(), rec[1:].ravel()) / (np.linalg.norm(w_f32[1:]) * np.linalg.norm(rec[1:]) + 1e-12))
@@ -2127,7 +2241,7 @@ def test_gpu_q8b128_derive_and_gemm_ops(cu: CudaDriver, rng: np.random.Generator
         )
         cu.synchronize()
         w_i8 = np.frombuffer(cu.copy_dtoh(d_wq8, w_bf.size), dtype=np.int8).reshape(n_g, num_g, 128)
-        w_sc = np.frombuffer(cu.copy_dtoh(d_wsc, n_g * num_g * 4), dtype=np.float32).reshape(n_g, num_g)
+        w_sc = np.frombuffer(cu.copy_dtoh(d_wsc, n_g * num_g * 4), dtype=np.float32).reshape(num_g, n_g).T
         w_deq = (w_i8.astype(np.float64) * w_sc[:, :, None].astype(np.float64)).reshape(n_g, k_g)
         for m_tok in (1, 7, 8):
             x_m = round_bf16(rng.normal(0.0, 0.5, size=(m_tok, k_g)).astype(np.float32))
@@ -2176,7 +2290,7 @@ def test_gpu_q8b128_derive_and_gemm_ops(cu: CudaDriver, rng: np.random.Generator
     )
     cu.synchronize()
     wop_i8 = np.frombuffer(cu.copy_dtoh(d_wop_q8, w_op.size), dtype=np.int8).reshape(HIDDEN, 32, 128)
-    wop_sc = np.frombuffer(cu.copy_dtoh(d_wop_sc, HIDDEN * 32 * 4), dtype=np.float32).reshape(HIDDEN, 32)
+    wop_sc = np.frombuffer(cu.copy_dtoh(d_wop_sc, HIDDEN * 32 * 4), dtype=np.float32).reshape(32, HIDDEN).T
     wop_deq = (wop_i8.astype(np.float64) * wop_sc[:, :, None].astype(np.float64)).reshape(HIDDEN, 4096)
     proj_bf = round_bf16((x_op.astype(np.float64) @ wop_deq.T).astype(np.float32))
     hs_ref = round_bf16((hs_in + inj[:, :, None] * proj_bf[:, None, :]).astype(np.float32))
@@ -2184,8 +2298,8 @@ def test_gpu_q8b128_derive_and_gemm_ops(cu: CudaDriver, rng: np.random.Generator
     max_op_err = float(np.max(np.abs(hs_got - hs_ref)))
     assert max_op_err < 2e-2, f"out_proj_hc_combine_q8b128 err={max_op_err}"
 
-    # 4. quant_bf16_to_q8b128 + gemm_q8b128_prefill_mma (INT8 Tensor Core m16n8k32) + bit-exact chunk invariance!
-    m_full, n_pf, k_pf = 133, 192, 2048
+    # 4. quant_bf16_to_q8b128 + gemm_q8b128_prefill_mma (64x64) & gemm_q8b128_prefill_mma_128x128 (3-stage!) + bit-exact parity!
+    m_full, n_pf, k_pf = 269, 320, 2048
     num_g_pf = k_pf // 128
     x_pf = round_bf16(rng.normal(0.0, 0.45, size=(m_full, k_pf)).astype(np.float32))
     w_pf = round_bf16(rng.normal(0.0, 0.25, size=(n_pf, k_pf)).astype(np.float32))
@@ -2196,6 +2310,7 @@ def test_gpu_q8b128_derive_and_gemm_ops(cu: CudaDriver, rng: np.random.Generator
     d_wq8 = cu.alloc(w_pf.size)
     d_wsc = cu.alloc(n_pf * num_g_pf * 4)
     d_cpf = cu.alloc(m_full * n_pf * 2)
+    d_cpf128 = cu.alloc(m_full * n_pf * 2)
     cu.copy_htod(d_xpf, f32_to_bf16_u16(x_pf).tobytes())
     cu.copy_htod(d_wpf, f32_to_bf16_u16(w_pf).tobytes())
     cu.launch(
@@ -2210,24 +2325,31 @@ def test_gpu_q8b128_derive_and_gemm_ops(cu: CudaDriver, rng: np.random.Generator
         "qwen4_core", "gemm_q8b128_prefill_mma", ((n_pf + 63) // 64, (m_full + 63) // 64, 1), (128, 1, 1),
         [ctypes.c_uint64(d_xq8), ctypes.c_uint64(d_xsc), ctypes.c_uint64(d_wq8), ctypes.c_uint64(d_wsc), ctypes.c_uint64(d_cpf), ctypes.c_uint32(m_full), ctypes.c_uint32(n_pf), ctypes.c_uint32(k_pf)],
     )
+    cu.launch(
+        "qwen4_core", "gemm_q8b128_prefill_mma_128x128", ((n_pf + 127) // 128, (m_full + 127) // 128, 1), (256, 1, 1),
+        [ctypes.c_uint64(d_xq8), ctypes.c_uint64(d_xsc), ctypes.c_uint64(d_wq8), ctypes.c_uint64(d_wsc), ctypes.c_uint64(d_cpf128), ctypes.c_uint32(m_full), ctypes.c_uint32(n_pf), ctypes.c_uint32(k_pf)],
+    )
     cu.synchronize()
     got_full_u16 = np.frombuffer(cu.copy_dtoh(d_cpf, m_full * n_pf * 2), dtype=np.uint16).reshape(m_full, n_pf).copy()
+    got_128_u16 = np.frombuffer(cu.copy_dtoh(d_cpf128, m_full * n_pf * 2), dtype=np.uint16).reshape(m_full, n_pf).copy()
+    assert np.array_equal(got_128_u16, got_full_u16), "128x128 vs 64x64 INT8 MMA mismatch!"
     got_full = bf16_u16_to_f32(got_full_u16)
     xq_i8 = np.frombuffer(cu.copy_dtoh(d_xq8, x_pf.size), dtype=np.int8).reshape(m_full, num_g_pf, 128)
-    xq_sc = np.frombuffer(cu.copy_dtoh(d_xsc, m_full * num_g_pf * 4), dtype=np.float32).reshape(m_full, num_g_pf)
+    xq_sc = np.frombuffer(cu.copy_dtoh(d_xsc, m_full * num_g_pf * 4), dtype=np.float32).reshape(num_g_pf, m_full).T
     wq_i8 = np.frombuffer(cu.copy_dtoh(d_wq8, w_pf.size), dtype=np.int8).reshape(n_pf, num_g_pf, 128)
-    wq_sc = np.frombuffer(cu.copy_dtoh(d_wsc, n_pf * num_g_pf * 4), dtype=np.float32).reshape(n_pf, num_g_pf)
+    wq_sc = np.frombuffer(cu.copy_dtoh(d_wsc, n_pf * num_g_pf * 4), dtype=np.float32).reshape(num_g_pf, n_pf).T
     ref_mma = np.zeros((m_full, n_pf), dtype=np.float64)
     for g in range(num_g_pf):
         ref_mma += (xq_i8[:, g, :].astype(np.float64) @ wq_i8[:, g, :].astype(np.float64).T) * (xq_sc[:, g : g + 1].astype(np.float64) * wq_sc[:, g : g + 1].T.astype(np.float64))
     ref_bf = round_bf16(ref_mma.astype(np.float32))
     mma_err = float(np.max(np.abs(got_full - ref_bf)))
-    assert mma_err == 0.0 or mma_err < 2e-2, f"gemm_q8b128_prefill_mma err={mma_err}"
+    mma_rel = float(np.linalg.norm(got_full - ref_bf) / (np.linalg.norm(ref_bf) + 1e-12))
+    assert mma_rel < 1e-4 and mma_err < 0.1, f"gemm_q8b128_prefill_mma err={mma_err} rel={mma_rel}"
     ref_fp64 = (x_pf.astype(np.float64) @ w_pf.astype(np.float64).T).astype(np.float32)
     mma_cos = float(np.dot(got_full.ravel(), ref_fp64.ravel()) / (np.linalg.norm(got_full) * np.linalg.norm(ref_fp64) + 1e-12))
     assert mma_cos > 0.9999, f"gemm_q8b128_prefill_mma vs FP64 low cos={mma_cos}"
 
-    # Bit-exact chunk invariance across M=17 + M=116 vs M=133!
+    # Bit-exact chunk invariance across M=17 vs M=269 on 128x128!
     m_c1 = 17
     d_c1 = cu.alloc(m_c1 * n_pf * 2)
     cu.launch(
@@ -2235,13 +2357,13 @@ def test_gpu_q8b128_derive_and_gemm_ops(cu: CudaDriver, rng: np.random.Generator
         [ctypes.c_uint64(d_xpf), ctypes.c_uint64(d_xq8), ctypes.c_uint64(d_xsc), ctypes.c_uint32(m_c1), ctypes.c_uint32(k_pf)],
     )
     cu.launch(
-        "qwen4_core", "gemm_q8b128_prefill_mma", ((n_pf + 63) // 64, (m_c1 + 63) // 64, 1), (128, 1, 1),
+        "qwen4_core", "gemm_q8b128_prefill_mma_128x128", ((n_pf + 127) // 128, (m_c1 + 127) // 128, 1), (256, 1, 1),
         [ctypes.c_uint64(d_xq8), ctypes.c_uint64(d_xsc), ctypes.c_uint64(d_wq8), ctypes.c_uint64(d_wsc), ctypes.c_uint64(d_c1), ctypes.c_uint32(m_c1), ctypes.c_uint32(n_pf), ctypes.c_uint32(k_pf)],
     )
     cu.synchronize()
     got_c1_u16 = np.frombuffer(cu.copy_dtoh(d_c1, m_c1 * n_pf * 2), dtype=np.uint16).reshape(m_c1, n_pf)
-    assert np.array_equal(got_c1_u16, got_full_u16[:m_c1]), "gemm_q8b128_prefill_mma chunk invariance drift!"
-    print(f"L0 GPU Q8_0 b128 derive/quant/W8A16 GEMM/out_proj_hc/INT8 MMA: PASS (mma_err={mma_err:.3e}, cos={mma_cos:.6f}, chunk=bit-exact)")
+    assert np.array_equal(got_c1_u16, got_128_u16[:m_c1]), "gemm_q8b128_prefill_mma_128x128 chunk invariance drift!"
+    print(f"L0 GPU Q8_0 b128 derive/quant/W8A16 GEMM/out_proj_hc/INT8 MMA 64&128: PASS (mma_err={mma_err:.3e}, cos={mma_cos:.6f}, 128==64==chunk bit-exact)")
 
 
 def test_all_gpu_cubins(kernels_dir: Path | None = None, gpu: int = 0) -> None:
