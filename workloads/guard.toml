@@ -1,31 +1,34 @@
-# Guard `kern-edge bench` workload covering secondary shapes and long context buckets.
+# Guard `kern-edge bench` workload protecting boundary shapes (compatible with both `default` and `spec_decode`):
+#   - Short single-chunk prefill (`256`) to catch launch-overhead regressions on short turns.
+#   - Short dense-QSA decode (`1K`, below 2,048-token sparse threshold) to protect the dense attention path.
+#   - Full 40K ceiling decode (`40,960`) to guard maximum resident context indexing and KV paging.
 
 [[scenarios]]
-name = "guard_prefill_16"
+name = "guard_prefill_256"
 phase = "prefill"
-rows = 16
+rows = 256
 seqs = 1
-context = 16
+context = 256
 weight = 1.0
 warmup = 1
-iters = 5
+iters = 4
 
 [[scenarios]]
-name = "guard_decode_short"
+name = "guard_decode_ctx1k"
 phase = "decode"
 rows = 1
 seqs = 1
-context = 256
+context = 1024
 weight = 2.0
 warmup = 2
 iters = 10
 
 [[scenarios]]
-name = "guard_decode_ctx8k"
+name = "guard_decode_ctx40k"
 phase = "decode"
 rows = 1
 seqs = 1
-context = 8192
-weight = 2.0
+context = 40960
+weight = 3.0
 warmup = 2
 iters = 10

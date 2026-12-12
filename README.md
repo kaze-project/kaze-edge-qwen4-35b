@@ -65,6 +65,6 @@ flock /tmp/kern-edge-gpu0.lock kern-edge bench --workload workloads/serve.toml
 - `kernels/cuda/` — `qwen4_core.cu`, `qwen4_gdn.cu`, `qwen4_qsa.cu`, `qwen4_moe.cu`, `qwen4_dflash2.cu`.
 - `kernels/cpu/` — `qwen4_moe_common.h`, `qwen4_moe_cpu.c` (96-byte `KernCpuCtx`, single-copy NVFP4 weights from `host_pinned`, AVX-512/AVX2/scalar deterministic reductions).
 - `scripts/` — `build.py`, `gen.py`, `check.py`, `pack.py`, `emit_op_specs.py`.
-- `workloads/` — `serve.toml`, `guard.toml`, `spec_decode.toml`.
+- `workloads/` — `serve.toml` (primary long-context `spec_decode` objective) and `guard.toml` (boundary regression guard).
 - `tests/` — `unit/` (L0), `invariants/` (L1), `e2e/` (L2 GSM8K & server evaluation).
 - `results/` — Compact benchmark, roofline, and GSM8K evaluation summaries.

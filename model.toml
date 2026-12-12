@@ -34,7 +34,7 @@ kv_mode = "paged"
 max_seqs = 1
 max_tokens = 256
 max_context = 40960
-workload = "workloads/serve.toml"
+workload = "workloads/guard.toml"
 guard = "workloads/guard.toml"
 
 [profiles.block0]
@@ -58,7 +58,7 @@ kv_mode = "paged"
 max_seqs = 1
 max_tokens = 256
 max_context = 40960
-workload = "workloads/serve.toml"
+workload = "workloads/guard.toml"
 guard = "workloads/guard.toml"
 
 [profiles.dma]
@@ -70,7 +70,7 @@ kv_mode = "paged"
 max_seqs = 1
 max_tokens = 256
 max_context = 40960
-workload = "workloads/serve.toml"
+workload = "workloads/guard.toml"
 guard = "workloads/guard.toml"
 
 [profiles.spec_decode]

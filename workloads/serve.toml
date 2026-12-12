@@ -1,42 +1,55 @@
-# Primary `kern-edge bench` workload profile for Qwen4-35B-A3B-NVFP4.
+# Primary edge serving `kern-edge bench` workload for Qwen4-35B-A3B-NVFP4 + DFlash2 (`block_size = 8`).
+# Single-user small-batch (`seqs = 1`) long-context profile (1M native model, 40K baseline VRAM cap):
+#   - Prefill (25% weight): 1K medium turn + 4K multi-file/RAG prompt (crosses 2,048-tok QSA sparse threshold).
+#   - Speculative decode (75% weight): 4K active turn (20%) + 16K agent session (30%) + 32K long-context (25%).
 # Schema strictly matches `crates/kern-edge-cli/src/cmd_bench.rs` (`[[scenarios]]`).
 
 [[scenarios]]
-name = "prefill_64"
+name = "prefill_1k"
 phase = "prefill"
-rows = 64
-seqs = 1
-context = 64
-weight = 1.0
-warmup = 1
-iters = 5
-
-[[scenarios]]
-name = "prefill_256"
-phase = "prefill"
-rows = 256
-seqs = 1
-context = 256
-weight = 1.5
-warmup = 1
-iters = 5
-
-[[scenarios]]
-name = "decode_ctx1k"
-phase = "decode"
-rows = 1
+rows = 1024
 seqs = 1
 context = 1024
-weight = 4.0
-warmup = 3
-iters = 20
+weight = 1.0
+warmup = 1
+iters = 3
 
 [[scenarios]]
-name = "decode_ctx4k"
-phase = "decode"
-rows = 1
+name = "prefill_4k"
+phase = "prefill"
+rows = 4096
 seqs = 1
 context = 4096
+weight = 1.5
+warmup = 1
+iters = 2
+
+[[scenarios]]
+name = "spec_ctx4k"
+phase = "spec_decode"
+rows = 8
+seqs = 1
+context = 4096
+weight = 2.0
+warmup = 3
+iters = 15
+
+[[scenarios]]
+name = "spec_ctx16k"
+phase = "spec_decode"
+rows = 8
+seqs = 1
+context = 16384
 weight = 3.0
 warmup = 3
-iters = 20
+iters = 15
+
+[[scenarios]]
+name = "spec_ctx32k"
+phase = "spec_decode"
+rows = 8
+seqs = 1
+context = 32768
+weight = 2.5
+warmup = 3
+iters = 15
