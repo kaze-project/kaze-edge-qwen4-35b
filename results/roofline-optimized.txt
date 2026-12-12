@@ -1,0 +1,19 @@
+System Profile: NVIDIA GeForce RTX 4090 (sm_89, Gen4x16) · CPU=avx512_vnni (6 local cores, 4 NUMA)
+  Ceilings (GB/s): VRAM [R=905.88 / RW50=878.59 / W=957.68 GB/s] · DRAM_eff=27.3 · PCIe_solo=25.3 · PCIe_ov=25.3 · CPU_ov=22.7 · NVMe_rd=4.5 · frac_q16*=34543
+
+== Level 1: Four-Engine System Roofline (Per Scenario) ==
+---------------------------------------------------------------------------------------------------------------
+scenario                wall  T_gpu T_pcie  T_cpu T_dram T_nvme  floor   %SOL  recov bubble        dom  verdict
+---------------------------------------------------------------------------------------------------------------
+prefill_1k            219.28  42.81  19.98  18.60  37.12  14.91  42.81  19.5% 176.47   0.11        GPU  GPU-BOUND:HIGH-HEADROOM
+prefill_4k            894.41 145.01  79.91  74.37 148.43  59.65 148.43  16.6% 745.98 524.19       SYNC  SYNC-BUBBLE
+spec_ctx4k             12.66   9.93   0.16   0.15   0.30   0.12   9.93  78.4%   2.73   0.05        GPU  GPU-BOUND:MARGINAL
+spec_ctx16k            12.73   9.94   0.16   0.15   0.30   0.12   9.94  78.0%   2.80   0.05        GPU  GPU-BOUND:MARGINAL
+spec_ctx32k            12.60   9.95   0.16   0.15   0.30   0.12   9.95  79.0%   2.65   0.04        GPU  GPU-BOUND:MARGINAL
+
+Actionable Handoffs:
+  - prefill_4k (SYNC-BUBBLE, recov=745.98 ms, SOL=16.6%): nsys_summary.py: eliminate CUDA Graph / MemOp _v2 doorbell stalls, cross-engine serialization, or host reset/staging gaps
+  - prefill_1k (GPU-BOUND:HIGH-HEADROOM, recov=176.47 ms, SOL=19.5%): Level-2 op roofline + static_audit.py --ptxas-log --cubin -> ncu_summary.py -> ncu-report-skill + KernelWiki (Tier B GPU kernels)
+  - spec_ctx16k (GPU-BOUND:MARGINAL, recov=2.80 ms, SOL=78.0%): Low-priority GPU tuning: pursue kernel fusion, algorithmic reduction, or overlap via ncu-report-skill + KernelWiki
+  - spec_ctx32k (GPU-BOUND:MARGINAL, recov=2.65 ms, SOL=79.0%): Low-priority GPU tuning: pursue kernel fusion, algorithmic reduction, or overlap via ncu-report-skill + KernelWiki
+  - spec_ctx4k (GPU-BOUND:MARGINAL, recov=2.73 ms, SOL=78.4%): Low-priority GPU tuning: pursue kernel fusion, algorithmic reduction, or overlap via ncu-report-skill + KernelWiki
