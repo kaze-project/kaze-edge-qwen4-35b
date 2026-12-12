@@ -462,4 +462,318 @@ __global__ void __launch_bounds__(512, 1) gdn_recurrence_f32(GdnRecurrenceArgs a
     }
 }
 
+// 4-way V-split exact-FP32 Gated DeltaNet recurrence across all 128 SMs!
+// Grid: (32, 4, 1) (128 CTAs = 100% of RTX 4090 SMs), Block: (256, 1, 1) -> 8 warps/CTA (2 warps/scheduler),
+// 4 V-cols/warp x 8 K-slices/V-col (`st[16]`/thread, 0-conflict LDS.128, 3-step butterfly SHFL, 128B coalesced
+// SSM state load/store, bit-exact chunk invariance across all chunk sizes).
+// Writes BF16 `core_attn_out[t, hv, v]` into `a.out_buf`; followed by `gdn_rmsnorm_gated` in-place.
+__global__ void __launch_bounds__(256, 1) gdn_recurrence_vsplit_f32(GdnRecurrenceArgs a) {
+    uint32_t hv = blockIdx.x;
+    uint32_t v_blk = blockIdx.y;
+    if (hv >= kGdnVHeads || v_blk >= 4u) {
+        return;
+    }
+    uint32_t hk = hv >> 1u; // 16 K/Q heads -> 32 V heads (repeat_interleave 2)
+    uint32_t v_base = v_blk * 32u;
+    uint32_t tid = threadIdx.x;
+    uint32_t warp = tid >> 5u;            // 0..7
+    uint32_t lane = tid & 31u;            // 0..31
+    uint32_t v_local = lane & 3u;         // 0..3 (4 consecutive lanes share k_slice -> 100% LDS.128 broadcast!)
+    uint32_t k_slice = lane >> 2u;        // 0..7
+    uint32_t k_base = k_slice * 16u;      // 0, 16, ..., 112
+    uint32_t v_loc = warp * 4u + v_local; // 0..31
+
+    // Union 128B-coalesced state staging (`16.9 KiB`) with 0-conflict Q/K batch storage (`20.5 KiB`).
+    __shared__ alignas(16) union {
+        struct {
+            float q[kGdnRecBatch][8][20];
+            float k[kGdnRecBatch][8][20];
+        } qk;
+        float st_stage[kGdnHeadDim][33];
+    } s_u;
+    __shared__ float s_v[kGdnRecBatch][32];
+    __shared__ __nv_bfloat16 s_out[kGdnRecBatch][32];
+    __shared__ float s_decay[kGdnRecBatch];
+    __shared__ float s_beta[kGdnRecBatch];
+
+    float neg_exp_a_log = -expf(__bfloat162float(a.a_log[hv]));
+    float dt_b = __bfloat162float(a.dt_bias[hv]);
+
+    int32_t sl = a.slot[0];
+    int32_t pos0 = a.position[0];
+    float* state_head =
+        (sl > 0)
+            ? (reinterpret_cast<float*>(a.rec_state + static_cast<uint64_t>(sl) * a.rec_slot_stride + a.off_gdn_ssm) +
+               static_cast<uint64_t>(a.gdn_layer_idx) * kGdnStateFloatsPerLayer +
+               static_cast<uint64_t>(hv) * (kGdnHeadDim * kGdnHeadDim))
+            : nullptr;
+
+    // 100% 128B full-cacheline coalesced state load S[0..127, v_base..v_base+31] into `st[16]`.
+    float st[16];
+    if (state_head != nullptr && pos0 > 0) {
+        uint32_t k_row0 = warp * 16u;
+        const float* src_row = state_head + static_cast<uint64_t>(k_row0) * kGdnHeadDim + v_base + lane;
+#pragma unroll
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            s_u.st_stage[k_row0 + i][lane] = src_row[i * kGdnHeadDim];
+        }
+        __syncthreads();
+#pragma unroll
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            st[i] = s_u.st_stage[k_base + i][v_loc];
+        }
+        __syncthreads();
+    } else {
+#pragma unroll
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            st[i] = 0.0f;
+        }
+    }
+
+    constexpr float kInvSqrtD = 0.08838834764831845f; // 1 / sqrt(128)
+    uint32_t ks_lo = lane >> 4u;                      // 0..1
+    uint32_t k_off = lane & 15u;                      // 0..15
+
+    for (uint32_t t0 = 0u; t0 < a.tokens; t0 += kGdnRecBatch) {
+        uint32_t bn = a.tokens - t0;
+        if (bn > kGdnRecBatch) {
+            bn = kGdnRecBatch;
+        }
+
+        // Phase 1: Parallel load + L2-norm of Q, K, V, decay, beta across all 8 warps.
+        if (bn <= 4u) {
+            if (warp < bn) {
+                uint32_t tok = warp;
+                uint32_t t = t0 + tok;
+                const __nv_bfloat16* row_q = a.qkv_conv + static_cast<uint64_t>(t) * kGdnConvDim + hk * kGdnHeadDim;
+                float q0 = __bfloat162float(row_q[0u + lane]);
+                float q1 = __bfloat162float(row_q[32u + lane]);
+                float q2 = __bfloat162float(row_q[64u + lane]);
+                float q3 = __bfloat162float(row_q[96u + lane]);
+                float sq0 = warp_reduce_sum(q0 * q0);
+                float sq1 = warp_reduce_sum(q1 * q1);
+                float sq2 = warp_reduce_sum(q2 * q2);
+                float sq3 = warp_reduce_sum(q3 * q3);
+                float q_norm_sq = __shfl_sync(0xFFFFFFFFu, ((sq0 + sq1) + sq2) + sq3, 0);
+                float inv_q = rsqrtf(q_norm_sq + 1e-6f);
+                s_u.qk.q[tok][0u + ks_lo][k_off] = (q0 * inv_q) * kInvSqrtD;
+                s_u.qk.q[tok][2u + ks_lo][k_off] = (q1 * inv_q) * kInvSqrtD;
+                s_u.qk.q[tok][4u + ks_lo][k_off] = (q2 * inv_q) * kInvSqrtD;
+                s_u.qk.q[tok][6u + ks_lo][k_off] = (q3 * inv_q) * kInvSqrtD;
+                if (lane == 0u) {
+                    float a_val = __bfloat162float(a.a_in[static_cast<uint64_t>(t) * kGdnVHeads + hv]);
+                    float b_val = __bfloat162float(a.b_in[static_cast<uint64_t>(t) * kGdnVHeads + hv]);
+                    float g = neg_exp_a_log * softplus_dev(a_val + dt_b);
+                    s_decay[tok] = expf(g);
+                    s_beta[tok] = sigmoid_dev(b_val);
+                }
+            } else if (warp >= 4u && (warp - 4u) < bn) {
+                uint32_t tok = warp - 4u;
+                uint32_t t = t0 + tok;
+                const __nv_bfloat16* row = a.qkv_conv + static_cast<uint64_t>(t) * kGdnConvDim;
+                const __nv_bfloat16* row_k = row + 2048u + hk * kGdnHeadDim;
+                const __nv_bfloat16* row_v = row + 4096u + hv * kGdnHeadDim + v_base;
+                float k0 = __bfloat162float(row_k[0u + lane]);
+                float k1 = __bfloat162float(row_k[32u + lane]);
+                float k2 = __bfloat162float(row_k[64u + lane]);
+                float k3 = __bfloat162float(row_k[96u + lane]);
+                float vv = __bfloat162float(row_v[lane]);
+                float sk0 = warp_reduce_sum(k0 * k0);
+                float sk1 = warp_reduce_sum(k1 * k1);
+                float sk2 = warp_reduce_sum(k2 * k2);
+                float sk3 = warp_reduce_sum(k3 * k3);
+                float k_norm_sq = __shfl_sync(0xFFFFFFFFu, ((sk0 + sk1) + sk2) + sk3, 0);
+                float inv_k = rsqrtf(k_norm_sq + 1e-6f);
+                s_u.qk.k[tok][0u + ks_lo][k_off] = k0 * inv_k;
+                s_u.qk.k[tok][2u + ks_lo][k_off] = k1 * inv_k;
+                s_u.qk.k[tok][4u + ks_lo][k_off] = k2 * inv_k;
+                s_u.qk.k[tok][6u + ks_lo][k_off] = k3 * inv_k;
+                s_v[tok][lane] = vv;
+            }
+        } else {
+            for (uint32_t tok = warp; tok < bn; tok += 8u) {
+                uint32_t t = t0 + tok;
+                const __nv_bfloat16* row = a.qkv_conv + static_cast<uint64_t>(t) * kGdnConvDim;
+                const __nv_bfloat16* row_q = row + hk * kGdnHeadDim;
+                const __nv_bfloat16* row_k = row + 2048u + hk * kGdnHeadDim;
+                const __nv_bfloat16* row_v = row + 4096u + hv * kGdnHeadDim + v_base;
+                float q0 = __bfloat162float(row_q[0u + lane]);
+                float q1 = __bfloat162float(row_q[32u + lane]);
+                float q2 = __bfloat162float(row_q[64u + lane]);
+                float q3 = __bfloat162float(row_q[96u + lane]);
+                float k0 = __bfloat162float(row_k[0u + lane]);
+                float k1 = __bfloat162float(row_k[32u + lane]);
+                float k2 = __bfloat162float(row_k[64u + lane]);
+                float k3 = __bfloat162float(row_k[96u + lane]);
+                float vv = __bfloat162float(row_v[lane]);
+                float sq0 = warp_reduce_sum(q0 * q0);
+                float sq1 = warp_reduce_sum(q1 * q1);
+                float sq2 = warp_reduce_sum(q2 * q2);
+                float sq3 = warp_reduce_sum(q3 * q3);
+                float sk0 = warp_reduce_sum(k0 * k0);
+                float sk1 = warp_reduce_sum(k1 * k1);
+                float sk2 = warp_reduce_sum(k2 * k2);
+                float sk3 = warp_reduce_sum(k3 * k3);
+                float q_norm_sq = __shfl_sync(0xFFFFFFFFu, ((sq0 + sq1) + sq2) + sq3, 0);
+                float k_norm_sq = __shfl_sync(0xFFFFFFFFu, ((sk0 + sk1) + sk2) + sk3, 0);
+                float inv_q = rsqrtf(q_norm_sq + 1e-6f);
+                float inv_k = rsqrtf(k_norm_sq + 1e-6f);
+                s_u.qk.q[tok][0u + ks_lo][k_off] = (q0 * inv_q) * kInvSqrtD;
+                s_u.qk.q[tok][2u + ks_lo][k_off] = (q1 * inv_q) * kInvSqrtD;
+                s_u.qk.q[tok][4u + ks_lo][k_off] = (q2 * inv_q) * kInvSqrtD;
+                s_u.qk.q[tok][6u + ks_lo][k_off] = (q3 * inv_q) * kInvSqrtD;
+                s_u.qk.k[tok][0u + ks_lo][k_off] = k0 * inv_k;
+                s_u.qk.k[tok][2u + ks_lo][k_off] = k1 * inv_k;
+                s_u.qk.k[tok][4u + ks_lo][k_off] = k2 * inv_k;
+                s_u.qk.k[tok][6u + ks_lo][k_off] = k3 * inv_k;
+                s_v[tok][lane] = vv;
+                if (lane == 0u) {
+                    float a_val = __bfloat162float(a.a_in[static_cast<uint64_t>(t) * kGdnVHeads + hv]);
+                    float b_val = __bfloat162float(a.b_in[static_cast<uint64_t>(t) * kGdnVHeads + hv]);
+                    float g = neg_exp_a_log * softplus_dev(a_val + dt_b);
+                    s_decay[tok] = expf(g);
+                    s_beta[tok] = sigmoid_dev(b_val);
+                }
+            }
+        }
+        __syncthreads();
+
+        // Phase 2: Sequential exact-FP32 recurrence across `bn` tokens (0 barriers, 4-acc FMA ILP, 3-step SHFL).
+        for (uint32_t tok = 0u; tok < bn; ++tok) {
+            float dec = s_decay[tok];
+            float beta = s_beta[tok];
+            const float4* k_vec = reinterpret_cast<const float4*>(&s_u.qk.k[tok][k_slice][0]);
+            const float4* q_vec = reinterpret_cast<const float4*>(&s_u.qk.q[tok][k_slice][0]);
+
+            float4 kv0 = k_vec[0];
+            float4 kv1 = k_vec[1];
+            float4 kv2 = k_vec[2];
+            float4 kv3 = k_vec[3];
+
+#pragma unroll
+            for (uint32_t i = 0u; i < 16u; ++i) {
+                st[i] *= dec;
+            }
+
+            float p0 = fmaf(st[0], kv0.x, st[1] * kv0.y) + fmaf(st[2], kv0.z, st[3] * kv0.w);
+            float p1 = fmaf(st[4], kv1.x, st[5] * kv1.y) + fmaf(st[6], kv1.z, st[7] * kv1.w);
+            float p2 = fmaf(st[8], kv2.x, st[9] * kv2.y) + fmaf(st[10], kv2.z, st[11] * kv2.w);
+            float p3 = fmaf(st[12], kv3.x, st[13] * kv3.y) + fmaf(st[14], kv3.z, st[15] * kv3.w);
+            float p_kv = (p0 + p1) + (p2 + p3);
+
+            // 3-step butterfly XOR across k_slice=0..7 (stride 4 lanes per k_slice -> offsets 4, 8, 16).
+            p_kv += __shfl_xor_sync(0xFFFFFFFFu, p_kv, 4);
+            p_kv += __shfl_xor_sync(0xFFFFFFFFu, p_kv, 8);
+            p_kv += __shfl_xor_sync(0xFFFFFFFFu, p_kv, 16);
+
+            float dv = (s_v[tok][v_loc] - p_kv) * beta;
+
+            float4 qv0 = q_vec[0];
+            float4 qv1 = q_vec[1];
+            float4 qv2 = q_vec[2];
+            float4 qv3 = q_vec[3];
+
+            st[0] = fmaf(kv0.x, dv, st[0]);
+            st[1] = fmaf(kv0.y, dv, st[1]);
+            st[2] = fmaf(kv0.z, dv, st[2]);
+            st[3] = fmaf(kv0.w, dv, st[3]);
+            st[4] = fmaf(kv1.x, dv, st[4]);
+            st[5] = fmaf(kv1.y, dv, st[5]);
+            st[6] = fmaf(kv1.z, dv, st[6]);
+            st[7] = fmaf(kv1.w, dv, st[7]);
+            st[8] = fmaf(kv2.x, dv, st[8]);
+            st[9] = fmaf(kv2.y, dv, st[9]);
+            st[10] = fmaf(kv2.z, dv, st[10]);
+            st[11] = fmaf(kv2.w, dv, st[11]);
+            st[12] = fmaf(kv3.x, dv, st[12]);
+            st[13] = fmaf(kv3.y, dv, st[13]);
+            st[14] = fmaf(kv3.z, dv, st[14]);
+            st[15] = fmaf(kv3.w, dv, st[15]);
+
+            float o0 = fmaf(st[0], qv0.x, st[1] * qv0.y) + fmaf(st[2], qv0.z, st[3] * qv0.w);
+            float o1 = fmaf(st[4], qv1.x, st[5] * qv1.y) + fmaf(st[6], qv1.z, st[7] * qv1.w);
+            float o2 = fmaf(st[8], qv2.x, st[9] * qv2.y) + fmaf(st[10], qv2.z, st[11] * qv2.w);
+            float o3 = fmaf(st[12], qv3.x, st[13] * qv3.y) + fmaf(st[14], qv3.z, st[15] * qv3.w);
+            float p_out = (o0 + o1) + (o2 + o3);
+
+            p_out += __shfl_down_sync(0xFFFFFFFFu, p_out, 16);
+            p_out += __shfl_down_sync(0xFFFFFFFFu, p_out, 8);
+            p_out += __shfl_down_sync(0xFFFFFFFFu, p_out, 4);
+            if (k_slice == 0u) {
+                s_out[tok][v_loc] = __float2bfloat16(p_out);
+            }
+        }
+        __syncthreads();
+
+        // Phase 3: Coalesced 64B-per-warp store of BF16 core_attn_out[t, hv, v_base..v_base+31].
+        for (uint32_t tok = warp; tok < bn; tok += 8u) {
+            uint64_t row_off = static_cast<uint64_t>(t0 + tok) * 4096u + hv * kGdnHeadDim + v_base;
+            a.out_buf[row_off + lane] = s_out[tok][lane];
+        }
+        if (t0 + kGdnRecBatch < a.tokens) {
+            __syncthreads();
+        }
+    }
+
+    if (state_head != nullptr && a.commit_state != 0u) {
+        __syncthreads();
+#pragma unroll
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            s_u.st_stage[k_base + i][v_loc] = st[i];
+        }
+        __syncthreads();
+        uint32_t k_row0 = warp * 16u;
+        float* dst_row = state_head + static_cast<uint64_t>(k_row0) * kGdnHeadDim + v_base + lane;
+#pragma unroll
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            dst_row[i * kGdnHeadDim] = s_u.st_stage[k_row0 + i][lane];
+        }
+    }
+}
+
+// In-place standard-`w` RMSNorm + `sigmoid(z)` gate on `gdn_out [tokens, 32, 128]`.
+// Grid: (tokens, 32, 1), Block: (32, 1, 1) -> 1 warp per (token, V-head), 0 SMEM, 0 barriers, bit-exact with Phase 3.
+__global__ void gdn_rmsnorm_gated(__nv_bfloat16* __restrict__ out_buf, const __nv_bfloat16* __restrict__ z_in,
+                                  const __nv_bfloat16* __restrict__ norm_w, uint32_t tokens) {
+    uint32_t t = blockIdx.x;
+    uint32_t hv = blockIdx.y;
+    uint32_t lane = threadIdx.x;
+    if (t >= tokens || hv >= kGdnVHeads) {
+        return;
+    }
+
+    uint64_t row_off = static_cast<uint64_t>(t) * 4096u + hv * kGdnHeadDim;
+    float o0 = __bfloat162float(out_buf[row_off + 0u + lane]);
+    float o1 = __bfloat162float(out_buf[row_off + 32u + lane]);
+    float o2 = __bfloat162float(out_buf[row_off + 64u + lane]);
+    float o3 = __bfloat162float(out_buf[row_off + 96u + lane]);
+
+    float r0 = warp_reduce_sum(o0 * o0);
+    float r1 = warp_reduce_sum(o1 * o1);
+    float r2 = warp_reduce_sum(o2 * o2);
+    float r3 = warp_reduce_sum(o3 * o3);
+    float sum_sq = __shfl_sync(0xFFFFFFFFu, ((r0 + r1) + r2) + r3, 0);
+    float inv_rms = rsqrtf(sum_sq * (1.0f / static_cast<float>(kGdnHeadDim)) + 1e-6f);
+
+    float w0 = __bfloat162float(norm_w[0u + lane]);
+    float w1 = __bfloat162float(norm_w[32u + lane]);
+    float w2 = __bfloat162float(norm_w[64u + lane]);
+    float w3 = __bfloat162float(norm_w[96u + lane]);
+
+    float z0 = __bfloat162float(z_in[row_off + 0u + lane]);
+    float z1 = __bfloat162float(z_in[row_off + 32u + lane]);
+    float z2 = __bfloat162float(z_in[row_off + 64u + lane]);
+    float z3 = __bfloat162float(z_in[row_off + 96u + lane]);
+
+    float n0 = __bfloat162float(__float2bfloat16(o0 * inv_rms));
+    float n1 = __bfloat162float(__float2bfloat16(o1 * inv_rms));
+    float n2 = __bfloat162float(__float2bfloat16(o2 * inv_rms));
+    float n3 = __bfloat162float(__float2bfloat16(o3 * inv_rms));
+
+    out_buf[row_off + 0u + lane] = __float2bfloat16((w0 * n0) * sigmoid_dev(z0));
+    out_buf[row_off + 32u + lane] = __float2bfloat16((w1 * n1) * sigmoid_dev(z1));
+    out_buf[row_off + 64u + lane] = __float2bfloat16((w2 * n2) * sigmoid_dev(z2));
+    out_buf[row_off + 96u + lane] = __float2bfloat16((w3 * n3) * sigmoid_dev(z3));
+}
+
 } // extern "C"

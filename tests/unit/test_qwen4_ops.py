@@ -606,7 +606,77 @@ def test_gpu_gdn_ops(cu: CudaDriver, rng: np.random.Generator) -> None:
     )
     cu.synchronize()
     assert all(b == 0 for b in cu.copy_dtoh(d_rec, 1024)), "GDN modified null slot 0!"
-    print(f"L0 GPU qwen4_gdn (conv1d + FP32 recurrence + sigmoid gate + chunk==seq): PASS (max_err={err_full:.2e})")
+
+    # Verify 4-way V-split `gdn_recurrence_vsplit_f32` + `gdn_rmsnorm_gated`:
+    # FP64 parity, chunk==seq invariance, legacy parity, and null-slot immutability!
+    cu.copy_htod(d_slot, struct.pack("<i", 1))
+    cu.copy_htod(d_qkv, f32_to_bf16_u16(qkv).tobytes())
+    cu.copy_htod(d_z, f32_to_bf16_u16(z_in).tobytes())
+    cu.copy_htod(d_a, f32_to_bf16_u16(a_in).tobytes())
+    cu.copy_htod(d_b, f32_to_bf16_u16(b_in).tobytes())
+    cu.copy_htod(d_pos, np.arange(t_len, dtype=np.int32).tobytes())
+    launch_pack(
+        cu, "qwen4_gdn", "gdn_conv1d_silu", (32, 1, 1), (256, 1, 1),
+        struct.pack("<QQQQQQQQIIII", d_qkv, d_cw, d_pos, d_slot, d_rec, d_qkv_c, rec_stride, 2097152, 0, t_len, 1, 0),
+    )
+    launch_pack(
+        cu, "qwen4_gdn", "gdn_recurrence_vsplit_f32", (32, 4, 1), (256, 1, 1),
+        struct.pack(
+            "<QQQQQQQQQQQQQIIIIQ",
+            d_qkv_c, d_z, d_a, d_b, d_alog, d_dt, d_nw, d_pos, d_slot, d_rec, d_out, rec_stride, 0, 0, t_len, 1, 0, 0,
+        ),
+    )
+    cu.launch(
+        "qwen4_gdn", "gdn_rmsnorm_gated", (t_len, 32, 1), (32, 1, 1),
+        [ctypes.c_uint64(d_out), ctypes.c_uint64(d_z), ctypes.c_uint64(d_nw), ctypes.c_uint32(t_len)],
+    )
+    cu.synchronize()
+    got_vsplit = bf16_u16_to_f32(np.frombuffer(cu.copy_dtoh(d_out, t_len * 4096 * 2), dtype=np.uint16).reshape(t_len, 32, 128))
+    err_vsplit = float(np.max(np.abs(got_vsplit - out_ref)))
+    assert err_vsplit < 2e-2, f"GDN vsplit mismatch vs FP64 ref: max_err={err_vsplit}"
+
+    # Verify vsplit 3+3 chunk == 6-token full run (bit-exact!)
+    vsplit_chunks = []
+    for s0, s1 in ((0, 3), (3, t_len)):
+        cl = s1 - s0
+        cu.copy_htod(d_qkv, f32_to_bf16_u16(qkv[s0:s1]).tobytes())
+        cu.copy_htod(d_z, f32_to_bf16_u16(z_in[s0:s1]).tobytes())
+        cu.copy_htod(d_a, f32_to_bf16_u16(a_in[s0:s1]).tobytes())
+        cu.copy_htod(d_b, f32_to_bf16_u16(b_in[s0:s1]).tobytes())
+        cu.copy_htod(d_pos, np.arange(s0, s1, dtype=np.int32).tobytes())
+        launch_pack(
+            cu, "qwen4_gdn", "gdn_conv1d_silu", (32, 1, 1), (256, 1, 1),
+            struct.pack("<QQQQQQQQIIII", d_qkv, d_cw, d_pos, d_slot, d_rec, d_qkv_c, rec_stride, 2097152, 0, cl, 1, 0),
+        )
+        launch_pack(
+            cu, "qwen4_gdn", "gdn_recurrence_vsplit_f32", (32, 4, 1), (256, 1, 1),
+            struct.pack(
+                "<QQQQQQQQQQQQQIIIIQ",
+                d_qkv_c, d_z, d_a, d_b, d_alog, d_dt, d_nw, d_pos, d_slot, d_rec, d_out, rec_stride, 0, 0, cl, 1, 0, 0,
+            ),
+        )
+        cu.launch(
+            "qwen4_gdn", "gdn_rmsnorm_gated", (cl, 32, 1), (32, 1, 1),
+            [ctypes.c_uint64(d_out), ctypes.c_uint64(d_z), ctypes.c_uint64(d_nw), ctypes.c_uint32(cl)],
+        )
+        cu.synchronize()
+        vsplit_chunks.append(
+            bf16_u16_to_f32(np.frombuffer(cu.copy_dtoh(d_out, cl * 4096 * 2), dtype=np.uint16).reshape(cl, 32, 128))
+        )
+    assert float(np.max(np.abs(np.concatenate(vsplit_chunks, axis=0) - got_vsplit))) == 0.0, "GDN vsplit chunk drift!"
+
+    # Verify vsplit null-slot (slot=0) immutability
+    cu.copy_htod(d_slot, struct.pack("<i", 0))
+    launch_pack(
+        cu, "qwen4_gdn", "gdn_recurrence_vsplit_f32", (32, 4, 1), (256, 1, 1),
+        struct.pack(
+            "<QQQQQQQQQQQQQIIIIQ",
+            d_qkv_c, d_z, d_a, d_b, d_alog, d_dt, d_nw, d_pos, d_slot, d_rec, d_out, rec_stride, 0, 0, 3, 1, 0, 0,
+        ),
+    )
+    cu.synchronize()
+    assert all(b == 0 for b in cu.copy_dtoh(d_rec, 1024)), "GDN vsplit modified null slot 0!"
+    print(f"L0 GPU qwen4_gdn (conv1d + FP32/vsplit recurrence + rmsnorm_gated + chunk==seq): PASS (max_err={err_vsplit:.2e})")
 
 
 def test_gpu_qsa_ops(cu: CudaDriver, rng: np.random.Generator) -> None:
@@ -693,7 +763,7 @@ def test_gpu_qsa_ops(cu: CudaDriver, rng: np.random.Generator) -> None:
     assert err_dense < 2e-2, f"QSA dense attn mismatch: max_err={err_dense}"
 
     # Part B: Sparse QSA Indexer top-512 radix select at q_pos = 2201 (complete_groups = 550 > 512)
-    n_groups = 550
+    n_groups = 560
     comp_k = round_bf16(rng.normal(0.0, 0.3, size=(n_groups, 128)).astype(np.float32))
     idx_qk = round_bf16(rng.normal(0.0, 0.4, size=(1, 640)).astype(np.float32))
     iq_nw = round_bf16(rng.normal(0.1, 0.1, size=(128,)).astype(np.float32))
@@ -715,10 +785,152 @@ def test_gpu_qsa_ops(cu: CudaDriver, rng: np.random.Generator) -> None:
     got_cnt = struct.unpack("<i", cu.copy_dtoh(d_tk_c, 4))[0]
     assert got_cnt == 512
     got_groups = set(np.frombuffer(cu.copy_dtoh(d_tk_g, 512 * 4), dtype=np.int32).tolist())
-    got_scores = np.frombuffer(cu.copy_dtoh(d_scws, n_groups * 4), dtype=np.float32)
+    got_scores = np.frombuffer(cu.copy_dtoh(d_scws, 550 * 4), dtype=np.float32)
     ref_order = np.argsort(-got_scores, kind="stable")[:512]
     assert got_groups == set(ref_order.tolist()), "QSA indexer radix top-512 mismatch!"
-    print(f"L0 GPU qwen4_qsa (QK-norm/RoPE/KV + dense GQA + sparse top-512 radix): PASS (max_err={err_dense:.2e})")
+
+    # Part C: Split-SM BF16 MMA indexer (`qsa_indexer_score_split` + `qsa_indexer_radix_topk`)
+    # Covers dense fast-exit (cg<=512), tokens=1, tokens=8, and tokens=12 (multi-x grid) + ascending sort!
+    n_tok_idx = 12
+    idx_qk12 = round_bf16(rng.normal(0.0, 0.4, size=(n_tok_idx, 640)).astype(np.float32))
+    d_iqk12 = cu.alloc(idx_qk12.size * 2)
+    d_scws12 = cu.alloc(n_tok_idx * max_groups * 4)
+    d_tkg12 = cu.alloc(n_tok_idx * 512 * 4)
+    d_tkc12 = cu.alloc(n_tok_idx * 4)
+    d_pos12 = cu.alloc(n_tok_idx * 4)
+    cu.copy_htod(d_iqk12, f32_to_bf16_u16(idx_qk12).tobytes())
+
+    for tok_i, base_p in ((1, 2201), (8, 2207), (12, 2211), (8, 500)):
+        pos_i = np.arange(base_p - tok_i + 1, base_p + 1, dtype=np.int32)
+        cu.copy_htod(d_pos12, pos_i.tobytes())
+        pack_i = struct.pack(
+            "<QQQQQQQQQQQQIIII",
+            d_iqk12, d_iqnw, d_cos, d_sin, d_pos12, d_slot, d_rec, d_scws12, d_tkg12, d_tkc12,
+            rec_stride, 0, 0, max_groups, tok_i, 0,
+        )
+        grid_s1 = (1, 128, 1) if tok_i <= 8 else ((tok_i + 7) // 8, 8, 1)
+        launch_pack(cu, "qwen4_qsa", "qsa_indexer_score_split", grid_s1, (128, 1, 1), pack_i)
+        launch_pack(cu, "qwen4_qsa", "qsa_indexer_radix_topk", (tok_i, 1, 1), (512, 1, 1), pack_i)
+        cu.synchronize()
+        got_c = np.frombuffer(cu.copy_dtoh(d_tkc12, tok_i * 4), dtype=np.int32)
+        if base_p <= 2050:
+            assert np.all(got_c == 0), f"dense fast-exit failed: {got_c}"
+        else:
+            assert np.all(got_c == 512), f"sparse count failed: {got_c}"
+            got_sc = np.frombuffer(cu.copy_dtoh(d_scws12, tok_i * max_groups * 4), dtype=np.float32).reshape(tok_i, max_groups)
+            got_g = np.frombuffer(cu.copy_dtoh(d_tkg12, tok_i * 512 * 4), dtype=np.int32).reshape(tok_i, 512)
+            for ti in range(tok_i):
+                cg = (int(pos_i[ti]) + 1) // 4
+                ref_g = np.sort(np.argsort(-got_sc[ti, :cg], kind="stable")[:512]).astype(np.int32)
+                assert np.array_equal(got_g[ti], ref_g), f"split-SM indexer top-512 mismatch tok={tok_i} ti={ti}"
+                # Also cross-check scores against pure-NumPy FP64 reference!
+                q_h = idx_qk12[ti, :512].reshape(4, 128)
+                q_n = round_bf16(rms_norm_gemma(q_h, iq_nw))
+                q_r = round_bf16(apply_partial_rope(q_n[None, :, :], np.array([pos_i[ti]]))[0])
+                dots = comp_k[:cg].astype(np.float64) @ q_r.astype(np.float64).T
+                ref_sc = (np.sum(np.maximum(dots, 0.0), axis=-1) / np.sqrt(128.0)).astype(np.float32)
+                assert float(np.max(np.abs(got_sc[ti, :cg] - ref_sc))) < 1e-3, "split-SM indexer score drift vs FP64"
+
+    # Part D: GQA 8:1 BF16 MMA attention (`qsa_sparse_gqa_attn_mma` + `qsa_sparse_gqa_reduce_gate` +
+    # `qsa_sparse_gqa_prefill_mma`): dense pos=0..4, split_k=1/8/32, sparse union & chunk invariance (8 vs 4+4),
+    # and null-slot immutability!
+    d_pacc = cu.alloc(64 * 16 * 256 * 4)
+    d_pml = cu.alloc(64 * 16 * 2 * 4)
+    d_aout_mma = cu.alloc(t_len * 16 * 256 * 2)
+    cu.copy_htod(d_pos, np.arange(t_len, dtype=np.int32).tobytes())
+    cu.copy_htod(d_tk_c, np.zeros(t_len, dtype=np.int32).tobytes())
+    for sk in (1, 8):
+        pack_m = struct.pack(
+            "<QQQQQQQQQQIIII",
+            d_qout, d_gout, d_kv, d_pos, d_slot, d_tk_g, d_tk_c, d_aout_mma, d_pacc, d_pml,
+            0, 1, t_len, max_ctx,
+        )
+        launch_pack(cu, "qwen4_qsa", "qsa_sparse_gqa_attn_mma", (t_len, 2, sk), (128, 1, 1), pack_m)
+        if sk > 1:
+            launch_pack(
+                cu, "qwen4_qsa", "qsa_sparse_gqa_reduce_gate", (t_len, 16, 1), (256, 1, 1),
+                struct.pack("<QQQQII", d_pacc, d_pml, d_gout, d_aout_mma, t_len, sk),
+            )
+        cu.synchronize()
+        got_m = bf16_u16_to_f32(np.frombuffer(cu.copy_dtoh(d_aout_mma, t_len * 16 * 256 * 2), dtype=np.uint16).reshape(t_len, 16, 256))
+        err_m = float(np.max(np.abs(got_m - ref_attn)))
+        assert err_m < 2e-2, f"QSA MMA dense (sk={sk}) mismatch: max_err={err_m}"
+
+    # Verify decode split_k=32 on token 4 (pos=4)
+    cu.copy_htod(d_pos, np.array([4], dtype=np.int32).tobytes())
+    pack_d1 = struct.pack(
+        "<QQQQQQQQQQIIII",
+        d_qout + 4 * 16 * 256 * 2, d_gout + 4 * 16 * 256 * 2, d_kv, d_pos, d_slot, d_tk_g, d_tk_c, d_aout_mma, d_pacc, d_pml,
+        0, 1, 1, max_ctx,
+    )
+    launch_pack(cu, "qwen4_qsa", "qsa_sparse_gqa_attn_mma", (1, 2, 32), (128, 1, 1), pack_d1)
+    launch_pack(
+        cu, "qwen4_qsa", "qsa_sparse_gqa_reduce_gate", (1, 16, 1), (256, 1, 1),
+        struct.pack("<QQQQII", d_pacc, d_pml, d_gout + 4 * 16 * 256 * 2, d_aout_mma, 1, 32),
+    )
+    cu.synchronize()
+    got_d1 = bf16_u16_to_f32(np.frombuffer(cu.copy_dtoh(d_aout_mma, 16 * 256 * 2), dtype=np.uint16).reshape(16, 256))
+    assert float(np.max(np.abs(got_d1 - ref_attn[4]))) < 2e-2, "QSA MMA decode split_k=32 mismatch"
+
+    # Verify 4-token shared-KV prefill kernel on dense + mixed dense/sparse + sparse union (tokens=10)
+    # AND bit-exact chunk invariance (tokens=8 vs 4+4 under split_k=8)!
+    t_pf = 10
+    kv_pf = f32_to_bf16_u16(rng.normal(0.0, 0.3, size=(max_ctx // 16, 2, 16, 2, 256)).astype(np.float32))
+    q_pf = f32_to_bf16_u16(rng.normal(0.0, 0.5, size=(t_pf, 16, 256)).astype(np.float32))
+    g_pf = f32_to_bf16_u16(rng.normal(0.0, 0.5, size=(t_pf, 16, 256)).astype(np.float32))
+    cu.copy_htod(d_kv, kv_pf.tobytes())
+    d_qpf = cu.alloc(q_pf.nbytes); cu.copy_htod(d_qpf, q_pf.tobytes())
+    d_gpf = cu.alloc(g_pf.nbytes); cu.copy_htod(d_gpf, g_pf.tobytes())
+    d_opf1 = cu.alloc(q_pf.nbytes); d_opf2 = cu.alloc(q_pf.nbytes)
+    pos_mix = np.arange(2046, 2046 + t_pf, dtype=np.int32)
+    cnt_mix = np.array([0 if (int(p) + 1) // 4 <= 512 else 512 for p in pos_mix], dtype=np.int32)
+    grp_mix = np.array([np.sort(rng.choice(513, 512, replace=False)) for _ in range(t_pf)], dtype=np.int32)
+    cu.copy_htod(d_pos12, pos_mix.tobytes())
+    cu.copy_htod(d_tkc12, cnt_mix.tobytes())
+    cu.copy_htod(d_tkg12, grp_mix.tobytes())
+    launch_pack(
+        cu, "qwen4_qsa", "qsa_sparse_gqa_attn_and_gate", (t_pf, 16, 1), (256, 1, 1),
+        struct.pack("<QQQQQQQQIIII", d_qpf, d_gpf, d_kv, d_pos12, d_slot, d_tkg12, d_tkc12, d_opf1, 0, 1, t_pf, max_ctx),
+    )
+    launch_pack(
+        cu, "qwen4_qsa", "qsa_sparse_gqa_prefill_mma", ((t_pf + 3) // 4, 2, 1), (128, 1, 1),
+        struct.pack("<QQQQQQQQQQIIII", d_qpf, d_gpf, d_kv, d_pos12, d_slot, d_tkg12, d_tkc12, d_opf2, d_pacc, d_pml, 0, 1, t_pf, max_ctx),
+    )
+    cu.synchronize()
+    o_ref_pf = bf16_u16_to_f32(np.frombuffer(cu.copy_dtoh(d_opf1, q_pf.nbytes), dtype=np.uint16))
+    o_got_pf = bf16_u16_to_f32(np.frombuffer(cu.copy_dtoh(d_opf2, q_pf.nbytes), dtype=np.uint16))
+    cos_pf = float(np.dot(o_ref_pf, o_got_pf) / (np.linalg.norm(o_ref_pf) * np.linalg.norm(o_got_pf) + 1e-12))
+    assert cos_pf > 0.9999 and float(np.max(np.abs(o_ref_pf - o_got_pf))) < 2e-2, f"QSA prefill MMA mismatch cos={cos_pf}"
+
+    # Bit-exact chunk invariance: tokens=8 vs 4+4 under split_k=8
+    pack_8 = struct.pack(
+        "<QQQQQQQQQQIIII",
+        d_qpf, d_gpf, d_kv, d_pos12, d_slot, d_tkg12, d_tkc12, d_opf1, d_pacc, d_pml, 0, 1, 8, max_ctx,
+    )
+    launch_pack(cu, "qwen4_qsa", "qsa_sparse_gqa_attn_mma", (8, 2, 8), (128, 1, 1), pack_8)
+    launch_pack(
+        cu, "qwen4_qsa", "qsa_sparse_gqa_reduce_gate", (8, 16, 1), (256, 1, 1),
+        struct.pack("<QQQQII", d_pacc, d_pml, d_gpf, d_opf1, 8, 8),
+    )
+    cu.synchronize()
+    out_8_bytes = cu.copy_dtoh(d_opf1, 8 * 16 * 256 * 2)
+    chunks_4 = []
+    for off_t in (0, 4):
+        pack_4 = struct.pack(
+            "<QQQQQQQQQQIIII",
+            d_qpf + off_t * 16 * 256 * 2, d_gpf + off_t * 16 * 256 * 2, d_kv,
+            d_pos12 + off_t * 4, d_slot, d_tkg12 + off_t * 512 * 4, d_tkc12 + off_t * 4,
+            d_opf2, d_pacc, d_pml, 0, 1, 4, max_ctx,
+        )
+        launch_pack(cu, "qwen4_qsa", "qsa_sparse_gqa_attn_mma", (4, 2, 8), (128, 1, 1), pack_4)
+        launch_pack(
+            cu, "qwen4_qsa", "qsa_sparse_gqa_reduce_gate", (4, 16, 1), (256, 1, 1),
+            struct.pack("<QQQQII", d_pacc, d_pml, d_gpf + off_t * 16 * 256 * 2, d_opf2, 4, 8),
+        )
+        cu.synchronize()
+        chunks_4.append(cu.copy_dtoh(d_opf2, 4 * 16 * 256 * 2))
+    assert b"".join(chunks_4) == out_8_bytes, "QSA MMA chunk invariance (8 vs 4+4) failed!"
+    print(f"L0 GPU qwen4_qsa (QK-norm/RoPE/KV + split-SM MMA idx + GQA MMA split-K/prefill): PASS (max_err={err_dense:.2e}, cos_pf={cos_pf:.6f})")
 
 
 def test_gpu_moe_and_cpu_parity(cu: CudaDriver, kernels_dir: Path, rng: np.random.Generator) -> None:

@@ -2951,6 +2951,31 @@ def generate_qwen4_manifest(
             },
         },
     )
+    gdn_rec_pack = {
+        "pack": {
+            "size": 128,
+            "fields": [
+                {"at": 0, "param": 0},
+                {"at": 8, "param": 1},
+                {"at": 16, "param": 2},
+                {"at": 24, "param": 3},
+                {"at": 32, "param": 4},
+                {"at": 40, "param": 5},
+                {"at": 48, "param": 6},
+                {"at": 56, "param": 7},
+                {"at": 64, "param": 8},
+                {"at": 72, "param": 9},
+                {"at": 80, "param": 10},
+                {"at": 88, "constant": "REC_SLOT_STRIDE", "width": 8},
+                {"at": 96, "constant": "OFF_GDN_SSM", "width": 8},
+                {"at": 104, "param": 11},
+                {"at": 108, "param": 12},
+                {"at": 112, "param": 13},
+                {"at": 116, "u32": 0},
+                {"at": 120, "u64": 0},
+            ],
+        }
+    }
     mb.add_op(
         "gdn_recurrence_f32",
         {
@@ -2978,34 +3003,32 @@ def generate_qwen4_manifest(
                         "params": ["bytes<128>"],
                         "grid": [GDN_V_HEADS, 1, 1],
                         "block": [512, 1, 1],
-                        "args": [
-                            {
-                                "pack": {
-                                    "size": 128,
-                                    "fields": [
-                                        {"at": 0, "param": 0},
-                                        {"at": 8, "param": 1},
-                                        {"at": 16, "param": 2},
-                                        {"at": 24, "param": 3},
-                                        {"at": 32, "param": 4},
-                                        {"at": 40, "param": 5},
-                                        {"at": 48, "param": 6},
-                                        {"at": 56, "param": 7},
-                                        {"at": 64, "param": 8},
-                                        {"at": 72, "param": 9},
-                                        {"at": 80, "param": 10},
-                                        {"at": 88, "constant": "REC_SLOT_STRIDE", "width": 8},
-                                        {"at": 96, "constant": "OFF_GDN_SSM", "width": 8},
-                                        {"at": 104, "param": 11},
-                                        {"at": 108, "param": 12},
-                                        {"at": 112, "param": 13},
-                                        {"at": 116, "u32": 0},
-                                        {"at": 120, "u64": 0},
-                                    ],
-                                }
-                            }
+                        "when": {"var": "tokens", "max": 1},
+                        "args": [gdn_rec_pack],
+                    },
+                    {
+                        "module": "qwen4_gdn",
+                        "entry": "gdn_recurrence_vsplit_f32",
+                        "params": ["bytes<128>"],
+                        "grid": [GDN_V_HEADS, 4, 1],
+                        "block": [256, 1, 1],
+                        "when": {"var": "tokens", "min": 2},
+                        "args": [gdn_rec_pack],
+                    },
+                    {
+                        "module": "qwen4_gdn",
+                        "entry": "gdn_rmsnorm_gated",
+                        "params": [
+                            "inout buffer<bf16>@vram",
+                            "in buffer<bf16>@vram",
+                            "in buffer<bf16>@vram",
+                            "u32",
                         ],
-                    }
+                        "grid": ["tokens", GDN_V_HEADS, 1],
+                        "block": [32, 1, 1],
+                        "when": {"var": "tokens", "min": 2},
+                        "args": [{"param": 10}, {"param": 1}, {"param": 6}, {"param": 12}],
+                    },
                 ]
             },
         },
@@ -3120,6 +3143,29 @@ def generate_qwen4_manifest(
             },
         },
     )
+    qsa_idx_pack = {
+        "pack": {
+            "size": 112,
+            "fields": [
+                {"at": 0, "param": 0},
+                {"at": 8, "param": 1},
+                {"at": 16, "param": 2},
+                {"at": 24, "param": 3},
+                {"at": 32, "param": 4},
+                {"at": 40, "param": 5},
+                {"at": 48, "param": 6},
+                {"at": 56, "param": 7},
+                {"at": 64, "param": 8},
+                {"at": 72, "param": 9},
+                {"at": 80, "constant": "REC_SLOT_STRIDE", "width": 8},
+                {"at": 88, "constant": "OFF_QSA_IDX", "width": 8},
+                {"at": 96, "param": 10},
+                {"at": 100, "constant": "MAX_COMP_GROUPS"},
+                {"at": 104, "param": 11},
+                {"at": 108, "u32": 0},
+            ],
+        }
+    }
     mb.add_op(
         "qsa_indexer_score_topk",
         {
@@ -3141,40 +3187,71 @@ def generate_qwen4_manifest(
                 "launches": [
                     {
                         "module": "qwen4_qsa",
-                        "entry": "qsa_indexer_score_topk",
+                        "entry": "qsa_indexer_score_split",
+                        "params": ["bytes<112>"],
+                        "grid": [1, 128, 1],
+                        "block": [128, 1, 1],
+                        "when": {"var": "tokens", "max": 8},
+                        "args": [qsa_idx_pack],
+                    },
+                    {
+                        "module": "qwen4_qsa",
+                        "entry": "qsa_indexer_score_split",
+                        "params": ["bytes<112>"],
+                        "grid": [{"ceil_div": ["tokens", 8]}, 8, 1],
+                        "block": [128, 1, 1],
+                        "when": {"var": "tokens", "min": 9},
+                        "args": [qsa_idx_pack],
+                    },
+                    {
+                        "module": "qwen4_qsa",
+                        "entry": "qsa_indexer_radix_topk",
                         "params": ["bytes<112>"],
                         "grid": ["tokens", 1, 1],
-                        "block": [256, 1, 1],
-                        "args": [
-                            {
-                                "pack": {
-                                    "size": 112,
-                                    "fields": [
-                                        {"at": 0, "param": 0},
-                                        {"at": 8, "param": 1},
-                                        {"at": 16, "param": 2},
-                                        {"at": 24, "param": 3},
-                                        {"at": 32, "param": 4},
-                                        {"at": 40, "param": 5},
-                                        {"at": 48, "param": 6},
-                                        {"at": 56, "param": 7},
-                                        {"at": 64, "param": 8},
-                                        {"at": 72, "param": 9},
-                                        {"at": 80, "constant": "REC_SLOT_STRIDE", "width": 8},
-                                        {"at": 88, "constant": "OFF_QSA_IDX", "width": 8},
-                                        {"at": 96, "param": 10},
-                                        {"at": 100, "constant": "MAX_COMP_GROUPS"},
-                                        {"at": 104, "param": 11},
-                                        {"at": 108, "u32": 0},
-                                    ],
-                                }
-                            }
-                        ],
-                    }
+                        "block": [512, 1, 1],
+                        "args": [qsa_idx_pack],
+                    },
                 ]
             },
         },
     )
+    qsa_mma_pack = {
+        "pack": {
+            "size": 96,
+            "fields": [
+                {"at": 0, "param": 0},
+                {"at": 8, "param": 1},
+                {"at": 16, "param": 2},
+                {"at": 24, "param": 3},
+                {"at": 32, "param": 4},
+                {"at": 40, "param": 5},
+                {"at": 48, "param": 6},
+                {"at": 56, "param": 7},
+                {"at": 64, "scratch": "partial_acc"},
+                {"at": 72, "scratch": "partial_ml"},
+                {"at": 80, "param": 8},
+                {"at": 84, "constant": "NUM_QSA_LAYERS"},
+                {"at": 88, "param": 9},
+                {"at": 92, "constant": "MAX_CONTEXT"},
+            ],
+        }
+    }
+
+    def qsa_reduce_pack(split_k: int) -> dict:
+        return {
+            "pack": {
+                "size": 40,
+                "fields": [
+                    {"at": 0, "scratch": "partial_acc"},
+                    {"at": 8, "scratch": "partial_ml"},
+                    {"at": 16, "param": 1},
+                    {"at": 24, "param": 7},
+                    {"at": 32, "param": 9},
+                    {"at": 36, "u32": split_k},
+                ],
+            }
+        }
+
     mb.add_op(
         "qsa_sparse_gqa_attn_and_gate",
         {
@@ -3190,36 +3267,67 @@ def generate_qwen4_manifest(
                 "u32",
                 "u32",
             ],
+            "scratch": {
+                "partial_acc": {
+                    "arena": "vram",
+                    "dtype": "f32",
+                    "shape": [64, QSA_Q_HEADS, QSA_HEAD_DIM],
+                    "align": 64,
+                },
+                "partial_ml": {
+                    "arena": "vram",
+                    "dtype": "f32",
+                    "shape": [64, QSA_Q_HEADS, 2],
+                    "align": 64,
+                },
+            },
             "impl": {
                 "launches": [
                     {
                         "module": "qwen4_qsa",
-                        "entry": "qsa_sparse_gqa_attn_and_gate",
-                        "params": ["bytes<80>"],
+                        "entry": "qsa_sparse_gqa_attn_mma",
+                        "params": ["bytes<96>"],
+                        "grid": [1, QSA_KV_HEADS, 32],
+                        "block": [128, 1, 1],
+                        "when": {"var": "tokens", "max": 1},
+                        "args": [qsa_mma_pack],
+                    },
+                    {
+                        "module": "qwen4_qsa",
+                        "entry": "qsa_sparse_gqa_reduce_gate",
+                        "params": ["bytes<40>"],
                         "grid": ["tokens", QSA_Q_HEADS, 1],
                         "block": [QSA_HEAD_DIM, 1, 1],
-                        "args": [
-                            {
-                                "pack": {
-                                    "size": 80,
-                                    "fields": [
-                                        {"at": 0, "param": 0},
-                                        {"at": 8, "param": 1},
-                                        {"at": 16, "param": 2},
-                                        {"at": 24, "param": 3},
-                                        {"at": 32, "param": 4},
-                                        {"at": 40, "param": 5},
-                                        {"at": 48, "param": 6},
-                                        {"at": 56, "param": 7},
-                                        {"at": 64, "param": 8},
-                                        {"at": 68, "constant": "NUM_QSA_LAYERS"},
-                                        {"at": 72, "param": 9},
-                                        {"at": 76, "constant": "MAX_CONTEXT"},
-                                    ],
-                                }
-                            }
-                        ],
-                    }
+                        "when": {"var": "tokens", "max": 1},
+                        "args": [qsa_reduce_pack(32)],
+                    },
+                    {
+                        "module": "qwen4_qsa",
+                        "entry": "qsa_sparse_gqa_attn_mma",
+                        "params": ["bytes<96>"],
+                        "grid": ["tokens", QSA_KV_HEADS, 8],
+                        "block": [128, 1, 1],
+                        "when": {"var": "tokens", "min": 2, "max": 8},
+                        "args": [qsa_mma_pack],
+                    },
+                    {
+                        "module": "qwen4_qsa",
+                        "entry": "qsa_sparse_gqa_reduce_gate",
+                        "params": ["bytes<40>"],
+                        "grid": ["tokens", QSA_Q_HEADS, 1],
+                        "block": [QSA_HEAD_DIM, 1, 1],
+                        "when": {"var": "tokens", "min": 2, "max": 8},
+                        "args": [qsa_reduce_pack(8)],
+                    },
+                    {
+                        "module": "qwen4_qsa",
+                        "entry": "qsa_sparse_gqa_prefill_mma",
+                        "params": ["bytes<96>"],
+                        "grid": [{"ceil_div": ["tokens", 4]}, QSA_KV_HEADS, 1],
+                        "block": [128, 1, 1],
+                        "when": {"var": "tokens", "min": 9},
+                        "args": [qsa_mma_pack],
+                    },
                 ]
             },
         },
