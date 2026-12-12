@@ -1,4 +1,10 @@
 # Declarative model package specification for Qwen4-35B-A3B-NVFP4 + DFlash2.
+#
+# Profile roles:
+#   - `spec_decode`: Primary serving profile (40L target + 5L DFlash2 block_size=8; uses `serve.toml` + `guard.toml`).
+#   - `default`:     Stage 1 target-only 40L reference (no drafter; uses `guard.toml` for `prefill` + `decode` benchmarks).
+#   - `block0`:      4-layer heterogeneous bring-up/debug slice (3 GDN + 1 QSA + Layer 1 PLE) for fast verification.
+#   - `dma`:         Optional hardware DMA Copy Engine ablation target (compared against default `uva`).
 
 [model]
 name = "qwen4-35b-a3b-nvfp4"
@@ -25,8 +31,21 @@ supported_cpu_isas = [
     "sve2",
 ]
 
+[profiles.spec_decode]
+description = "Primary serving profile: 40L Qwen4-35B-A3B-NVFP4 + DFlash2 5L drafter (block_size=8, UVA, 1M elastic KV)"
+num_layers = 40
+dim = 2048
+topology = "uva"
+kv_mode = "paged"
+max_seqs = 1
+max_tokens = 1024
+max_context = 1048576
+spec_tokens = 8
+workload = "workloads/serve.toml"
+guard = "workloads/guard.toml"
+
 [profiles.default]
-description = "Full 40-layer Qwen4-35B-A3B-NVFP4 GPU UVA + CPU AVX-512 MoE offload + NVMe O_DIRECT PLE"
+description = "Stage 1 lossless target-only 40L reference (no drafter, UVA, RAM-with-NVMe-overflow PLE, 1M elastic KV)"
 num_layers = 40
 dim = 2048
 topology = "uva"
@@ -38,7 +57,7 @@ workload = "workloads/guard.toml"
 guard = "workloads/guard.toml"
 
 [profiles.block0]
-description = "4-layer single-block bringup slice (3 GDN + 1 QSA + Layer 1 PLE) for fast verification"
+description = "4-layer single-block bringup/debug slice (3 GDN + 1 QSA + Layer 1 PLE) for fast verification"
 num_layers = 4
 dim = 2048
 topology = "uva"
@@ -49,20 +68,8 @@ max_context = 1048576
 workload = "workloads/guard.toml"
 guard = "workloads/guard.toml"
 
-[profiles.uva]
-description = "Full 40-layer GPU UVA + CPU SIMD MoE offload + NVMe O_DIRECT PLE topology"
-num_layers = 40
-dim = 2048
-topology = "uva"
-kv_mode = "paged"
-max_seqs = 1
-max_tokens = 1024
-max_context = 1048576
-workload = "workloads/guard.toml"
-guard = "workloads/guard.toml"
-
 [profiles.dma]
-description = "Full 40-layer hardware DMA Copy Engine + CPU SIMD MoE offload + NVMe O_DIRECT PLE topology"
+description = "Optional hardware DMA Copy Engine offload ablation (40L target-only, compared against UVA)"
 num_layers = 40
 dim = 2048
 topology = "dma"
@@ -71,17 +78,4 @@ max_seqs = 1
 max_tokens = 1024
 max_context = 1048576
 workload = "workloads/guard.toml"
-guard = "workloads/guard.toml"
-
-[profiles.spec_decode]
-description = "Full 40-layer Qwen4-35B-A3B-NVFP4 + DFlash2 5-layer BF16 drafter (block_size=8)"
-num_layers = 40
-dim = 2048
-topology = "uva"
-kv_mode = "paged"
-max_seqs = 1
-max_tokens = 1024
-max_context = 1048576
-spec_tokens = 8
-workload = "workloads/serve.toml"
 guard = "workloads/guard.toml"
