@@ -540,6 +540,24 @@ __device__ __forceinline__ void down_gemv_rows(const uint32_t (*s_h_bf2)[16][18]
     }
 }
 
+// Keep cnt <= 8 on Path 1 (bit-exact FP32 GEMV, split into 1-2 tiles of <= 4 tokens) so 40L L1
+// `prefill_chunk_invariance` (8 vs 4+4) stays bit-exact, matching Pitfall P10. Active experts with cnt >= 9
+// use Path 2 BF16 Tensor Core MMA.
+__device__ __forceinline__ void moe_split_tiles(uint32_t cnt, uint32_t& n_p2, uint32_t& n_p1) {
+    if (cnt == 0u) {
+        n_p2 = 0u;
+        n_p1 = 0u;
+    } else if (cnt <= 8u) {
+        n_p2 = 0u;
+        n_p1 = (cnt + 3u) >> 2u;
+    } else {
+        uint32_t n_full = cnt >> 4u;
+        uint32_t rem = cnt & 15u;
+        n_p2 = n_full + ((rem >= 5u) ? 1u : 0u);
+        n_p1 = (rem >= 1u && rem <= 4u) ? 1u : 0u;
+    }
+}
+
 } // namespace
 
 extern "C" {
@@ -1384,8 +1402,8 @@ __global__ void moe_uva_gather_experts(const uint8_t* __restrict__ host_experts,
 
 // Expert-grouped persistent GPU NVFP4 Gate+Up+SiLU*Up over all GPU-assigned experts in `expert_cache`.
 // Two tailored fast paths:
-//   - Path 1 (`m_cnt <= 3`): 0-conflict lane-interleaved SMEM (stride 34) + 2-row software-pipelined 128b weight loads.
-//   - Path 2 (`m_cnt >= 4`, BM=16, BN=64): cp.async double-buffered A + ldmatrix.x4 + 100% coalesced 128b scale loads +
+//   - Path 1 (`cnt <= 8`, or tail `rem <= 4`): 0-conflict lane-interleaved SMEM (stride 34) + 2-row pipelined loads.
+//   - Path 2 (`cnt >= 9`, BM=16, BN=64): cp.async double-buffered A + ldmatrix.x4 + 100% coalesced 128b scale loads +
 //     software-pipelined weights + interleaved BF16 Tensor Core `mma.sync.aligned.m16n8k16`.
 // Grid: (128, 1, 1), Block: (256, 1, 1).
 __global__ void moe_gpu_nvfp4_gate_up(MoeGpuGateUpArgs a) {
@@ -1415,11 +1433,9 @@ __global__ void moe_gpu_nvfp4_gate_up(MoeGpuGateUpArgs a) {
 
     uint32_t my_units = 0u;
     if (tid < num_exp) {
-        uint32_t cnt = a.plan->tasks[tid].assign_cnt;
-        uint32_t n_full = cnt >> 4u;
-        uint32_t rem = cnt & 15u;
-        uint32_t n_p2 = n_full + ((rem >= 5u) ? 1u : 0u);
-        uint32_t n_p1 = (rem >= 1u && rem <= 4u) ? 1u : 0u;
+        uint32_t n_p2 = 0u;
+        uint32_t n_p1 = 0u;
+        moe_split_tiles(a.plan->tasks[tid].assign_cnt, n_p2, n_p1);
         my_units = n_p2 * kP2NTiles + n_p1 * p1_n_tiles;
     }
     uint32_t total_units = 0u;
@@ -1461,9 +1477,9 @@ __global__ void moe_gpu_nvfp4_gate_up(MoeGpuGateUpArgs a) {
         float s2_g = layer_s2[static_cast<uint64_t>(tk.expert_id) * 3u + 0u];
         float s2_u = layer_s2[static_cast<uint64_t>(tk.expert_id) * 3u + 1u];
 
-        uint32_t n_full = tk.assign_cnt >> 4u;
-        uint32_t rem = tk.assign_cnt & 15u;
-        uint32_t n_p2 = n_full + ((rem >= 5u) ? 1u : 0u);
+        uint32_t n_p2 = 0u;
+        uint32_t n_p1 = 0u;
+        moe_split_tiles(tk.assign_cnt, n_p2, n_p1);
         uint32_t p2_units = n_p2 * kP2NTiles;
 
         if (local_u < p2_units) {
@@ -1661,11 +1677,16 @@ __global__ void moe_gpu_nvfp4_gate_up(MoeGpuGateUpArgs a) {
             }
             __syncthreads();
         } else {
-            // ---------------- Path 1: Low-M VRAM-saturating GEMV (m_cnt in 1..3) ----------------
-            uint32_t n_tile = local_u - p2_units;
+            // ---------------- Path 1: Low-M VRAM-saturating GEMV (m_cnt in 1..4) ----------------
+            uint32_t p1_local = local_u - p2_units;
+            uint32_t p1_m_tile = p1_local / p1_n_tiles;
+            uint32_t n_tile = p1_local % p1_n_tiles;
             uint32_t r_base = n_tile * p1_n_tile;
-            uint32_t m_off = n_full * 16u;
-            uint32_t m_cnt = rem;
+            uint32_t m_off = n_p2 * 16u + p1_m_tile * 4u;
+            uint32_t m_cnt = tk.assign_cnt - m_off;
+            if (m_cnt > 4u) {
+                m_cnt = 4u;
+            }
             uint32_t assign_base = tk.assign_off + m_off;
 
             // Load m_cnt activations (each 2048 bf16 = 256 uint4) into 0-conflict stride-34 s_buf.x_bf2.
@@ -1706,9 +1727,8 @@ __global__ void moe_gpu_nvfp4_gate_up(MoeGpuGateUpArgs a) {
 
 // Expert-grouped persistent GPU NVFP4 Down projection weighted by routing weight into `gpu_slot_out[tok*8 + k, 2048]`.
 // Two tailored fast paths:
-//   - Path 1 (`m_cnt <= 3`): 16 half-warps/block, 2-row software-pipelined 128b loads, 0-conflict stride-18 SMEM.
-//   - Path 2 (`m_cnt >= 4`, BM=16, BN=128): full K=512 in SMEM (1 barrier), ldmatrix.x4, 100% coalesced 32B scale
-//   loads,
+//   - Path 1 (`cnt <= 8`, or tail `rem <= 4`): 16 half-warps/block, 2-row pipelined 128b loads, 0-conflict SMEM.
+//   - Path 2 (`cnt >= 9`, BM=16, BN=128): full K=512 in SMEM (1 barrier), ldmatrix.x4, 100% coalesced 32B scale loads,
 //     software-pipelined 2x m16n8k16 BF16 Tensor Core tiles/warp.
 // Grid: (128, 1, 1), Block: (256, 1, 1).
 __global__ void moe_gpu_nvfp4_down(MoeGpuDownArgs a) {
@@ -1741,11 +1761,9 @@ __global__ void moe_gpu_nvfp4_down(MoeGpuDownArgs a) {
 
     uint32_t my_units = 0u;
     if (tid < num_exp) {
-        uint32_t cnt = a.plan->tasks[tid].assign_cnt;
-        uint32_t n_full = cnt >> 4u;
-        uint32_t rem = cnt & 15u;
-        uint32_t n_p2 = n_full + ((rem >= 5u) ? 1u : 0u);
-        uint32_t n_p1 = (rem >= 1u && rem <= 4u) ? 1u : 0u;
+        uint32_t n_p2 = 0u;
+        uint32_t n_p1 = 0u;
+        moe_split_tiles(a.plan->tasks[tid].assign_cnt, n_p2, n_p1);
         my_units = n_p2 * kP2NTiles + n_p1 * p1_n_tiles;
     }
     uint32_t total_units = 0u;
@@ -1784,9 +1802,9 @@ __global__ void moe_gpu_nvfp4_down(MoeGpuDownArgs a) {
         const uint8_t* down_s = exp_ptr + QWEN4_OFF_DOWN_S;
         float s2_d = layer_s2[static_cast<uint64_t>(tk.expert_id) * 3u + 2u];
 
-        uint32_t n_full = tk.assign_cnt >> 4u;
-        uint32_t rem = tk.assign_cnt & 15u;
-        uint32_t n_p2 = n_full + ((rem >= 5u) ? 1u : 0u);
+        uint32_t n_p2 = 0u;
+        uint32_t n_p1 = 0u;
+        moe_split_tiles(tk.assign_cnt, n_p2, n_p1);
         uint32_t p2_units = n_p2 * kP2NTiles;
 
         if (local_u < p2_units) {
@@ -1932,11 +1950,16 @@ __global__ void moe_gpu_nvfp4_down(MoeGpuDownArgs a) {
             }
             __syncthreads();
         } else {
-            // ---------------- Path 1: Low-M Half-Warp GEMV (m_cnt in 1..3) ----------------
-            uint32_t n_tile = local_u - p2_units;
+            // ---------------- Path 1: Low-M Half-Warp GEMV (m_cnt in 1..4) ----------------
+            uint32_t p1_local = local_u - p2_units;
+            uint32_t p1_m_tile = p1_local / p1_n_tiles;
+            uint32_t n_tile = p1_local % p1_n_tiles;
             uint32_t r_base = n_tile * p1_n_tile;
-            uint32_t m_off = n_full * 16u;
-            uint32_t m_cnt = rem;
+            uint32_t m_off = n_p2 * 16u + p1_m_tile * 4u;
+            uint32_t m_cnt = tk.assign_cnt - m_off;
+            if (m_cnt > 4u) {
+                m_cnt = 4u;
+            }
             uint32_t assign_base = tk.assign_off + m_off;
 
             if (tid < m_cnt) {
