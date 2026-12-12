@@ -2030,7 +2030,10 @@ def generate_qwen4_manifest(
     # ---- Arenas (5-tier hierarchy) ----
     mb.add_arena("vram", {"tier": "vram_static"})
     mb.add_arena("vram_vmm", {"tier": "vram_vmm", "chunk_mib": 2})
-    mb.add_arena("ram_pool", {"tier": "host_pinned", "numa": numa_policy, "pin_strategy": "pin_after_fill"})
+    mb.add_arena(
+        "ram_pool",
+        {"tier": "host_pinned", "numa": numa_policy, "pin_strategy": "pin_after_fill", "respect_ram_budget": False},
+    )
     mb.add_arena("mailbox", {"tier": "host_mapped"})
     if has_ple:
         mb.add_arena("ssd_ro", {"tier": "nvme_direct", "io_engine": "auto", "align_bytes": 4096})
