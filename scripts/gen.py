@@ -1275,7 +1275,7 @@ def build_step_calls(
         calls.append(
             {
                 "label": f"l{layer}.moe.gpu_gate_up",
-                "op": "moe_gpu_nvfp4_gate_up",
+                "op": "moe_gpu_nvfp4_gate_up_prefill" if is_prefill else "moe_gpu_nvfp4_gate_up",
                 "lane": 0,
                 "args": [
                     {"buf": "x_mixed"},
@@ -1290,7 +1290,7 @@ def build_step_calls(
         calls.append(
             {
                 "label": f"l{layer}.moe.gpu_down",
-                "op": "moe_gpu_nvfp4_down",
+                "op": "moe_gpu_nvfp4_down_prefill" if is_prefill else "moe_gpu_nvfp4_down",
                 "lane": 0,
                 "args": [
                     {"buf": "gpu_inter"},
@@ -1311,60 +1311,26 @@ def build_step_calls(
                 "args": [{"buf": "mb.cpu_done"}],
             }
         )
-        if not is_prefill:
-            calls.append(
-                {
-                    "label": f"l{layer}.moe.combine_hc",
-                    "op": "moe_combine_shared_hc",
-                    "lane": 0,
-                    "after": [wait_cpu_idx, sh_done_idx],
-                    "args": [
-                        {"buf": "x_mixed"},
-                        {"buf": "sh_out"},
-                        {"buf": f"w.l{layer}.moe.sh_gate_w"},
-                        {"buf": "gpu_slot_out"},
-                        {"buf": "mb.io_y"},
-                        {"buf": "gpu_plan"},
-                        {"buf": "mb.cpu_plan"},
-                        {"buf": "h_streams"},
-                        {"buf": "inj_w"},
-                        tok_arg,
-                    ],
-                }
-            )
-        else:
-            calls.append(
-                {
-                    "label": f"l{layer}.moe.combine",
-                    "op": "moe_combine_shared",
-                    "lane": 0,
-                    "after": [wait_cpu_idx, sh_done_idx],
-                    "args": [
-                        {"buf": "x_mixed"},
-                        {"buf": "sh_out"},
-                        {"buf": f"w.l{layer}.moe.sh_gate_w"},
-                        {"buf": "gpu_slot_out"},
-                        {"buf": "mb.io_y"},
-                        {"buf": "gpu_plan"},
-                        {"buf": "mb.cpu_plan"},
-                        {"buf": "block_out"},
-                        tok_arg,
-                    ],
-                }
-            )
-            calls.append(
-                {
-                    "label": f"l{layer}.mlp.hc_combine",
-                    "op": "hc_combine",
-                    "lane": 0,
-                    "args": [
-                        {"buf": "h_streams"},
-                        {"buf": "block_out"},
-                        {"buf": "inj_w"},
-                        tok_arg,
-                    ],
-                }
-            )
+        calls.append(
+            {
+                "label": f"l{layer}.moe.combine_hc",
+                "op": "moe_combine_shared_hc",
+                "lane": 0,
+                "after": [wait_cpu_idx, sh_done_idx],
+                "args": [
+                    {"buf": "x_mixed"},
+                    {"buf": "sh_out"},
+                    {"buf": f"w.l{layer}.moe.sh_gate_w"},
+                    {"buf": "gpu_slot_out"},
+                    {"buf": "mb.io_y"},
+                    {"buf": "gpu_plan"},
+                    {"buf": "mb.cpu_plan"},
+                    {"buf": "h_streams"},
+                    {"buf": "inj_w"},
+                    tok_arg,
+                ],
+            }
+        )
 
     # ---- Final HyperConnection Mixer -> Last Row -> LM Head ----
     add_hc_calls(calls, "final", "w.final_hc", False, tok_arg, gemm_op=gemm_op, fused_decode=not is_prefill)
@@ -4118,6 +4084,88 @@ def generate_qwen4_manifest(
         },
     )
     mb.add_op(
+        "moe_gpu_nvfp4_gate_up_prefill",
+        {
+            "params": [
+                "in buffer<bf16>@vram",
+                "in state@vram_vmm",
+                "in buffer<f32>@vram",
+                "in buffer<u8>@vram",
+                "out buffer<bf16>@vram",
+                "u32",
+            ],
+            "impl": {
+                "launches": [
+                    {
+                        "module": "qwen4_moe",
+                        "entry": "moe_gpu_nvfp4_gate_up_prefill",
+                        "params": ["bytes<56>"],
+                        "grid": [256, 1, 1],
+                        "block": [256, 1, 1],
+                        "args": [
+                            {
+                                "pack": {
+                                    "size": 56,
+                                    "fields": [
+                                        {"at": 0, "param": 0},
+                                        {"at": 8, "param": 1},
+                                        {"at": 16, "param": 2},
+                                        {"at": 24, "param": 3},
+                                        {"at": 32, "param": 4},
+                                        {"at": 40, "param": 5},
+                                        {"at": 44, "u32": 0},
+                                        {"at": 48, "u64": 0},
+                                    ],
+                                }
+                            }
+                        ],
+                    }
+                ]
+            },
+        },
+    )
+    mb.add_op(
+        "moe_gpu_nvfp4_down_prefill",
+        {
+            "params": [
+                "in buffer<bf16>@vram",
+                "in state@vram_vmm",
+                "in buffer<f32>@vram",
+                "in buffer<u8>@vram",
+                "out buffer<f32>@vram",
+                "u32",
+            ],
+            "impl": {
+                "launches": [
+                    {
+                        "module": "qwen4_moe",
+                        "entry": "moe_gpu_nvfp4_down_prefill",
+                        "params": ["bytes<56>"],
+                        "grid": [256, 1, 1],
+                        "block": [256, 1, 1],
+                        "args": [
+                            {
+                                "pack": {
+                                    "size": 56,
+                                    "fields": [
+                                        {"at": 0, "param": 0},
+                                        {"at": 8, "param": 1},
+                                        {"at": 16, "param": 2},
+                                        {"at": 24, "param": 3},
+                                        {"at": 32, "param": 4},
+                                        {"at": 40, "param": 5},
+                                        {"at": 44, "u32": 0},
+                                        {"at": 48, "u64": 0},
+                                    ],
+                                }
+                            }
+                        ],
+                    }
+                ]
+            },
+        },
+    )
+    mb.add_op(
         "moe_combine_shared_hc",
         {
             "params": [
@@ -4156,50 +4204,6 @@ def generate_qwen4_manifest(
                                         {"at": 64, "param": 8},
                                         {"at": 72, "param": 9},
                                         {"at": 76, "u32": 0},
-                                    ],
-                                }
-                            }
-                        ],
-                    }
-                ]
-            },
-        },
-    )
-    mb.add_op(
-        "moe_combine_shared",
-        {
-            "params": [
-                "in buffer<bf16>@vram",
-                "in buffer<bf16>@vram",
-                "in buffer<bf16>@vram",
-                "in buffer<f32>@vram",
-                "in buffer<f32>@mailbox",
-                "in buffer<u8>@vram",
-                "in buffer<u8>@mailbox",
-                "out buffer<bf16>@vram",
-                "u32",
-            ],
-            "impl": {
-                "launches": [
-                    {
-                        "module": "qwen4_moe",
-                        "entry": "moe_combine_shared",
-                        "params": ["bytes<64>"],
-                        "grid": ["tokens", 1, 1],
-                        "block": [256, 1, 1],
-                        "args": [
-                            {
-                                "pack": {
-                                    "size": 64,
-                                    "fields": [
-                                        {"at": 0, "param": 0},
-                                        {"at": 8, "param": 1},
-                                        {"at": 16, "param": 2},
-                                        {"at": 24, "param": 3},
-                                        {"at": 32, "param": 4},
-                                        {"at": 40, "param": 5},
-                                        {"at": 48, "param": 6},
-                                        {"at": 56, "param": 7},
                                     ],
                                 }
                             }

@@ -1659,6 +1659,104 @@ def test_gpu_fused_gemm_and_moe_ops(cu: CudaDriver, kernels_dir: Path, rng: np.r
     print("L0 GPU fused GEMM & MoE ops (hc_down_silu_inj_mma_sk8, hc_up_mix_mma_g256, out_proj_hc_combine_bf16, moe_router_gemv_g256, moe_topk_plan_and_publish, moe_combine_shared_hc): PASS")
 
 
+def test_gpu_moe_prefill_bm32(cu: CudaDriver, rng: np.random.Generator) -> None:
+    """Verify high-occupancy BM=32 `moe_gpu_nvfp4_{gate_up,down}_prefill` + 32-slice scatter across cnt in {3,8,12,24,35,40}."""
+    tokens = 40
+    max_slots = 64
+    x_in = round_bf16(rng.normal(0.0, 0.35, size=(tokens, HIDDEN)).astype(np.float32))
+    # Build deterministic skewed routing exercising cnt <= 8 (3, 8), cnt in 9..16 (12), cnt in 17..32 (24), and cnt > 32 (35, 40)
+    top_ids = np.zeros((tokens, TOP_K), dtype=np.int32)
+    top_w = np.full((tokens, TOP_K), 1.0 / TOP_K, dtype=np.float32)
+    for t in range(tokens):
+        e0 = 0  # cnt = 40 (> 32, multi-tile m_tile=0,1)
+        e1 = 1 if t < 35 else 10  # e1: cnt=35 (>32), e10: cnt=5 (<=8)
+        e2 = 2 if t < 24 else 11  # e2: cnt=24 (17..32), e11: cnt=16 (9..16)
+        e3 = 3 if t < 12 else 12  # e3: cnt=12 (9..16), e12: cnt=28 (17..32)
+        e4 = 4 if t < 8 else (13 + (t - 8) // 8)  # e4: cnt=8 (<=8), e13..16: cnt=8
+        e5 = 5 if t < 3 else (20 + (t - 3) // 19)  # e5: cnt=3 (<=8)
+        e6 = 30 + (t % 2)  # cnt=20 each
+        e7 = 40 + (t % 4)  # cnt=10 each
+        top_ids[t] = [e0, e1, e2, e3, e4, e5, e6, e7]
+
+    uniq = sorted(set(top_ids.ravel().tolist()))
+    host_experts = bytearray(NUM_EXPERTS * EXPERT_BYTES)
+    scale2 = np.zeros((NUM_EXPERTS, 3), dtype=np.float32)
+    refs: dict[int, dict[str, np.ndarray]] = {}
+    for eid in uniq:
+        blob, s2, ref = make_synthetic_expert_blob(rng)
+        host_experts[eid * EXPERT_BYTES : (eid + 1) * EXPERT_BYTES] = blob
+        scale2[eid] = s2
+        refs[eid] = ref
+
+    d_x = cu.alloc(x_in.size * 2)
+    d_tids = cu.alloc(top_ids.nbytes)
+    d_tw = cu.alloc(top_w.nbytes)
+    d_hexp = cu.alloc(len(host_experts), zero=False)
+    d_cache = cu.alloc(max_slots * EXPERT_BYTES)
+    d_s2 = cu.alloc(scale2.nbytes)
+    d_owner = cu.alloc(max_slots * 4)
+    d_e2s = cu.alloc(NUM_EXPERTS * 4)
+    d_ts = cu.alloc(max_slots * 8)
+    d_clk = cu.alloc(16)
+    d_cap = cu.alloc(8)
+    d_pol = cu.alloc(8)
+    d_gplan = cu.alloc(GPU_PLAN_BYTES)
+    d_cplan = cu.alloc(CPU_PLAN_BYTES)
+    d_iox = cu.alloc(tokens * HIDDEN * 2)
+    d_cdone = cu.alloc(8)
+    d_cready = cu.alloc(8)
+    d_dplan = cu.alloc((1 + NUM_EXPERTS * 3) * 8)
+    d_gint_pf = cu.alloc(MAX_ASSIGN * MOE_INTER * 2)
+    d_gsl_pf = cu.alloc(MAX_ASSIGN * HIDDEN * 4)
+    d_gint_ref = cu.alloc(MAX_ASSIGN * MOE_INTER * 2)
+    d_gsl_ref = cu.alloc(MAX_ASSIGN * HIDDEN * 4)
+
+    cu.copy_htod(d_x, f32_to_bf16_u16(x_in).tobytes())
+    cu.copy_htod(d_tids, top_ids.tobytes())
+    cu.copy_htod(d_tw, top_w.tobytes())
+    cu.copy_htod(d_hexp, host_experts)
+    cu.copy_htod(d_s2, scale2.tobytes())
+    cu.copy_htod(d_cap, struct.pack("<Q", max_slots * EXPERT_BYTES))
+    cu.copy_htod(d_pol, struct.pack("<II", 65536, 0))
+
+    cu.launch("qwen4_moe", "moe_init_cache_tables", (1, 1, 1), (256, 1, 1), [ctypes.c_uint64(d_owner), ctypes.c_uint64(d_e2s), ctypes.c_uint64(d_ts), ctypes.c_uint64(d_clk), ctypes.c_uint32(max_slots), ctypes.c_uint32(1)])
+    launch_pack(
+        cu, "qwen4_moe", "moe_plan_and_publish", (1, 1, 1), (256, 1, 1),
+        struct.pack(
+            "<QQQQQQQQQQQQQQQIIIIII",
+            d_x, d_tids, d_tw, d_cap, d_pol, d_owner, d_e2s, d_ts, d_clk, d_gplan, d_cplan, d_iox, d_cdone, d_cready, d_dplan,
+            0, tokens, max_slots, 0, 65536, 0,
+        ),
+    )
+    cu.launch("qwen4_moe", "moe_uva_gather_experts", (64, 1, 1), (256, 1, 1), [ctypes.c_uint64(d_hexp), ctypes.c_uint64(d_cache), ctypes.c_uint64(d_gplan), ctypes.c_uint32(0)])
+    launch_pack(cu, "qwen4_moe", "moe_gpu_nvfp4_gate_up_prefill", (256, 1, 1), (256, 1, 1), struct.pack("<QQQQQIIQ", d_x, d_cache, d_s2, d_gplan, d_gint_pf, 0, 0, 0))
+    launch_pack(cu, "qwen4_moe", "moe_gpu_nvfp4_down_prefill", (256, 1, 1), (256, 1, 1), struct.pack("<QQQQQIIQ", d_gint_pf, d_cache, d_s2, d_gplan, d_gsl_pf, 0, 0, 0))
+    launch_pack(cu, "qwen4_moe", "moe_gpu_nvfp4_gate_up", (128, 1, 1), (256, 1, 1), struct.pack("<QQQQQIIQ", d_x, d_cache, d_s2, d_gplan, d_gint_ref, 0, 0, 0))
+    launch_pack(cu, "qwen4_moe", "moe_gpu_nvfp4_down", (128, 1, 1), (256, 1, 1), struct.pack("<QQQQQIIQ", d_gint_ref, d_cache, d_s2, d_gplan, d_gsl_ref, 0, 0, 0))
+    cu.synchronize()
+
+    got_pf = np.frombuffer(cu.copy_dtoh(d_gsl_pf, tokens * TOP_K * HIDDEN * 4), dtype=np.float32).reshape(tokens, TOP_K, HIDDEN)
+    got_ref = np.frombuffer(cu.copy_dtoh(d_gsl_ref, tokens * TOP_K * HIDDEN * 4), dtype=np.float32).reshape(tokens, TOP_K, HIDDEN)
+    # Check cnt <= 8 experts (k=4 for t<8 -> e4 cnt=8; k=5 for t<3 -> e5 cnt=3) are BIT-EXACT!
+    assert np.array_equal(got_pf[:8, 4], got_ref[:8, 4]), "prefill Path 1 (cnt=8) must be bit-exact with decode Path 1!"
+    assert np.array_equal(got_pf[:3, 5], got_ref[:3, 5]), "prefill Path 1 (cnt=3) must be bit-exact with decode Path 1!"
+    # Check full FP64 NumPy math parity across all 40 tokens x 8 slots!
+    max_err_np = 0.0
+    for t in range(tokens):
+        xv = x_in[t].astype(np.float64)
+        for k in range(TOP_K):
+            eid = int(top_ids[t, k])
+            g = xv @ refs[eid]["gate"].astype(np.float64).T
+            u = xv @ refs[eid]["up"].astype(np.float64).T
+            h = round_bf16((silu(g) * u).astype(np.float32)).astype(np.float64)
+            ref_v = ((h @ refs[eid]["down"].astype(np.float64).T) * float(top_w[t, k])).astype(np.float32)
+            max_err_np = max(max_err_np, float(np.max(np.abs(got_pf[t, k] - ref_v))))
+    max_diff_pf_ref = float(np.max(np.abs(got_pf - got_ref)))
+    assert max_err_np < 2e-2, f"moe_gpu_nvfp4_prefill vs NumPy FP64 mismatch: {max_err_np}"
+    assert max_diff_pf_ref < 5e-3, f"moe_gpu_nvfp4_prefill vs decode MMA mismatch: {max_diff_pf_ref}"
+    print(f"L0 GPU prefill BM=32 MoE (cnt 3..40, 32-slice scatter): PASS (vs_fp64={max_err_np:.3e}, vs_bm16={max_diff_pf_ref:.3e}, cnt<=8 bit-exact)")
+
+
 def test_all_gpu_cubins(kernels_dir: Path | None = None, gpu: int = 0) -> None:
     kdir = discover_kernels_dir(kernels_dir)
     rng = np.random.default_rng(1234)
@@ -1670,6 +1768,7 @@ def test_all_gpu_cubins(kernels_dir: Path | None = None, gpu: int = 0) -> None:
         test_gpu_qsa_ops(cu, rng)
         test_gpu_moe_and_cpu_parity(cu, kdir, rng)
         test_gpu_fused_gemm_and_moe_ops(cu, kdir, rng)
+        test_gpu_moe_prefill_bm32(cu, rng)
 
 
 def main() -> None:
