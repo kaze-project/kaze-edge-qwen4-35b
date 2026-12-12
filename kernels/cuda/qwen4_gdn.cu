@@ -45,29 +45,33 @@ __device__ __forceinline__ float warp_reduce_sum(float v) {
 
 extern "C" {
 
-// Packed launch struct for `gdn_conv1d_silu` (80 B).
+// Packed launch struct for `gdn_conv1d_silu` (112 B).
 struct GdnConvArgs {
-    const __nv_bfloat16* qkv_in; // [tokens, 8192]
-    const __nv_bfloat16* conv_w; // [8192, 4]
-    const int32_t* position;     // [tokens]
-    const int32_t* slot;         // [1]
-    uint8_t* rec_state;          // per_seq state base
-    __nv_bfloat16* qkv_out;      // [tokens, 8192]
+    const __nv_bfloat16* qkv_in;      // [tokens, in_stride] (qkv at +0, z at +8192, a at +12288, b at +12320)
+    const __nv_bfloat16* conv_w;      // [8192, 4]
+    const int32_t* position;          // [tokens]
+    const int32_t* slot;              // [1]
+    uint8_t* rec_state;               // per_seq state base
+    __nv_bfloat16* qkv_out;           // [tokens, 8192]
+    __nv_bfloat16* spec_gdn_qkv;      // optional [num_gdn, 8, 8192] (nullptr when not staging)
+    __nv_bfloat16* spec_gdn_qkv_conv; // optional [num_gdn, 8, 8192]
+    __nv_bfloat16* spec_gdn_a;        // optional [num_gdn, 8, 32]
+    __nv_bfloat16* spec_gdn_b;        // optional [num_gdn, 8, 32]
     uint64_t rec_slot_stride;
     uint64_t off_gdn_conv;
     uint32_t gdn_layer_idx;
     uint32_t tokens;
     uint32_t commit_state;
-    uint32_t pad;
+    uint32_t in_stride; // 0 => 8192; 12352 => fused gdn_in_all
 };
-static_assert(sizeof(GdnConvArgs) == 80u, "GdnConvArgs size mismatch");
+static_assert(sizeof(GdnConvArgs) == 112u, "GdnConvArgs size mismatch");
 
 // Packed launch struct for `gdn_recurrence_f32` (128 B).
 struct GdnRecurrenceArgs {
     const __nv_bfloat16* qkv_conv; // [tokens, 8192] (Q:2048, K:2048, V:4096)
-    const __nv_bfloat16* z_in;     // [tokens, 4096]
-    const __nv_bfloat16* a_in;     // [tokens, 32]
-    const __nv_bfloat16* b_in;     // [tokens, 32]
+    const __nv_bfloat16* z_in;     // [tokens, z_stride]
+    const __nv_bfloat16* a_in;     // [tokens, ab_stride]
+    const __nv_bfloat16* b_in;     // [tokens, ab_stride]
     const __nv_bfloat16* a_log;    // [32]
     const __nv_bfloat16* dt_bias;  // [32]
     const __nv_bfloat16* norm_w;   // [128] (standard `w` RMSNormGated with sigmoid gate!)
@@ -80,18 +84,20 @@ struct GdnRecurrenceArgs {
     uint32_t gdn_layer_idx;
     uint32_t tokens;
     uint32_t commit_state;
-    uint32_t pad;
-    uint64_t pad2;
+    uint32_t z_stride;  // 0 => 4096; 12352 => fused gdn_in_all
+    uint32_t ab_stride; // 0 => 32; 12352 => fused gdn_in_all
+    uint32_t pad2;
 };
 static_assert(sizeof(GdnRecurrenceArgs) == 128u, "GdnRecurrenceArgs size mismatch");
 
-// Causal depthwise conv1d (kernel_size=4, state_len=3) + SiLU on [tokens, 8192].
+// Causal depthwise conv1d (kernel_size=4, state_len=3) + SiLU on [tokens, 8192] (+ optional spec staging).
 // Grid: (32, 1, 1), Block: (256, 1, 1) -> 1 thread per channel in 0..8191.
 __global__ void gdn_conv1d_silu(GdnConvArgs a) {
     uint32_t ch = blockIdx.x * blockDim.x + threadIdx.x;
     if (ch >= kGdnConvDim) {
         return;
     }
+    uint32_t stride = (a.in_stride != 0u) ? a.in_stride : kGdnConvDim;
 
     int32_t sl = a.slot[0];
     int32_t pos0 = a.position[0];
@@ -115,15 +121,16 @@ __global__ void gdn_conv1d_silu(GdnConvArgs a) {
 
     uint32_t t = 0u;
     for (; t + 7u < a.tokens; t += 8u) {
+        uint64_t in0 = static_cast<uint64_t>(t) * stride + ch;
         uint64_t idx0 = static_cast<uint64_t>(t) * kGdnConvDim + ch;
-        __nv_bfloat16 raw0 = a.qkv_in[idx0 + 0u * kGdnConvDim];
-        __nv_bfloat16 raw1 = a.qkv_in[idx0 + 1u * kGdnConvDim];
-        __nv_bfloat16 raw2 = a.qkv_in[idx0 + 2u * kGdnConvDim];
-        __nv_bfloat16 raw3 = a.qkv_in[idx0 + 3u * kGdnConvDim];
-        __nv_bfloat16 raw4 = a.qkv_in[idx0 + 4u * kGdnConvDim];
-        __nv_bfloat16 raw5 = a.qkv_in[idx0 + 5u * kGdnConvDim];
-        __nv_bfloat16 raw6 = a.qkv_in[idx0 + 6u * kGdnConvDim];
-        __nv_bfloat16 raw7 = a.qkv_in[idx0 + 7u * kGdnConvDim];
+        __nv_bfloat16 raw0 = a.qkv_in[in0 + 0u * static_cast<uint64_t>(stride)];
+        __nv_bfloat16 raw1 = a.qkv_in[in0 + 1u * static_cast<uint64_t>(stride)];
+        __nv_bfloat16 raw2 = a.qkv_in[in0 + 2u * static_cast<uint64_t>(stride)];
+        __nv_bfloat16 raw3 = a.qkv_in[in0 + 3u * static_cast<uint64_t>(stride)];
+        __nv_bfloat16 raw4 = a.qkv_in[in0 + 4u * static_cast<uint64_t>(stride)];
+        __nv_bfloat16 raw5 = a.qkv_in[in0 + 5u * static_cast<uint64_t>(stride)];
+        __nv_bfloat16 raw6 = a.qkv_in[in0 + 6u * static_cast<uint64_t>(stride)];
+        __nv_bfloat16 raw7 = a.qkv_in[in0 + 7u * static_cast<uint64_t>(stride)];
 
         float x0 = __bfloat162float(raw0);
         float x1 = __bfloat162float(raw1);
@@ -143,24 +150,77 @@ __global__ void gdn_conv1d_silu(GdnConvArgs a) {
         float c6 = w0 * x3 + w1 * x4 + w2 * x5 + w3 * x6;
         float c7 = w0 * x4 + w1 * x5 + w2 * x6 + w3 * x7;
 
-        a.qkv_out[idx0 + 0u * kGdnConvDim] = __float2bfloat16(silu_dev(c0));
-        a.qkv_out[idx0 + 1u * kGdnConvDim] = __float2bfloat16(silu_dev(c1));
-        a.qkv_out[idx0 + 2u * kGdnConvDim] = __float2bfloat16(silu_dev(c2));
-        a.qkv_out[idx0 + 3u * kGdnConvDim] = __float2bfloat16(silu_dev(c3));
-        a.qkv_out[idx0 + 4u * kGdnConvDim] = __float2bfloat16(silu_dev(c4));
-        a.qkv_out[idx0 + 5u * kGdnConvDim] = __float2bfloat16(silu_dev(c5));
-        a.qkv_out[idx0 + 6u * kGdnConvDim] = __float2bfloat16(silu_dev(c6));
-        a.qkv_out[idx0 + 7u * kGdnConvDim] = __float2bfloat16(silu_dev(c7));
+        __nv_bfloat16 o0 = __float2bfloat16(silu_dev(c0));
+        __nv_bfloat16 o1 = __float2bfloat16(silu_dev(c1));
+        __nv_bfloat16 o2 = __float2bfloat16(silu_dev(c2));
+        __nv_bfloat16 o3 = __float2bfloat16(silu_dev(c3));
+        __nv_bfloat16 o4 = __float2bfloat16(silu_dev(c4));
+        __nv_bfloat16 o5 = __float2bfloat16(silu_dev(c5));
+        __nv_bfloat16 o6 = __float2bfloat16(silu_dev(c6));
+        __nv_bfloat16 o7 = __float2bfloat16(silu_dev(c7));
+
+        a.qkv_out[idx0 + 0u * kGdnConvDim] = o0;
+        a.qkv_out[idx0 + 1u * kGdnConvDim] = o1;
+        a.qkv_out[idx0 + 2u * kGdnConvDim] = o2;
+        a.qkv_out[idx0 + 3u * kGdnConvDim] = o3;
+        a.qkv_out[idx0 + 4u * kGdnConvDim] = o4;
+        a.qkv_out[idx0 + 5u * kGdnConvDim] = o5;
+        a.qkv_out[idx0 + 6u * kGdnConvDim] = o6;
+        a.qkv_out[idx0 + 7u * kGdnConvDim] = o7;
+
+        if (t == 0u && a.spec_gdn_qkv != nullptr) {
+            uint64_t s_base = static_cast<uint64_t>(a.gdn_layer_idx) * 8u * kGdnConvDim + ch;
+            a.spec_gdn_qkv[s_base + 0u * kGdnConvDim] = raw0;
+            a.spec_gdn_qkv[s_base + 1u * kGdnConvDim] = raw1;
+            a.spec_gdn_qkv[s_base + 2u * kGdnConvDim] = raw2;
+            a.spec_gdn_qkv[s_base + 3u * kGdnConvDim] = raw3;
+            a.spec_gdn_qkv[s_base + 4u * kGdnConvDim] = raw4;
+            a.spec_gdn_qkv[s_base + 5u * kGdnConvDim] = raw5;
+            a.spec_gdn_qkv[s_base + 6u * kGdnConvDim] = raw6;
+            a.spec_gdn_qkv[s_base + 7u * kGdnConvDim] = raw7;
+
+            a.spec_gdn_qkv_conv[s_base + 0u * kGdnConvDim] = o0;
+            a.spec_gdn_qkv_conv[s_base + 1u * kGdnConvDim] = o1;
+            a.spec_gdn_qkv_conv[s_base + 2u * kGdnConvDim] = o2;
+            a.spec_gdn_qkv_conv[s_base + 3u * kGdnConvDim] = o3;
+            a.spec_gdn_qkv_conv[s_base + 4u * kGdnConvDim] = o4;
+            a.spec_gdn_qkv_conv[s_base + 5u * kGdnConvDim] = o5;
+            a.spec_gdn_qkv_conv[s_base + 6u * kGdnConvDim] = o6;
+            a.spec_gdn_qkv_conv[s_base + 7u * kGdnConvDim] = o7;
+
+            if (ch < kGdnVHeads && a.spec_gdn_a != nullptr && a.spec_gdn_b != nullptr) {
+                uint64_t ab_dst = static_cast<uint64_t>(a.gdn_layer_idx) * 8u * kGdnVHeads + ch;
+#pragma unroll
+                for (uint32_t k = 0u; k < 8u; ++k) {
+                    uint64_t row_off = static_cast<uint64_t>(k) * stride;
+                    a.spec_gdn_a[ab_dst + k * kGdnVHeads] = a.qkv_in[row_off + 12288u + ch];
+                    a.spec_gdn_b[ab_dst + k * kGdnVHeads] = a.qkv_in[row_off + 12320u + ch];
+                }
+            }
+        }
 
         h0 = x5;
         h1 = x6;
         h2 = x7;
     }
     for (; t < a.tokens; ++t) {
+        uint64_t in_idx = static_cast<uint64_t>(t) * stride + ch;
         uint64_t idx = static_cast<uint64_t>(t) * kGdnConvDim + ch;
-        float x_cur = __bfloat162float(a.qkv_in[idx]);
+        __nv_bfloat16 raw = a.qkv_in[in_idx];
+        float x_cur = __bfloat162float(raw);
         float conv = w0 * h0 + w1 * h1 + w2 * h2 + w3 * x_cur;
-        a.qkv_out[idx] = __float2bfloat16(silu_dev(conv));
+        __nv_bfloat16 o_cur = __float2bfloat16(silu_dev(conv));
+        a.qkv_out[idx] = o_cur;
+        if (a.spec_gdn_qkv != nullptr && t < 8u) {
+            uint64_t s_off = (static_cast<uint64_t>(a.gdn_layer_idx) * 8u + t) * kGdnConvDim + ch;
+            a.spec_gdn_qkv[s_off] = raw;
+            a.spec_gdn_qkv_conv[s_off] = o_cur;
+            if (ch < kGdnVHeads && a.spec_gdn_a != nullptr && a.spec_gdn_b != nullptr) {
+                uint64_t ab_off = (static_cast<uint64_t>(a.gdn_layer_idx) * 8u + t) * kGdnVHeads + ch;
+                a.spec_gdn_a[ab_off] = a.qkv_in[static_cast<uint64_t>(t) * stride + 12288u + ch];
+                a.spec_gdn_b[ab_off] = a.qkv_in[static_cast<uint64_t>(t) * stride + 12320u + ch];
+            }
+        }
         h0 = h1;
         h1 = h2;
         h2 = x_cur;
@@ -231,6 +291,8 @@ __global__ void __launch_bounds__(512, 1) gdn_recurrence_f32(GdnRecurrenceArgs a
     }
 
     constexpr float kInvSqrtD = 0.08838834764831845f; // 1 / sqrt(128)
+    uint32_t z_stride = (a.z_stride != 0u) ? a.z_stride : 4096u;
+    uint32_t ab_stride = (a.ab_stride != 0u) ? a.ab_stride : kGdnVHeads;
 
     for (uint32_t t0 = 0u; t0 < a.tokens; t0 += kGdnRecBatch) {
         uint32_t bn = a.tokens - t0;
@@ -260,8 +322,8 @@ __global__ void __launch_bounds__(512, 1) gdn_recurrence_f32(GdnRecurrenceArgs a
                 s_q[tok][2][lane] = (q2 * inv_q) * kInvSqrtD;
                 s_q[tok][3][lane] = (q3 * inv_q) * kInvSqrtD;
                 if (lane == 0u) {
-                    float a_val = __bfloat162float(a.a_in[static_cast<uint64_t>(t) * kGdnVHeads + hv]);
-                    float b_val = __bfloat162float(a.b_in[static_cast<uint64_t>(t) * kGdnVHeads + hv]);
+                    float a_val = __bfloat162float(a.a_in[static_cast<uint64_t>(t) * ab_stride + hv]);
+                    float b_val = __bfloat162float(a.b_in[static_cast<uint64_t>(t) * ab_stride + hv]);
                     float g = neg_exp_a_log * softplus_dev(a_val + dt_b);
                     s_decay[tok] = expf(g);
                     s_beta[tok] = sigmoid_dev(b_val);
@@ -339,8 +401,8 @@ __global__ void __launch_bounds__(512, 1) gdn_recurrence_f32(GdnRecurrenceArgs a
             s_v[tok][64u + lane] = v2;
             s_v[tok][96u + lane] = v3;
             if (lane == 0u) {
-                float a_val = __bfloat162float(a.a_in[static_cast<uint64_t>(t) * kGdnVHeads + hv]);
-                float b_val = __bfloat162float(a.b_in[static_cast<uint64_t>(t) * kGdnVHeads + hv]);
+                float a_val = __bfloat162float(a.a_in[static_cast<uint64_t>(t) * ab_stride + hv]);
+                float b_val = __bfloat162float(a.b_in[static_cast<uint64_t>(t) * ab_stride + hv]);
                 float g = neg_exp_a_log * softplus_dev(a_val + dt_b);
                 s_decay[tok] = expf(g);
                 s_beta[tok] = sigmoid_dev(b_val);
@@ -433,10 +495,11 @@ __global__ void __launch_bounds__(512, 1) gdn_recurrence_f32(GdnRecurrenceArgs a
             float inv_rms = rsqrtf(sum_sq * (1.0f / static_cast<float>(kGdnHeadDim)) + 1e-6f);
 
             uint64_t row_off = static_cast<uint64_t>(t) * 4096u + hv * kGdnHeadDim;
-            __nv_bfloat16 zb0 = a.z_in[row_off + 0u + lane];
-            __nv_bfloat16 zb1 = a.z_in[row_off + 32u + lane];
-            __nv_bfloat16 zb2 = a.z_in[row_off + 64u + lane];
-            __nv_bfloat16 zb3 = a.z_in[row_off + 96u + lane];
+            uint64_t z_off = static_cast<uint64_t>(t) * z_stride + hv * kGdnHeadDim;
+            __nv_bfloat16 zb0 = a.z_in[z_off + 0u + lane];
+            __nv_bfloat16 zb1 = a.z_in[z_off + 32u + lane];
+            __nv_bfloat16 zb2 = a.z_in[z_off + 64u + lane];
+            __nv_bfloat16 zb3 = a.z_in[z_off + 96u + lane];
 
             float n0 = __bfloat162float(__float2bfloat16(o0 * inv_rms));
             float n1 = __bfloat162float(__float2bfloat16(o1 * inv_rms));
@@ -531,8 +594,9 @@ __global__ void __launch_bounds__(256, 1) gdn_recurrence_vsplit_f32(GdnRecurrenc
     }
 
     constexpr float kInvSqrtD = 0.08838834764831845f; // 1 / sqrt(128)
-    uint32_t ks_lo = lane >> 4u;                      // 0..1
-    uint32_t k_off = lane & 15u;                      // 0..15
+    uint32_t ab_stride = (a.ab_stride != 0u) ? a.ab_stride : kGdnVHeads;
+    uint32_t ks_lo = lane >> 4u; // 0..1
+    uint32_t k_off = lane & 15u; // 0..15
 
     for (uint32_t t0 = 0u; t0 < a.tokens; t0 += kGdnRecBatch) {
         uint32_t bn = a.tokens - t0;
@@ -561,8 +625,8 @@ __global__ void __launch_bounds__(256, 1) gdn_recurrence_vsplit_f32(GdnRecurrenc
                 s_u.qk.q[tok][4u + ks_lo][k_off] = (q2 * inv_q) * kInvSqrtD;
                 s_u.qk.q[tok][6u + ks_lo][k_off] = (q3 * inv_q) * kInvSqrtD;
                 if (lane == 0u) {
-                    float a_val = __bfloat162float(a.a_in[static_cast<uint64_t>(t) * kGdnVHeads + hv]);
-                    float b_val = __bfloat162float(a.b_in[static_cast<uint64_t>(t) * kGdnVHeads + hv]);
+                    float a_val = __bfloat162float(a.a_in[static_cast<uint64_t>(t) * ab_stride + hv]);
+                    float b_val = __bfloat162float(a.b_in[static_cast<uint64_t>(t) * ab_stride + hv]);
                     float g = neg_exp_a_log * softplus_dev(a_val + dt_b);
                     s_decay[tok] = expf(g);
                     s_beta[tok] = sigmoid_dev(b_val);
@@ -628,8 +692,8 @@ __global__ void __launch_bounds__(256, 1) gdn_recurrence_vsplit_f32(GdnRecurrenc
                 s_u.qk.k[tok][6u + ks_lo][k_off] = k3 * inv_k;
                 s_v[tok][lane] = vv;
                 if (lane == 0u) {
-                    float a_val = __bfloat162float(a.a_in[static_cast<uint64_t>(t) * kGdnVHeads + hv]);
-                    float b_val = __bfloat162float(a.b_in[static_cast<uint64_t>(t) * kGdnVHeads + hv]);
+                    float a_val = __bfloat162float(a.a_in[static_cast<uint64_t>(t) * ab_stride + hv]);
+                    float b_val = __bfloat162float(a.b_in[static_cast<uint64_t>(t) * ab_stride + hv]);
                     float g = neg_exp_a_log * softplus_dev(a_val + dt_b);
                     s_decay[tok] = expf(g);
                     s_beta[tok] = sigmoid_dev(b_val);
@@ -734,7 +798,7 @@ __global__ void __launch_bounds__(256, 1) gdn_recurrence_vsplit_f32(GdnRecurrenc
 // In-place standard-`w` RMSNorm + `sigmoid(z)` gate on `gdn_out [tokens, 32, 128]`.
 // Grid: (tokens, 32, 1), Block: (32, 1, 1) -> 1 warp per (token, V-head), 0 SMEM, 0 barriers, bit-exact with Phase 3.
 __global__ void gdn_rmsnorm_gated(__nv_bfloat16* __restrict__ out_buf, const __nv_bfloat16* __restrict__ z_in,
-                                  const __nv_bfloat16* __restrict__ norm_w, uint32_t tokens) {
+                                  const __nv_bfloat16* __restrict__ norm_w, uint32_t tokens, uint32_t z_stride) {
     uint32_t t = blockIdx.x;
     uint32_t hv = blockIdx.y;
     uint32_t lane = threadIdx.x;
@@ -742,7 +806,9 @@ __global__ void gdn_rmsnorm_gated(__nv_bfloat16* __restrict__ out_buf, const __n
         return;
     }
 
+    uint32_t zs = (z_stride != 0u) ? z_stride : 4096u;
     uint64_t row_off = static_cast<uint64_t>(t) * 4096u + hv * kGdnHeadDim;
+    uint64_t z_off = static_cast<uint64_t>(t) * zs + hv * kGdnHeadDim;
     float o0 = __bfloat162float(out_buf[row_off + 0u + lane]);
     float o1 = __bfloat162float(out_buf[row_off + 32u + lane]);
     float o2 = __bfloat162float(out_buf[row_off + 64u + lane]);
@@ -760,10 +826,10 @@ __global__ void gdn_rmsnorm_gated(__nv_bfloat16* __restrict__ out_buf, const __n
     float w2 = __bfloat162float(norm_w[64u + lane]);
     float w3 = __bfloat162float(norm_w[96u + lane]);
 
-    float z0 = __bfloat162float(z_in[row_off + 0u + lane]);
-    float z1 = __bfloat162float(z_in[row_off + 32u + lane]);
-    float z2 = __bfloat162float(z_in[row_off + 64u + lane]);
-    float z3 = __bfloat162float(z_in[row_off + 96u + lane]);
+    float z0 = __bfloat162float(z_in[z_off + 0u + lane]);
+    float z1 = __bfloat162float(z_in[z_off + 32u + lane]);
+    float z2 = __bfloat162float(z_in[z_off + 64u + lane]);
+    float z3 = __bfloat162float(z_in[z_off + 96u + lane]);
 
     float n0 = __bfloat162float(__float2bfloat16(o0 * inv_rms));
     float n1 = __bfloat162float(__float2bfloat16(o1 * inv_rms));

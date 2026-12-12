@@ -36,6 +36,7 @@ GDN_CONV_DIM = 8192
 GDN_V_DIM = 4096
 GDN_V_HEADS = 32
 GDN_HEAD_DIM = 128
+GDN_IN_ALL = GDN_CONV_DIM + GDN_V_DIM + GDN_V_HEADS + GDN_V_HEADS  # 12352 (qkv + z + a + b)
 
 QSA_Q_HEADS = 16
 QSA_KV_HEADS = 2
@@ -44,6 +45,7 @@ QSA_Q_OUT = QSA_Q_HEADS * QSA_HEAD_DIM * 2  # 8192 (Q + gate interleaved per hea
 QSA_KV_OUT = QSA_KV_HEADS * QSA_HEAD_DIM  # 512
 QSA_O_IN = QSA_Q_HEADS * QSA_HEAD_DIM  # 4096
 QSA_IDX_OUT = 640  # 4*128 Q + 1*128 K
+QSA_QKV_IDX = QSA_Q_OUT + QSA_KV_OUT + QSA_KV_OUT + QSA_IDX_OUT  # 9856 (q_and_gate + k + v + idx_qk)
 QSA_ROPE_HALF = 32  # partial rotary dim 64 / 2
 QSA_PAGE_TOKENS = 16
 QSA_COMPRESS_RATIO = 4
@@ -51,6 +53,7 @@ QSA_COMPRESS_RATIO = 4
 NUM_EXPERTS = 256
 TOP_K = 8
 MOE_INTER = 512
+MOE_SH_GATE_UP = MOE_INTER * 2  # 1024 (gate + up)
 EXPERT_BYTES = 1769472  # 3 * (524288 + 65536)
 
 PLE_SHARDS = 128
@@ -70,7 +73,10 @@ DFLASH_KV_HEADS = 2
 DFLASH_HEAD_DIM = 128
 DFLASH_ROPE_HALF = 64
 DFLASH_KV_OUT = DFLASH_KV_HEADS * DFLASH_HEAD_DIM  # 256
+DFLASH_QKV_OUT = HIDDEN + DFLASH_KV_OUT * 2  # 2560 (q + k + v)
+DFLASH_CTX_KV_OUT = DFLASH_KV_OUT * 2  # 512 (k + v)
 DFLASH_MLP_INTER = 6144
+DFLASH_MLP_GATE_UP = DFLASH_MLP_INTER * 2  # 12288 (gate + up)
 DFLASH_CONV_OUT = 512
 DFLASH_RING_SLOTS = 2064  # 2048 sliding window + 16 slack
 DFLASH_TOP_K = 16
@@ -356,6 +362,7 @@ def add_hc_calls(
     tok_arg: dict[str, Any],
     gemm_op: str = "gemm_bf16_tn",
     after_prev: list[int] | None = None,
+    fused_decode: bool = False,
 ) -> None:
     c0: dict[str, Any] = {
         "label": f"{prefix}.hc_norm",
@@ -371,6 +378,57 @@ def add_hc_calls(
     if after_prev:
         c0["after"] = after_prev
     calls.append(c0)
+
+    if fused_decode:
+        if has_inject:
+            calls.append(
+                {
+                    "label": f"{prefix}.hc_down_silu_inj",
+                    "op": "hc_down_silu_inj_mma",
+                    "lane": 0,
+                    "args": [
+                        {"buf": "h_normed"},
+                        {"buf": f"{w_prefix}.down"},
+                        {"buf": f"{w_prefix}.inject"},
+                        {"buf": "hc_low"},
+                        {"buf": "inj_w"},
+                        {"buf": "hc_splitk_part"},
+                        {"buf": "gemm_sync_cnt"},
+                        tok_arg,
+                    ],
+                }
+            )
+        else:
+            calls.append(
+                {
+                    "label": f"{prefix}.hc_down_silu",
+                    "op": "hc_down_silu_only_mma",
+                    "lane": 0,
+                    "args": [
+                        {"buf": "h_normed"},
+                        {"buf": f"{w_prefix}.down"},
+                        {"buf": "hc_low"},
+                        {"buf": "hc_splitk_part"},
+                        {"buf": "gemm_sync_cnt"},
+                        tok_arg,
+                    ],
+                }
+            )
+        calls.append(
+            {
+                "label": f"{prefix}.hc_up_mix",
+                "op": "hc_up_mix_mma",
+                "lane": 0,
+                "args": [
+                    {"buf": "hc_low"},
+                    {"buf": f"{w_prefix}.up"},
+                    {"buf": "h_normed"},
+                    {"buf": "x_mixed"},
+                    tok_arg,
+                ],
+            }
+        )
+        return
 
     calls.append(
         {
@@ -481,37 +539,22 @@ def add_dflash_ctx_materialize_calls(
     for dl in range(DFLASH_NUM_LAYERS):
         calls.append(
             {
-                "label": f"{prefix}.l{dl}.k_proj",
+                "label": f"{prefix}.l{dl}.kv_proj",
                 "op": gemm_op,
                 "lane": 0,
                 "args": [
                     {"buf": "df_ctx_norm"},
-                    {"buf": f"w.df.l{dl}.k_proj"},
-                    {"buf": "df_ctx_k"},
+                    {"buf": f"w.df.l{dl}.qkv", "offset": HIDDEN * HIDDEN * 2},
+                    {"buf": "df_ctx_kv"},
                     tok_arg,
-                    {"constant": "DFLASH_KV_OUT"},
-                    {"constant": "HIDDEN"},
-                ],
-            }
-        )
-        calls.append(
-            {
-                "label": f"{prefix}.l{dl}.v_proj",
-                "op": gemm_op,
-                "lane": 0,
-                "args": [
-                    {"buf": "df_ctx_norm"},
-                    {"buf": f"w.df.l{dl}.v_proj"},
-                    {"buf": "df_ctx_v"},
-                    tok_arg,
-                    {"constant": "DFLASH_KV_OUT"},
+                    {"constant": "DFLASH_CTX_KV_OUT"},
                     {"constant": "HIDDEN"},
                 ],
             }
         )
         store_args: list[dict[str, Any]] = [
-            {"buf": "df_ctx_k"},
-            {"buf": "df_ctx_v"},
+            {"buf": "df_ctx_kv"},
+            {"buf": "df_ctx_kv", "offset": DFLASH_KV_OUT * 2},
             {"buf": f"w.df.l{dl}.k_norm"},
             {"buf": "df_rope_cos"},
             {"buf": "df_rope_sin"},
@@ -688,7 +731,15 @@ def build_step_calls(
             )
 
         # ---- Attention / Linear-Attention HyperConnection ----
-        add_hc_calls(calls, f"l{layer}.attn", f"w.l{layer}.attn_hc", True, tok_arg, gemm_op=gemm_op)
+        add_hc_calls(
+            calls,
+            f"l{layer}.attn",
+            f"w.l{layer}.attn_hc",
+            True,
+            tok_arg,
+            gemm_op=gemm_op,
+            fused_decode=not is_prefill,
+        )
         if capture_dflash_taps and layer in tap_map:
             calls.append(
                 {
@@ -708,113 +759,59 @@ def build_step_calls(
             # ---- Gated DeltaNet ----
             calls.append(
                 {
-                    "label": f"l{layer}.gdn.qkv_proj",
+                    "label": f"l{layer}.gdn.in_proj",
                     "op": gemm_op,
                     "lane": 0,
                     "args": [
                         {"buf": "x_mixed"},
-                        {"buf": f"w.l{layer}.gdn.in_qkv"},
-                        {"buf": "gdn_qkv"},
+                        {"buf": f"w.l{layer}.gdn.in_all"},
+                        {"buf": "gdn_in_all"},
                         tok_arg,
-                        {"constant": "GDN_CONV_DIM"},
+                        {"constant": "GDN_IN_ALL"},
                         {"constant": "HIDDEN"},
-                    ],
-                }
-            )
-            calls.append(
-                {
-                    "label": f"l{layer}.gdn.z_proj",
-                    "op": gemm_op,
-                    "lane": 0,
-                    "args": [
-                        {"buf": "x_mixed"},
-                        {"buf": f"w.l{layer}.gdn.in_z"},
-                        {"buf": "gdn_z"},
-                        tok_arg,
-                        {"constant": "GDN_V_DIM"},
-                        {"constant": "HIDDEN"},
-                    ],
-                }
-            )
-            calls.append(
-                {
-                    "label": f"l{layer}.gdn.a_proj",
-                    "op": gemm_op,
-                    "lane": 0,
-                    "args": [
-                        {"buf": "x_mixed"},
-                        {"buf": f"w.l{layer}.gdn.in_a"},
-                        {"buf": "gdn_a"},
-                        tok_arg,
-                        {"constant": "GDN_V_HEADS"},
-                        {"constant": "HIDDEN"},
-                    ],
-                }
-            )
-            calls.append(
-                {
-                    "label": f"l{layer}.gdn.b_proj",
-                    "op": gemm_op,
-                    "lane": 0,
-                    "args": [
-                        {"buf": "x_mixed"},
-                        {"buf": f"w.l{layer}.gdn.in_b"},
-                        {"buf": "gdn_b"},
-                        tok_arg,
-                        {"constant": "GDN_V_HEADS"},
-                        {"constant": "HIDDEN"},
-                    ],
-                }
-            )
-            calls.append(
-                {
-                    "label": f"l{layer}.gdn.conv1d",
-                    "op": "gdn_conv1d_silu",
-                    "lane": 0,
-                    "args": [
-                        {"buf": "gdn_qkv"},
-                        {"buf": f"w.l{layer}.gdn.conv1d"},
-                        {"buf": "position"},
-                        {"buf": "slot"},
-                        {"state": "rec_state"},
-                        {"buf": "gdn_qkv_conv"},
-                        {"u32": gdn_idx},
-                        tok_arg,
-                        {"u32": commit_state},
                     ],
                 }
             )
             if stage_for_spec_commit:
                 calls.append(
                     {
-                        "label": f"l{layer}.gdn.stage_qkv",
-                        "op": "dflash_stage_gdn_qkv",
+                        "label": f"l{layer}.gdn.conv1d",
+                        "op": "gdn_conv1d_silu_stage",
                         "lane": 0,
-                        "args": [{"buf": "gdn_qkv"}, {"buf": "spec_gdn_qkv"}, {"u32": gdn_idx}],
+                        "args": [
+                            {"buf": "gdn_in_all"},
+                            {"buf": f"w.l{layer}.gdn.conv1d"},
+                            {"buf": "position"},
+                            {"buf": "slot"},
+                            {"state": "rec_state"},
+                            {"buf": "gdn_qkv_conv"},
+                            {"u32": gdn_idx},
+                            tok_arg,
+                            {"u32": commit_state},
+                            {"buf": "spec_gdn_qkv"},
+                            {"buf": "spec_gdn_qkv_conv"},
+                            {"buf": "spec_gdn_a"},
+                            {"buf": "spec_gdn_b"},
+                        ],
                     }
                 )
+            else:
                 calls.append(
                     {
-                        "label": f"l{layer}.gdn.stage_qkv_conv",
-                        "op": "dflash_stage_gdn_qkv",
+                        "label": f"l{layer}.gdn.conv1d",
+                        "op": "gdn_conv1d_silu",
                         "lane": 0,
-                        "args": [{"buf": "gdn_qkv_conv"}, {"buf": "spec_gdn_qkv_conv"}, {"u32": gdn_idx}],
-                    }
-                )
-                calls.append(
-                    {
-                        "label": f"l{layer}.gdn.stage_a",
-                        "op": "dflash_stage_gdn_ab",
-                        "lane": 0,
-                        "args": [{"buf": "gdn_a"}, {"buf": "spec_gdn_a"}, {"u32": gdn_idx}],
-                    }
-                )
-                calls.append(
-                    {
-                        "label": f"l{layer}.gdn.stage_b",
-                        "op": "dflash_stage_gdn_ab",
-                        "lane": 0,
-                        "args": [{"buf": "gdn_b"}, {"buf": "spec_gdn_b"}, {"u32": gdn_idx}],
+                        "args": [
+                            {"buf": "gdn_in_all"},
+                            {"buf": f"w.l{layer}.gdn.conv1d"},
+                            {"buf": "position"},
+                            {"buf": "slot"},
+                            {"state": "rec_state"},
+                            {"buf": "gdn_qkv_conv"},
+                            {"u32": gdn_idx},
+                            tok_arg,
+                            {"u32": commit_state},
+                        ],
                     }
                 )
             calls.append(
@@ -824,9 +821,9 @@ def build_step_calls(
                     "lane": 0,
                     "args": [
                         {"buf": "gdn_qkv_conv"},
-                        {"buf": "gdn_z"},
-                        {"buf": "gdn_a"},
-                        {"buf": "gdn_b"},
+                        {"buf": "gdn_in_all", "offset": GDN_CONV_DIM * 2},
+                        {"buf": "gdn_in_all", "offset": (GDN_CONV_DIM + GDN_V_DIM) * 2},
+                        {"buf": "gdn_in_all", "offset": (GDN_CONV_DIM + GDN_V_DIM + GDN_V_HEADS) * 2},
                         {"buf": f"w.l{layer}.gdn.a_log"},
                         {"buf": f"w.l{layer}.gdn.dt_bias"},
                         {"buf": f"w.l{layer}.gdn.norm"},
@@ -840,80 +837,51 @@ def build_step_calls(
                     ],
                 }
             )
-            calls.append(
-                {
-                    "label": f"l{layer}.gdn.out_proj",
-                    "op": gemm_op,
-                    "lane": 0,
-                    "args": [
-                        {"buf": "gdn_out"},
-                        {"buf": f"w.l{layer}.gdn.out_proj"},
-                        {"buf": "block_out"},
-                        tok_arg,
-                        {"constant": "HIDDEN"},
-                        {"constant": "GDN_V_DIM"},
-                    ],
-                }
-            )
+            if not is_prefill:
+                calls.append(
+                    {
+                        "label": f"l{layer}.gdn.out_proj_hc",
+                        "op": "out_proj_hc_combine_bf16",
+                        "lane": 0,
+                        "args": [
+                            {"buf": "gdn_out"},
+                            {"buf": f"w.l{layer}.gdn.out_proj"},
+                            {"buf": "h_streams"},
+                            {"buf": "inj_w"},
+                            tok_arg,
+                        ],
+                    }
+                )
+            else:
+                calls.append(
+                    {
+                        "label": f"l{layer}.gdn.out_proj",
+                        "op": gemm_op,
+                        "lane": 0,
+                        "args": [
+                            {"buf": "gdn_out"},
+                            {"buf": f"w.l{layer}.gdn.out_proj"},
+                            {"buf": "block_out"},
+                            tok_arg,
+                            {"constant": "HIDDEN"},
+                            {"constant": "GDN_V_DIM"},
+                        ],
+                    }
+                )
             gdn_idx += 1
         else:
             # ---- Qwen Sparse Attention (QSA) ----
             calls.append(
                 {
-                    "label": f"l{layer}.qsa.q_proj",
+                    "label": f"l{layer}.qsa.qkv_idx_proj",
                     "op": gemm_op,
                     "lane": 0,
                     "args": [
                         {"buf": "x_mixed"},
-                        {"buf": f"w.l{layer}.qsa.q_proj"},
-                        {"buf": "qsa_qg"},
+                        {"buf": f"w.l{layer}.qsa.qkv_idx"},
+                        {"buf": "qsa_qkv_idx"},
                         tok_arg,
-                        {"constant": "QSA_Q_OUT"},
-                        {"constant": "HIDDEN"},
-                    ],
-                }
-            )
-            calls.append(
-                {
-                    "label": f"l{layer}.qsa.k_proj",
-                    "op": gemm_op,
-                    "lane": 0,
-                    "args": [
-                        {"buf": "x_mixed"},
-                        {"buf": f"w.l{layer}.qsa.k_proj"},
-                        {"buf": "qsa_k"},
-                        tok_arg,
-                        {"constant": "QSA_KV_OUT"},
-                        {"constant": "HIDDEN"},
-                    ],
-                }
-            )
-            calls.append(
-                {
-                    "label": f"l{layer}.qsa.v_proj",
-                    "op": gemm_op,
-                    "lane": 0,
-                    "args": [
-                        {"buf": "x_mixed"},
-                        {"buf": f"w.l{layer}.qsa.v_proj"},
-                        {"buf": "qsa_v"},
-                        tok_arg,
-                        {"constant": "QSA_KV_OUT"},
-                        {"constant": "HIDDEN"},
-                    ],
-                }
-            )
-            calls.append(
-                {
-                    "label": f"l{layer}.qsa.idx_qk_proj",
-                    "op": gemm_op,
-                    "lane": 0,
-                    "args": [
-                        {"buf": "x_mixed"},
-                        {"buf": f"w.l{layer}.qsa.idx_qk_proj"},
-                        {"buf": "qsa_idx_qk"},
-                        tok_arg,
-                        {"constant": "QSA_IDX_OUT"},
+                        {"constant": "QSA_QKV_IDX"},
                         {"constant": "HIDDEN"},
                     ],
                 }
@@ -924,9 +892,9 @@ def build_step_calls(
                     "op": "qsa_qk_norm_rope_cache",
                     "lane": 0,
                     "args": [
-                        {"buf": "qsa_qg"},
-                        {"buf": "qsa_k"},
-                        {"buf": "qsa_v"},
+                        {"buf": "qsa_qkv_idx"},
+                        {"buf": "qsa_qkv_idx", "offset": QSA_Q_OUT * 2},
+                        {"buf": "qsa_qkv_idx", "offset": (QSA_Q_OUT + QSA_KV_OUT) * 2},
                         {"buf": f"w.l{layer}.qsa.q_norm"},
                         {"buf": f"w.l{layer}.qsa.k_norm"},
                         {"buf": "rope_cos"},
@@ -941,32 +909,46 @@ def build_step_calls(
                     ],
                 }
             )
-            calls.append(
-                {
-                    "label": f"l{layer}.qsa.idx_update",
-                    "op": "qsa_indexer_update_k",
-                    "lane": 0,
-                    "args": [
-                        {"buf": "qsa_idx_qk"},
-                        {"buf": f"w.l{layer}.qsa.idx_k_norm"},
-                        {"buf": "rope_cos"},
-                        {"buf": "rope_sin"},
-                        {"buf": "position"},
-                        {"buf": "slot"},
-                        {"state": "rec_state"},
-                        {"u32": qsa_idx},
-                        tok_arg,
-                        {"u32": commit_state},
-                    ],
-                }
-            )
+            qsa_idx_off = (QSA_Q_OUT + 2 * QSA_KV_OUT) * 2
             if stage_for_spec_commit:
                 calls.append(
                     {
-                        "label": f"l{layer}.qsa.stage_idx",
-                        "op": "dflash_stage_qsa_idx",
+                        "label": f"l{layer}.qsa.idx_update",
+                        "op": "qsa_indexer_update_k_stage",
                         "lane": 0,
-                        "args": [{"buf": "qsa_idx_qk"}, {"buf": "spec_qsa_idx_qk"}, {"u32": qsa_idx}],
+                        "args": [
+                            {"buf": "qsa_qkv_idx", "offset": qsa_idx_off},
+                            {"buf": f"w.l{layer}.qsa.idx_k_norm"},
+                            {"buf": "rope_cos"},
+                            {"buf": "rope_sin"},
+                            {"buf": "position"},
+                            {"buf": "slot"},
+                            {"state": "rec_state"},
+                            {"u32": qsa_idx},
+                            tok_arg,
+                            {"u32": commit_state},
+                            {"buf": "spec_qsa_idx_qk"},
+                        ],
+                    }
+                )
+            else:
+                calls.append(
+                    {
+                        "label": f"l{layer}.qsa.idx_update",
+                        "op": "qsa_indexer_update_k",
+                        "lane": 0,
+                        "args": [
+                            {"buf": "qsa_qkv_idx", "offset": qsa_idx_off},
+                            {"buf": f"w.l{layer}.qsa.idx_k_norm"},
+                            {"buf": "rope_cos"},
+                            {"buf": "rope_sin"},
+                            {"buf": "position"},
+                            {"buf": "slot"},
+                            {"state": "rec_state"},
+                            {"u32": qsa_idx},
+                            tok_arg,
+                            {"u32": commit_state},
+                        ],
                     }
                 )
             calls.append(
@@ -975,7 +957,7 @@ def build_step_calls(
                     "op": "qsa_indexer_score_topk",
                     "lane": 0,
                     "args": [
-                        {"buf": "qsa_idx_qk"},
+                        {"buf": "qsa_qkv_idx", "offset": qsa_idx_off},
                         {"buf": f"w.l{layer}.qsa.idx_q_norm"},
                         {"buf": "rope_cos"},
                         {"buf": "rope_sin"},
@@ -1009,128 +991,181 @@ def build_step_calls(
                     ],
                 }
             )
+            if not is_prefill:
+                calls.append(
+                    {
+                        "label": f"l{layer}.qsa.o_proj_hc",
+                        "op": "out_proj_hc_combine_bf16",
+                        "lane": 0,
+                        "args": [
+                            {"buf": "qsa_attn_out"},
+                            {"buf": f"w.l{layer}.qsa.o_proj"},
+                            {"buf": "h_streams"},
+                            {"buf": "inj_w"},
+                            tok_arg,
+                        ],
+                    }
+                )
+            else:
+                calls.append(
+                    {
+                        "label": f"l{layer}.qsa.o_proj",
+                        "op": gemm_op,
+                        "lane": 0,
+                        "args": [
+                            {"buf": "qsa_attn_out"},
+                            {"buf": f"w.l{layer}.qsa.o_proj"},
+                            {"buf": "block_out"},
+                            tok_arg,
+                            {"constant": "HIDDEN"},
+                            {"constant": "QSA_O_IN"},
+                        ],
+                    }
+                )
+            qsa_idx += 1
+
+        if is_prefill:
             calls.append(
                 {
-                    "label": f"l{layer}.qsa.o_proj",
-                    "op": gemm_op,
+                    "label": f"l{layer}.attn.hc_combine",
+                    "op": "hc_combine",
                     "lane": 0,
                     "args": [
-                        {"buf": "qsa_attn_out"},
-                        {"buf": f"w.l{layer}.qsa.o_proj"},
+                        {"buf": "h_streams"},
                         {"buf": "block_out"},
+                        {"buf": "inj_w"},
                         tok_arg,
-                        {"constant": "HIDDEN"},
-                        {"constant": "QSA_O_IN"},
                     ],
                 }
             )
-            qsa_idx += 1
-
-        calls.append(
-            {
-                "label": f"l{layer}.attn.hc_combine",
-                "op": "hc_combine",
-                "lane": 0,
-                "args": [
-                    {"buf": "h_streams"},
-                    {"buf": "block_out"},
-                    {"buf": "inj_w"},
-                    tok_arg,
-                ],
-            }
-        )
 
         # ---- MLP / MoE HyperConnection ----
-        add_hc_calls(calls, f"l{layer}.mlp", f"w.l{layer}.mlp_hc", True, tok_arg, gemm_op=gemm_op)
-
-        calls.append(
-            {
-                "label": f"l{layer}.moe.router_gemm",
-                "op": gemm_f32_op,
-                "lane": 0,
-                "args": [
-                    {"buf": "x_mixed"},
-                    {"buf": f"w.l{layer}.moe.router"},
-                    {"buf": "router_logits"},
-                    tok_arg,
-                    {"constant": "NUM_EXPERTS"},
-                    {"constant": "HIDDEN"},
-                ],
-            }
-        )
-        calls.append(
-            {
-                "label": f"l{layer}.moe.router_topk",
-                "op": "moe_router_topk",
-                "lane": 0,
-                "args": [
-                    {"buf": "router_logits"},
-                    {"buf": "top_ids"},
-                    {"buf": "top_weights"},
-                    tok_arg,
-                ],
-            }
+        add_hc_calls(
+            calls,
+            f"l{layer}.mlp",
+            f"w.l{layer}.mlp_hc",
+            True,
+            tok_arg,
+            gemm_op=gemm_op,
+            fused_decode=not is_prefill,
         )
 
-        plan_idx = len(calls)
-        calls.append(
-            {
-                "label": f"l{layer}.moe.plan_publish",
-                "op": "moe_plan_and_publish",
-                "lane": 0,
-                "triggers_worker": "cpu_moe_worker",
-                "bypass_signals": ["mb.cpu_done"],
-                "args": [
-                    {"buf": "x_mixed"},
-                    {"buf": "top_ids"},
-                    {"buf": "top_weights"},
-                    {"buf": "expert_cap"},
-                    {"buf": "offload_policy"},
-                    {"buf": "cache_slot_owner"},
-                    {"buf": "expert_to_slot"},
-                    {"buf": "slot_last_used"},
-                    {"buf": "lru_clock"},
-                    {"buf": "gpu_plan"},
-                    {"buf": "mb.cpu_plan"},
-                    {"buf": "mb.io_x"},
-                    {"buf": "mb.cpu_done"},
-                    {"buf": "mb.cpu_ready"},
-                    {"buf": "mb.dma_plan"},
-                    {"u32": layer},
-                    tok_arg,
-                    {"u32": write_dma},
-                ],
-            }
-        )
+        if not is_prefill:
+            calls.append(
+                {
+                    "label": f"l{layer}.moe.router_gemv",
+                    "op": "moe_router_gemv_g256",
+                    "lane": 0,
+                    "args": [
+                        {"buf": "x_mixed"},
+                        {"buf": f"w.l{layer}.moe.router"},
+                        {"buf": "router_logits"},
+                        tok_arg,
+                    ],
+                }
+            )
+            plan_idx = len(calls)
+            calls.append(
+                {
+                    "label": f"l{layer}.moe.topk_plan_publish",
+                    "op": "moe_topk_plan_and_publish",
+                    "lane": 0,
+                    "triggers_worker": "cpu_moe_worker",
+                    "bypass_signals": ["mb.cpu_done"],
+                    "args": [
+                        {"buf": "x_mixed"},
+                        {"buf": "router_logits"},
+                        {"buf": "expert_cap"},
+                        {"buf": "offload_policy"},
+                        {"buf": "cache_slot_owner"},
+                        {"buf": "expert_to_slot"},
+                        {"buf": "slot_last_used"},
+                        {"buf": "lru_clock"},
+                        {"buf": "gpu_plan"},
+                        {"buf": "mb.cpu_plan"},
+                        {"buf": "mb.io_x"},
+                        {"buf": "mb.cpu_done"},
+                        {"buf": "mb.cpu_ready"},
+                        {"buf": "mb.dma_plan"},
+                        {"u32": layer},
+                        tok_arg,
+                        {"u32": write_dma},
+                    ],
+                }
+            )
+        else:
+            calls.append(
+                {
+                    "label": f"l{layer}.moe.router_gemm",
+                    "op": gemm_f32_op,
+                    "lane": 0,
+                    "args": [
+                        {"buf": "x_mixed"},
+                        {"buf": f"w.l{layer}.moe.router"},
+                        {"buf": "router_logits"},
+                        tok_arg,
+                        {"constant": "NUM_EXPERTS"},
+                        {"constant": "HIDDEN"},
+                    ],
+                }
+            )
+            calls.append(
+                {
+                    "label": f"l{layer}.moe.router_topk",
+                    "op": "moe_router_topk",
+                    "lane": 0,
+                    "args": [
+                        {"buf": "router_logits"},
+                        {"buf": "top_ids"},
+                        {"buf": "top_weights"},
+                        tok_arg,
+                    ],
+                }
+            )
+            plan_idx = len(calls)
+            calls.append(
+                {
+                    "label": f"l{layer}.moe.plan_publish",
+                    "op": "moe_plan_and_publish",
+                    "lane": 0,
+                    "triggers_worker": "cpu_moe_worker",
+                    "bypass_signals": ["mb.cpu_done"],
+                    "args": [
+                        {"buf": "x_mixed"},
+                        {"buf": "top_ids"},
+                        {"buf": "top_weights"},
+                        {"buf": "expert_cap"},
+                        {"buf": "offload_policy"},
+                        {"buf": "cache_slot_owner"},
+                        {"buf": "expert_to_slot"},
+                        {"buf": "slot_last_used"},
+                        {"buf": "lru_clock"},
+                        {"buf": "gpu_plan"},
+                        {"buf": "mb.cpu_plan"},
+                        {"buf": "mb.io_x"},
+                        {"buf": "mb.cpu_done"},
+                        {"buf": "mb.cpu_ready"},
+                        {"buf": "mb.dma_plan"},
+                        {"u32": layer},
+                        tok_arg,
+                        {"u32": write_dma},
+                    ],
+                }
+            )
 
         # Shared expert on Lane 1 runs in parallel with CPU worker + PCIe expert fetch!
         calls.append(
             {
-                "label": f"l{layer}.moe.shared_gate",
+                "label": f"l{layer}.moe.shared_gate_up",
                 "op": gemm_op,
                 "lane": 1,
                 "after": [plan_idx],
                 "args": [
                     {"buf": "x_mixed"},
-                    {"buf": f"w.l{layer}.moe.sh_gate"},
-                    {"buf": "sh_gate"},
+                    {"buf": f"w.l{layer}.moe.sh_gate_up"},
+                    {"buf": "sh_gate_up"},
                     tok_arg,
-                    {"constant": "MOE_INTER"},
-                    {"constant": "HIDDEN"},
-                ],
-            }
-        )
-        calls.append(
-            {
-                "label": f"l{layer}.moe.shared_up",
-                "op": gemm_op,
-                "lane": 1,
-                "args": [
-                    {"buf": "x_mixed"},
-                    {"buf": f"w.l{layer}.moe.sh_up"},
-                    {"buf": "sh_up"},
-                    tok_arg,
-                    {"constant": "MOE_INTER"},
+                    {"constant": "MOE_SH_GATE_UP"},
                     {"constant": "HIDDEN"},
                 ],
             }
@@ -1138,9 +1173,9 @@ def build_step_calls(
         calls.append(
             {
                 "label": f"l{layer}.moe.shared_silu",
-                "op": "silu_mul_bf16",
+                "op": "silu_mul_bf16_interleaved",
                 "lane": 1,
-                "args": [{"buf": "sh_gate"}, {"buf": "sh_up"}, {"buf": "sh_inter"}, tok_arg],
+                "args": [{"buf": "sh_gate_up"}, {"buf": "sh_inter"}, tok_arg],
             }
         )
         sh_done_idx = len(calls)
@@ -1243,41 +1278,63 @@ def build_step_calls(
                 "args": [{"buf": "mb.cpu_done"}],
             }
         )
-        calls.append(
-            {
-                "label": f"l{layer}.moe.combine",
-                "op": "moe_combine_shared",
-                "lane": 0,
-                "after": [wait_cpu_idx, sh_done_idx],
-                "args": [
-                    {"buf": "x_mixed"},
-                    {"buf": "sh_out"},
-                    {"buf": f"w.l{layer}.moe.sh_gate_w"},
-                    {"buf": "gpu_slot_out"},
-                    {"buf": "mb.io_y"},
-                    {"buf": "gpu_plan"},
-                    {"buf": "mb.cpu_plan"},
-                    {"buf": "block_out"},
-                    tok_arg,
-                ],
-            }
-        )
-        calls.append(
-            {
-                "label": f"l{layer}.mlp.hc_combine",
-                "op": "hc_combine",
-                "lane": 0,
-                "args": [
-                    {"buf": "h_streams"},
-                    {"buf": "block_out"},
-                    {"buf": "inj_w"},
-                    tok_arg,
-                ],
-            }
-        )
+        if not is_prefill:
+            calls.append(
+                {
+                    "label": f"l{layer}.moe.combine_hc",
+                    "op": "moe_combine_shared_hc",
+                    "lane": 0,
+                    "after": [wait_cpu_idx, sh_done_idx],
+                    "args": [
+                        {"buf": "x_mixed"},
+                        {"buf": "sh_out"},
+                        {"buf": f"w.l{layer}.moe.sh_gate_w"},
+                        {"buf": "gpu_slot_out"},
+                        {"buf": "mb.io_y"},
+                        {"buf": "gpu_plan"},
+                        {"buf": "mb.cpu_plan"},
+                        {"buf": "h_streams"},
+                        {"buf": "inj_w"},
+                        tok_arg,
+                    ],
+                }
+            )
+        else:
+            calls.append(
+                {
+                    "label": f"l{layer}.moe.combine",
+                    "op": "moe_combine_shared",
+                    "lane": 0,
+                    "after": [wait_cpu_idx, sh_done_idx],
+                    "args": [
+                        {"buf": "x_mixed"},
+                        {"buf": "sh_out"},
+                        {"buf": f"w.l{layer}.moe.sh_gate_w"},
+                        {"buf": "gpu_slot_out"},
+                        {"buf": "mb.io_y"},
+                        {"buf": "gpu_plan"},
+                        {"buf": "mb.cpu_plan"},
+                        {"buf": "block_out"},
+                        tok_arg,
+                    ],
+                }
+            )
+            calls.append(
+                {
+                    "label": f"l{layer}.mlp.hc_combine",
+                    "op": "hc_combine",
+                    "lane": 0,
+                    "args": [
+                        {"buf": "h_streams"},
+                        {"buf": "block_out"},
+                        {"buf": "inj_w"},
+                        tok_arg,
+                    ],
+                }
+            )
 
     # ---- Final HyperConnection Mixer -> Last Row -> LM Head ----
-    add_hc_calls(calls, "final", "w.final_hc", False, tok_arg, gemm_op=gemm_op)
+    add_hc_calls(calls, "final", "w.final_hc", False, tok_arg, gemm_op=gemm_op, fused_decode=not is_prefill)
     if capture_dflash_taps and not stage_for_spec_commit:
         add_dflash_ctx_materialize_calls(calls, "dflash_ctx", tok_arg, dynamic_limit=False, gemm_op=gemm_op)
     if emit_lm_head:
@@ -1383,45 +1440,15 @@ def build_spec_decode_calls(num_layers: int, topology: str) -> list[dict[str, An
         )
         calls.append(
             {
-                "label": f"df.l{dl}.q_proj",
+                "label": f"df.l{dl}.qkv_proj",
                 "op": "gemm_bf16_tn",
                 "lane": 0,
                 "args": [
                     {"buf": "df_h"},
-                    {"buf": f"w.df.l{dl}.q_proj"},
-                    {"buf": "df_q"},
+                    {"buf": f"w.df.l{dl}.qkv"},
+                    {"buf": "df_qkv"},
                     t8,
-                    {"constant": "HIDDEN"},
-                    {"constant": "HIDDEN"},
-                ],
-            }
-        )
-        calls.append(
-            {
-                "label": f"df.l{dl}.k_proj",
-                "op": "gemm_bf16_tn",
-                "lane": 0,
-                "args": [
-                    {"buf": "df_h"},
-                    {"buf": f"w.df.l{dl}.k_proj"},
-                    {"buf": "df_k"},
-                    t8,
-                    {"constant": "DFLASH_KV_OUT"},
-                    {"constant": "HIDDEN"},
-                ],
-            }
-        )
-        calls.append(
-            {
-                "label": f"df.l{dl}.v_proj",
-                "op": "gemm_bf16_tn",
-                "lane": 0,
-                "args": [
-                    {"buf": "df_h"},
-                    {"buf": f"w.df.l{dl}.v_proj"},
-                    {"buf": "df_v"},
-                    t8,
-                    {"constant": "DFLASH_KV_OUT"},
+                    {"constant": "DFLASH_QKV_OUT"},
                     {"constant": "HIDDEN"},
                 ],
             }
@@ -1432,8 +1459,8 @@ def build_spec_decode_calls(num_layers: int, topology: str) -> list[dict[str, An
                 "op": "dflash_block_qk_norm_rope",
                 "lane": 0,
                 "args": [
-                    {"buf": "df_q"},
-                    {"buf": "df_k"},
+                    {"buf": "df_qkv"},
+                    {"buf": "df_qkv", "offset": HIDDEN * 2},
                     {"buf": f"w.df.l{dl}.q_norm"},
                     {"buf": f"w.df.l{dl}.k_norm"},
                     {"buf": "df_rope_cos"},
@@ -1453,11 +1480,12 @@ def build_spec_decode_calls(num_layers: int, topology: str) -> list[dict[str, An
                 "args": [
                     {"buf": "df_q_rot"},
                     {"buf": "df_k_rot"},
-                    {"buf": "df_v"},
+                    {"buf": "df_qkv", "offset": (HIDDEN + DFLASH_KV_OUT) * 2},
                     {"buf": "position"},
                     {"buf": "slot"},
                     {"state": "rec_state"},
                     {"buf": "df_attn_out"},
+                    {"buf": "gemm_sync_cnt", "offset": 48 * 4},
                     {"u32": dl},
                     t8,
                 ],
@@ -1537,30 +1565,15 @@ def build_spec_decode_calls(num_layers: int, topology: str) -> list[dict[str, An
         )
         calls.append(
             {
-                "label": f"df.l{dl}.mlp_gate",
+                "label": f"df.l{dl}.mlp_gate_up",
                 "op": "gemm_bf16_tn",
                 "lane": 0,
                 "args": [
                     {"buf": "df_h"},
-                    {"buf": f"w.df.l{dl}.mlp_gate"},
-                    {"buf": "df_mlp_gate"},
+                    {"buf": f"w.df.l{dl}.mlp_gate_up"},
+                    {"buf": "df_mlp_gate_up"},
                     t8,
-                    {"constant": "DFLASH_MLP_INTER"},
-                    {"constant": "HIDDEN"},
-                ],
-            }
-        )
-        calls.append(
-            {
-                "label": f"df.l{dl}.mlp_up",
-                "op": "gemm_bf16_tn",
-                "lane": 0,
-                "args": [
-                    {"buf": "df_h"},
-                    {"buf": f"w.df.l{dl}.mlp_up"},
-                    {"buf": "df_mlp_up"},
-                    t8,
-                    {"constant": "DFLASH_MLP_INTER"},
+                    {"constant": "DFLASH_MLP_GATE_UP"},
                     {"constant": "HIDDEN"},
                 ],
             }
@@ -1570,7 +1583,7 @@ def build_spec_decode_calls(num_layers: int, topology: str) -> list[dict[str, An
                 "label": f"df.l{dl}.mlp_silu",
                 "op": "dflash_silu_mul_mlp",
                 "lane": 0,
-                "args": [{"buf": "df_mlp_gate"}, {"buf": "df_mlp_up"}, {"buf": "df_mlp_inter"}],
+                "args": [{"buf": "df_mlp_gate_up"}, {"buf": "df_mlp_inter"}],
             }
         )
         calls.append(
@@ -1654,7 +1667,12 @@ def build_spec_decode_calls(num_layers: int, topology: str) -> list[dict[str, An
             "label": "df.logits_topk16",
             "op": "dflash_logits_topk16",
             "lane": 0,
-            "args": [{"buf": "df_pred_logits"}, {"buf": "df_cand_ids"}, {"buf": "df_cand_vals"}],
+            "args": [
+                {"buf": "df_pred_logits"},
+                {"buf": "df_cand_ids"},
+                {"buf": "df_cand_vals"},
+                {"buf": "gemm_sync_cnt", "offset": 48 * 4},
+            ],
         }
     )
     calls.append(
@@ -1857,10 +1875,9 @@ def generate_qwen4_manifest(
         "GDN_CONV_DIM": GDN_CONV_DIM,
         "GDN_V_DIM": GDN_V_DIM,
         "GDN_V_HEADS": GDN_V_HEADS,
-        "QSA_Q_OUT": QSA_Q_OUT,
-        "QSA_KV_OUT": QSA_KV_OUT,
+        "GDN_IN_ALL": GDN_IN_ALL,
         "QSA_O_IN": QSA_O_IN,
-        "QSA_IDX_OUT": QSA_IDX_OUT,
+        "QSA_QKV_IDX": QSA_QKV_IDX,
         "QSA_ROPE_HALF": QSA_ROPE_HALF,
         "MAX_TOKENS": max_tokens,
         "MAX_CONTEXT": max_context,
@@ -1868,6 +1885,7 @@ def generate_qwen4_manifest(
         "NUM_EXPERTS": NUM_EXPERTS,
         "TOP_K": TOP_K,
         "MOE_INTER": MOE_INTER,
+        "MOE_SH_GATE_UP": MOE_SH_GATE_UP,
         "MAX_ASSIGN": max_assign,
         "EXPERT_BYTES": EXPERT_BYTES,
         "MAX_CACHE_SLOTS": max_cache_slots,
@@ -1882,10 +1900,14 @@ def generate_qwen4_manifest(
         consts.update(
             {
                 "NUM_GDN_LAYERS": num_gdn,
+                "QSA_IDX_OUT": QSA_IDX_OUT,
                 "DFLASH_BLOCK": DFLASH_BLOCK,
                 "DFLASH_PRED_ROWS": DFLASH_PRED_ROWS,
                 "DFLASH_KV_OUT": DFLASH_KV_OUT,
+                "DFLASH_QKV_OUT": DFLASH_QKV_OUT,
+                "DFLASH_CTX_KV_OUT": DFLASH_CTX_KV_OUT,
                 "DFLASH_MLP_INTER": DFLASH_MLP_INTER,
+                "DFLASH_MLP_GATE_UP": DFLASH_MLP_GATE_UP,
                 "DFLASH_CONV_OUT": DFLASH_CONV_OUT,
                 "DFLASH_ROPE_HALF": DFLASH_ROPE_HALF,
                 "DFLASH_TOP_K": DFLASH_TOP_K,
@@ -2123,6 +2145,17 @@ def generate_qwen4_manifest(
             "preserve_on_reset": True,
         },
     )
+    mb.add_buffer(
+        "gemm_sync_cnt",
+        {
+            "arena": "vram",
+            "dtype": "u32",
+            "shape": [64],
+            "kind": "carry",
+            "preserve_on_reset": True,
+            "align": 64,
+        },
+    )
     if has_dflash:
         mb.add_buffer(
             "df_rope_cos",
@@ -2150,23 +2183,18 @@ def generate_qwen4_manifest(
         ("h_streams", "bf16", ["MAX_TOKENS", "HC_HIDDEN"]),
         ("h_normed", "bf16", ["MAX_TOKENS", "HC_HIDDEN"]),
         ("hc_low", "bf16", ["MAX_TOKENS", "HC_LOWRANK"]),
+        ("hc_splitk_part", "f32", [33, 512]),
         ("hc_up", "bf16", ["MAX_TOKENS", "HC_HIDDEN"]),
         ("x_mixed", "bf16", ["MAX_TOKENS", "HIDDEN"]),
         ("inj_w", "f32", ["MAX_TOKENS", "HC_COUNT"]),
         ("block_out", "bf16", ["MAX_TOKENS", "HIDDEN"]),
         ("final_x", "bf16", [1, "HIDDEN"]),
-        ("gdn_qkv", "bf16", ["MAX_TOKENS", "GDN_CONV_DIM"]),
+        ("gdn_in_all", "bf16", ["MAX_TOKENS", "GDN_IN_ALL"]),
         ("gdn_qkv_conv", "bf16", ["MAX_TOKENS", "GDN_CONV_DIM"]),
-        ("gdn_z", "bf16", ["MAX_TOKENS", "GDN_V_DIM"]),
-        ("gdn_a", "bf16", ["MAX_TOKENS", "GDN_V_HEADS"]),
-        ("gdn_b", "bf16", ["MAX_TOKENS", "GDN_V_HEADS"]),
         ("gdn_out", "bf16", ["MAX_TOKENS", "GDN_V_DIM"]),
-        ("qsa_qg", "bf16", ["MAX_TOKENS", "QSA_Q_OUT"]),
-        ("qsa_k", "bf16", ["MAX_TOKENS", "QSA_KV_OUT"]),
-        ("qsa_v", "bf16", ["MAX_TOKENS", "QSA_KV_OUT"]),
+        ("qsa_qkv_idx", "bf16", ["MAX_TOKENS", "QSA_QKV_IDX"]),
         ("qsa_q", "bf16", ["MAX_TOKENS", "QSA_O_IN"]),
         ("qsa_gate", "bf16", ["MAX_TOKENS", "QSA_O_IN"]),
-        ("qsa_idx_qk", "bf16", ["MAX_TOKENS", "QSA_IDX_OUT"]),
         ("qsa_scores", "f32", ["MAX_TOKENS", "MAX_COMP_GROUPS"]),
         ("qsa_topk_groups", "i32", ["MAX_TOKENS", 512]),
         ("qsa_topk_counts", "i32", ["MAX_TOKENS"]),
@@ -2177,8 +2205,7 @@ def generate_qwen4_manifest(
         ("gpu_plan", "u8", ["GPU_PLAN_BYTES"]),
         ("gpu_inter", "bf16", ["MAX_ASSIGN", "MOE_INTER"]),
         ("gpu_slot_out", "f32", ["MAX_ASSIGN", "HIDDEN"]),
-        ("sh_gate", "bf16", ["MAX_TOKENS", "MOE_INTER"]),
-        ("sh_up", "bf16", ["MAX_TOKENS", "MOE_INTER"]),
+        ("sh_gate_up", "bf16", ["MAX_TOKENS", "MOE_SH_GATE_UP"]),
         ("sh_inter", "bf16", ["MAX_TOKENS", "MOE_INTER"]),
         ("sh_out", "bf16", ["MAX_TOKENS", "HIDDEN"]),
     ):
@@ -2199,20 +2226,16 @@ def generate_qwen4_manifest(
             ("df_taps", "bf16", ["MAX_TOKENS", "DFLASH_TAP_WIDTH"]),
             ("df_ctx_proj", "bf16", ["MAX_TOKENS", "HIDDEN"]),
             ("df_ctx_norm", "bf16", ["MAX_TOKENS", "HIDDEN"]),
-            ("df_ctx_k", "bf16", ["MAX_TOKENS", "DFLASH_KV_OUT"]),
-            ("df_ctx_v", "bf16", ["MAX_TOKENS", "DFLASH_KV_OUT"]),
+            ("df_ctx_kv", "bf16", ["MAX_TOKENS", "DFLASH_CTX_KV_OUT"]),
             ("df_res", "bf16", ["DFLASH_BLOCK", "HIDDEN"]),
             ("df_h", "bf16", ["DFLASH_BLOCK", "HIDDEN"]),
             ("df_conv_delta", "bf16", ["DFLASH_BLOCK", "DFLASH_CONV_OUT"]),
-            ("df_q", "bf16", ["DFLASH_BLOCK", "HIDDEN"]),
-            ("df_k", "bf16", ["DFLASH_BLOCK", "DFLASH_KV_OUT"]),
-            ("df_v", "bf16", ["DFLASH_BLOCK", "DFLASH_KV_OUT"]),
+            ("df_qkv", "bf16", ["DFLASH_BLOCK", "DFLASH_QKV_OUT"]),
             ("df_q_rot", "bf16", ["DFLASH_BLOCK", "HIDDEN"]),
             ("df_k_rot", "bf16", ["DFLASH_BLOCK", "DFLASH_KV_OUT"]),
             ("df_attn_out", "bf16", ["DFLASH_BLOCK", "HIDDEN"]),
             ("df_o_out", "bf16", ["DFLASH_BLOCK", "HIDDEN"]),
-            ("df_mlp_gate", "bf16", ["DFLASH_BLOCK", "DFLASH_MLP_INTER"]),
-            ("df_mlp_up", "bf16", ["DFLASH_BLOCK", "DFLASH_MLP_INTER"]),
+            ("df_mlp_gate_up", "bf16", ["DFLASH_BLOCK", "DFLASH_MLP_GATE_UP"]),
             ("df_mlp_inter", "bf16", ["DFLASH_BLOCK", "DFLASH_MLP_INTER"]),
             ("df_mlp_out", "bf16", ["DFLASH_BLOCK", "HIDDEN"]),
             ("df_pred_h", "bf16", ["DFLASH_PRED_ROWS", "HIDDEN"]),
@@ -2360,10 +2383,18 @@ def generate_qwen4_manifest(
 
         if l % 4 != 3:
             gp = f"{lp}.linear_attn"
-            add_w(f"w.l{l}.gdn.in_qkv", "vram", "bf16", ["GDN_CONV_DIM", "HIDDEN"], f"{gp}.in_proj_qkv.weight")
-            add_w(f"w.l{l}.gdn.in_z", "vram", "bf16", ["GDN_V_DIM", "HIDDEN"], f"{gp}.in_proj_z.weight")
-            add_w(f"w.l{l}.gdn.in_a", "vram", "bf16", ["GDN_V_HEADS", "HIDDEN"], f"{gp}.in_proj_a.weight")
-            add_w(f"w.l{l}.gdn.in_b", "vram", "bf16", ["GDN_V_HEADS", "HIDDEN"], f"{gp}.in_proj_b.weight")
+            add_w(
+                f"w.l{l}.gdn.in_all",
+                "vram",
+                "bf16",
+                ["GDN_IN_ALL", "HIDDEN"],
+                [
+                    f"{gp}.in_proj_qkv.weight",
+                    f"{gp}.in_proj_z.weight",
+                    f"{gp}.in_proj_a.weight",
+                    f"{gp}.in_proj_b.weight",
+                ],
+            )
             add_w(f"w.l{l}.gdn.conv1d", "vram", "bf16", ["GDN_CONV_DIM", 4], f"{gp}.conv1d.weight")
             add_w(f"w.l{l}.gdn.a_log", "vram", "bf16", ["GDN_V_HEADS"], f"{gp}.A_log")
             add_w(f"w.l{l}.gdn.dt_bias", "vram", "bf16", ["GDN_V_HEADS"], f"{gp}.dt_bias")
@@ -2371,20 +2402,36 @@ def generate_qwen4_manifest(
             add_w(f"w.l{l}.gdn.out_proj", "vram", "bf16", ["HIDDEN", "GDN_V_DIM"], f"{gp}.out_proj.weight")
         else:
             qp = f"{lp}.self_attn"
-            add_w(f"w.l{l}.qsa.q_proj", "vram", "bf16", ["QSA_Q_OUT", "HIDDEN"], f"{qp}.q_proj.weight")
-            add_w(f"w.l{l}.qsa.k_proj", "vram", "bf16", ["QSA_KV_OUT", "HIDDEN"], f"{qp}.k_proj.weight")
-            add_w(f"w.l{l}.qsa.v_proj", "vram", "bf16", ["QSA_KV_OUT", "HIDDEN"], f"{qp}.v_proj.weight")
+            add_w(
+                f"w.l{l}.qsa.qkv_idx",
+                "vram",
+                "bf16",
+                ["QSA_QKV_IDX", "HIDDEN"],
+                [
+                    f"{qp}.q_proj.weight",
+                    f"{qp}.k_proj.weight",
+                    f"{qp}.v_proj.weight",
+                    f"{qp}.indexer.index_qk_proj.weight",
+                ],
+            )
             add_w(f"w.l{l}.qsa.o_proj", "vram", "bf16", ["HIDDEN", "QSA_O_IN"], f"{qp}.o_proj.weight")
             add_w(f"w.l{l}.qsa.q_norm", "vram", "bf16", [QSA_HEAD_DIM], f"{qp}.q_norm.weight")
             add_w(f"w.l{l}.qsa.k_norm", "vram", "bf16", [QSA_HEAD_DIM], f"{qp}.k_norm.weight")
-            add_w(f"w.l{l}.qsa.idx_qk_proj", "vram", "bf16", ["QSA_IDX_OUT", "HIDDEN"], f"{qp}.indexer.index_qk_proj.weight")
             add_w(f"w.l{l}.qsa.idx_q_norm", "vram", "bf16", [128], f"{qp}.indexer.q_layernorm.weight")
             add_w(f"w.l{l}.qsa.idx_k_norm", "vram", "bf16", [128], f"{qp}.indexer.k_layernorm.weight")
 
         mp = f"{lp}.mlp"
         add_w(f"w.l{l}.moe.router", "vram", "bf16", ["NUM_EXPERTS", "HIDDEN"], f"{mp}.gate.weight")
-        add_w(f"w.l{l}.moe.sh_gate", "vram", "bf16", ["MOE_INTER", "HIDDEN"], f"{mp}.shared_expert.gate_proj.weight")
-        add_w(f"w.l{l}.moe.sh_up", "vram", "bf16", ["MOE_INTER", "HIDDEN"], f"{mp}.shared_expert.up_proj.weight")
+        add_w(
+            f"w.l{l}.moe.sh_gate_up",
+            "vram",
+            "bf16",
+            ["MOE_SH_GATE_UP", "HIDDEN"],
+            [
+                f"{mp}.shared_expert.gate_proj.weight",
+                f"{mp}.shared_expert.up_proj.weight",
+            ],
+        )
         add_w(f"w.l{l}.moe.sh_down", "vram", "bf16", ["HIDDEN", "MOE_INTER"], f"{mp}.shared_expert.down_proj.weight")
         add_w(f"w.l{l}.moe.sh_gate_w", "vram", "bf16", [1, "HIDDEN"], f"{mp}.shared_expert_gate.weight")
 
@@ -2416,16 +2463,32 @@ def generate_qwen4_manifest(
             add_w(f"w.df.l{dl}.post_norm", "vram", "bf16", ["HIDDEN"], f"{dp}.post_attention_layernorm.weight")
             add_w(f"w.df.l{dl}.attn_conv_base", "vram", "bf16", [2, 2, "HIDDEN"], f"{dp}.attention_conv.base_kernel")
             add_w(f"w.df.l{dl}.attn_conv_proj", "vram", "bf16", ["DFLASH_CONV_OUT", "HIDDEN"], f"{dp}.attention_conv.kernel_projection.weight")
-            add_w(f"w.df.l{dl}.q_proj", "vram", "bf16", ["HIDDEN", "HIDDEN"], f"{dp}.self_attn.q_proj.weight")
-            add_w(f"w.df.l{dl}.k_proj", "vram", "bf16", ["DFLASH_KV_OUT", "HIDDEN"], f"{dp}.self_attn.k_proj.weight")
-            add_w(f"w.df.l{dl}.v_proj", "vram", "bf16", ["DFLASH_KV_OUT", "HIDDEN"], f"{dp}.self_attn.v_proj.weight")
+            add_w(
+                f"w.df.l{dl}.qkv",
+                "vram",
+                "bf16",
+                ["DFLASH_QKV_OUT", "HIDDEN"],
+                [
+                    f"{dp}.self_attn.q_proj.weight",
+                    f"{dp}.self_attn.k_proj.weight",
+                    f"{dp}.self_attn.v_proj.weight",
+                ],
+            )
             add_w(f"w.df.l{dl}.o_proj", "vram", "bf16", ["HIDDEN", "HIDDEN"], f"{dp}.self_attn.o_proj.weight")
             add_w(f"w.df.l{dl}.q_norm", "vram", "bf16", [DFLASH_HEAD_DIM], f"{dp}.self_attn.q_norm.weight")
             add_w(f"w.df.l{dl}.k_norm", "vram", "bf16", [DFLASH_HEAD_DIM], f"{dp}.self_attn.k_norm.weight")
             add_w(f"w.df.l{dl}.mlp_conv_base", "vram", "bf16", [2, 2, "HIDDEN"], f"{dp}.mlp_conv.base_kernel")
             add_w(f"w.df.l{dl}.mlp_conv_proj", "vram", "bf16", ["DFLASH_CONV_OUT", "HIDDEN"], f"{dp}.mlp_conv.kernel_projection.weight")
-            add_w(f"w.df.l{dl}.mlp_gate", "vram", "bf16", ["DFLASH_MLP_INTER", "HIDDEN"], f"{dp}.mlp.gate_proj.weight")
-            add_w(f"w.df.l{dl}.mlp_up", "vram", "bf16", ["DFLASH_MLP_INTER", "HIDDEN"], f"{dp}.mlp.up_proj.weight")
+            add_w(
+                f"w.df.l{dl}.mlp_gate_up",
+                "vram",
+                "bf16",
+                ["DFLASH_MLP_GATE_UP", "HIDDEN"],
+                [
+                    f"{dp}.mlp.gate_proj.weight",
+                    f"{dp}.mlp.up_proj.weight",
+                ],
+            )
             add_w(f"w.df.l{dl}.mlp_down", "vram", "bf16", ["HIDDEN", "DFLASH_MLP_INTER"], f"{dp}.mlp.down_proj.weight")
 
     # ---- Modules ----
@@ -2555,6 +2618,22 @@ def generate_qwen4_manifest(
             },
         },
     )
+    mb.add_op(
+        "init_zero_u32",
+        {
+            "params": ["out buffer<u32>@vram", "u32"],
+            "impl": {
+                "launches": [
+                    {
+                        "module": "qwen4_core",
+                        "entry": "init_zero_u32",
+                        "grid": [1, 1, 1],
+                        "block": [64, 1, 1],
+                    }
+                ]
+            },
+        },
+    )
 
     # 3. Core / HyperConnection / PLE ops
     mb.add_op(
@@ -2600,6 +2679,114 @@ def generate_qwen4_manifest(
                         "entry": "hc_silu_scale",
                         "grid": [{"ceil_div": [{"mul": ["tokens", "HC_LOWRANK"]}, 256]}, 1, 1],
                         "block": [256, 1, 1],
+                    }
+                ]
+            },
+        },
+    )
+    mb.add_op(
+        "hc_down_silu_inj_mma",
+        {
+            "params": [
+                "in buffer<bf16>@vram",
+                "in buffer<bf16>@vram",
+                "in buffer<bf16>@vram",
+                "out buffer<bf16>@vram",
+                "out buffer<f32>@vram",
+                "inout buffer<f32>@vram",
+                "inout buffer<u32>@vram",
+                "u32",
+            ],
+            "impl": {
+                "launches": [
+                    {
+                        "module": "qwen4_core",
+                        "entry": "hc_down_silu_inj_mma_sk8",
+                        "params": ["bytes<64>"],
+                        "grid": [33, 8, 1],
+                        "block": [128, 1, 1],
+                        "args": [
+                            {
+                                "pack": {
+                                    "size": 64,
+                                    "fields": [
+                                        {"at": 0, "param": 0},
+                                        {"at": 8, "param": 1},
+                                        {"at": 16, "param": 2},
+                                        {"at": 24, "param": 3},
+                                        {"at": 32, "param": 4},
+                                        {"at": 40, "param": 5},
+                                        {"at": 48, "param": 6},
+                                        {"at": 56, "param": 7},
+                                        {"at": 60, "u32": 1},
+                                    ],
+                                }
+                            }
+                        ],
+                    }
+                ]
+            },
+        },
+    )
+    mb.add_op(
+        "hc_down_silu_only_mma",
+        {
+            "params": [
+                "in buffer<bf16>@vram",
+                "in buffer<bf16>@vram",
+                "out buffer<bf16>@vram",
+                "inout buffer<f32>@vram",
+                "inout buffer<u32>@vram",
+                "u32",
+            ],
+            "impl": {
+                "launches": [
+                    {
+                        "module": "qwen4_core",
+                        "entry": "hc_down_silu_inj_mma_sk8",
+                        "params": ["bytes<64>"],
+                        "grid": [32, 8, 1],
+                        "block": [128, 1, 1],
+                        "args": [
+                            {
+                                "pack": {
+                                    "size": 64,
+                                    "fields": [
+                                        {"at": 0, "param": 0},
+                                        {"at": 8, "param": 1},
+                                        {"at": 16, "u64": 0},
+                                        {"at": 24, "param": 2},
+                                        {"at": 32, "u64": 0},
+                                        {"at": 40, "param": 3},
+                                        {"at": 48, "param": 4},
+                                        {"at": 56, "param": 5},
+                                        {"at": 60, "u32": 0},
+                                    ],
+                                }
+                            }
+                        ],
+                    }
+                ]
+            },
+        },
+    )
+    mb.add_op(
+        "hc_up_mix_mma",
+        {
+            "params": [
+                "in buffer<bf16>@vram",
+                "in buffer<bf16>@vram",
+                "in buffer<bf16>@vram",
+                "out buffer<bf16>@vram",
+                "u32",
+            ],
+            "impl": {
+                "launches": [
+                    {
+                        "module": "qwen4_core",
+                        "entry": "hc_up_mix_mma_g256",
+                        "grid": [256, 1, 1],
+                        "block": [128, 1, 1],
                     }
                 ]
             },
@@ -2702,6 +2889,28 @@ def generate_qwen4_manifest(
         },
     )
     mb.add_op(
+        "out_proj_hc_combine_bf16",
+        {
+            "params": [
+                "in buffer<bf16>@vram",
+                "in buffer<bf16>@vram",
+                "inout buffer<bf16>@vram",
+                "in buffer<f32>@vram",
+                "u32",
+            ],
+            "impl": {
+                "launches": [
+                    {
+                        "module": "qwen4_core",
+                        "entry": "out_proj_hc_combine_bf16",
+                        "grid": [256, 1, 1],
+                        "block": [256, 1, 1],
+                    }
+                ]
+            },
+        },
+    )
+    mb.add_op(
         "copy_last_row",
         {
             "params": ["in buffer<bf16>@vram", "out buffer<bf16>@vram", "u32"],
@@ -2718,18 +2927,18 @@ def generate_qwen4_manifest(
         },
     )
     mb.add_op(
-        "silu_mul_bf16",
+        "silu_mul_bf16_interleaved",
         {
-            "params": ["in buffer<bf16>@vram", "in buffer<bf16>@vram", "out buffer<bf16>@vram", "u32"],
+            "params": ["in buffer<bf16>@vram", "out buffer<bf16>@vram", "u32"],
             "impl": {
                 "launches": [
                     {
                         "module": "qwen4_core",
-                        "entry": "silu_mul_bf16",
-                        "params": ["in buffer<bf16>@vram", "in buffer<bf16>@vram", "out buffer<bf16>@vram", "u32"],
-                        "grid": [{"ceil_div": [{"mul": ["tokens", "MOE_INTER"]}, 256]}, 1, 1],
+                        "entry": "silu_mul_bf16_interleaved",
+                        "params": ["in buffer<bf16>@vram", "out buffer<bf16>@vram", "u32", "u32"],
+                        "grid": [{"ceil_div": [{"mul": ["tokens", "MOE_INTER"]}, 1024]}, 1, 1],
                         "block": [256, 1, 1],
-                        "args": [{"param": 0}, {"param": 1}, {"param": 2}, {"expr": {"mul": ["tokens", "MOE_INTER"]}}],
+                        "args": [{"param": 0}, {"param": 1}, {"param": 2}, {"constant": "MOE_INTER"}],
                     }
                 ]
             },
@@ -2922,13 +3131,13 @@ def generate_qwen4_manifest(
                     {
                         "module": "qwen4_gdn",
                         "entry": "gdn_conv1d_silu",
-                        "params": ["bytes<80>"],
+                        "params": ["bytes<112>"],
                         "grid": [32, 1, 1],
                         "block": [256, 1, 1],
                         "args": [
                             {
                                 "pack": {
-                                    "size": 80,
+                                    "size": 112,
                                     "fields": [
                                         {"at": 0, "param": 0},
                                         {"at": 8, "param": 1},
@@ -2936,12 +3145,16 @@ def generate_qwen4_manifest(
                                         {"at": 24, "param": 3},
                                         {"at": 32, "param": 4},
                                         {"at": 40, "param": 5},
-                                        {"at": 48, "constant": "REC_SLOT_STRIDE", "width": 8},
-                                        {"at": 56, "constant": "OFF_GDN_CONV", "width": 8},
-                                        {"at": 64, "param": 6},
-                                        {"at": 68, "param": 7},
-                                        {"at": 72, "param": 8},
-                                        {"at": 76, "u32": 0},
+                                        {"at": 48, "u64": 0},
+                                        {"at": 56, "u64": 0},
+                                        {"at": 64, "u64": 0},
+                                        {"at": 72, "u64": 0},
+                                        {"at": 80, "constant": "REC_SLOT_STRIDE", "width": 8},
+                                        {"at": 88, "constant": "OFF_GDN_CONV", "width": 8},
+                                        {"at": 96, "param": 6},
+                                        {"at": 100, "param": 7},
+                                        {"at": 104, "param": 8},
+                                        {"at": 108, "constant": "GDN_IN_ALL"},
                                     ],
                                 }
                             }
@@ -2951,6 +3164,63 @@ def generate_qwen4_manifest(
             },
         },
     )
+    if has_dflash:
+        mb.add_op(
+            "gdn_conv1d_silu_stage",
+            {
+                "params": [
+                    "in buffer<bf16>@vram",
+                    "in buffer<bf16>@vram",
+                    "in buffer<i32>@vram",
+                    "in buffer<i32>@vram",
+                    "inout state@vram_vmm",
+                    "out buffer<bf16>@vram",
+                    "u32",
+                    "u32",
+                    "u32",
+                    "out buffer<bf16>@vram",
+                    "out buffer<bf16>@vram",
+                    "out buffer<bf16>@vram",
+                    "out buffer<bf16>@vram",
+                ],
+                "impl": {
+                    "launches": [
+                        {
+                            "module": "qwen4_gdn",
+                            "entry": "gdn_conv1d_silu",
+                            "params": ["bytes<112>"],
+                            "grid": [32, 1, 1],
+                            "block": [256, 1, 1],
+                            "args": [
+                                {
+                                    "pack": {
+                                        "size": 112,
+                                        "fields": [
+                                            {"at": 0, "param": 0},
+                                            {"at": 8, "param": 1},
+                                            {"at": 16, "param": 2},
+                                            {"at": 24, "param": 3},
+                                            {"at": 32, "param": 4},
+                                            {"at": 40, "param": 5},
+                                            {"at": 48, "param": 9},
+                                            {"at": 56, "param": 10},
+                                            {"at": 64, "param": 11},
+                                            {"at": 72, "param": 12},
+                                            {"at": 80, "constant": "REC_SLOT_STRIDE", "width": 8},
+                                            {"at": 88, "constant": "OFF_GDN_CONV", "width": 8},
+                                            {"at": 96, "param": 6},
+                                            {"at": 100, "param": 7},
+                                            {"at": 104, "param": 8},
+                                            {"at": 108, "constant": "GDN_IN_ALL"},
+                                        ],
+                                    }
+                                }
+                            ],
+                        }
+                    ]
+                },
+            },
+        )
     gdn_rec_pack = {
         "pack": {
             "size": 128,
@@ -2971,8 +3241,9 @@ def generate_qwen4_manifest(
                 {"at": 104, "param": 11},
                 {"at": 108, "param": 12},
                 {"at": 112, "param": 13},
-                {"at": 116, "u32": 0},
-                {"at": 120, "u64": 0},
+                {"at": 116, "constant": "GDN_IN_ALL"},
+                {"at": 120, "constant": "GDN_IN_ALL"},
+                {"at": 124, "u32": 0},
             ],
         }
     }
@@ -3023,11 +3294,12 @@ def generate_qwen4_manifest(
                             "in buffer<bf16>@vram",
                             "in buffer<bf16>@vram",
                             "u32",
+                            "u32",
                         ],
                         "grid": ["tokens", GDN_V_HEADS, 1],
                         "block": [32, 1, 1],
                         "when": {"var": "tokens", "min": 2},
-                        "args": [{"param": 10}, {"param": 1}, {"param": 6}, {"param": 12}],
+                        "args": [{"param": 10}, {"param": 1}, {"param": 6}, {"param": 12}, {"constant": "GDN_IN_ALL"}],
                     },
                 ]
             },
@@ -3059,13 +3331,13 @@ def generate_qwen4_manifest(
                     {
                         "module": "qwen4_qsa",
                         "entry": "qsa_qk_norm_rope_cache",
-                        "params": ["bytes<112>"],
+                        "params": ["bytes<120>"],
                         "grid": ["tokens", QSA_Q_HEADS + QSA_KV_HEADS, 1],
                         "block": [QSA_HEAD_DIM, 1, 1],
                         "args": [
                             {
                                 "pack": {
-                                    "size": 112,
+                                    "size": 120,
                                     "fields": [
                                         {"at": 0, "param": 0},
                                         {"at": 8, "param": 1},
@@ -3083,6 +3355,8 @@ def generate_qwen4_manifest(
                                         {"at": 100, "constant": "NUM_QSA_LAYERS"},
                                         {"at": 104, "param": 13},
                                         {"at": 108, "constant": "MAX_CONTEXT"},
+                                        {"at": 112, "constant": "QSA_QKV_IDX"},
+                                        {"at": 116, "constant": "QSA_QKV_IDX"},
                                     ],
                                 }
                             }
@@ -3112,13 +3386,13 @@ def generate_qwen4_manifest(
                     {
                         "module": "qwen4_qsa",
                         "entry": "qsa_indexer_update_k",
-                        "params": ["bytes<96>"],
+                        "params": ["bytes<112>"],
                         "grid": [1, 1, 1],
                         "block": [128, 1, 1],
                         "args": [
                             {
                                 "pack": {
-                                    "size": 96,
+                                    "size": 112,
                                     "fields": [
                                         {"at": 0, "param": 0},
                                         {"at": 8, "param": 1},
@@ -3127,13 +3401,16 @@ def generate_qwen4_manifest(
                                         {"at": 32, "param": 4},
                                         {"at": 40, "param": 5},
                                         {"at": 48, "param": 6},
-                                        {"at": 56, "constant": "REC_SLOT_STRIDE", "width": 8},
-                                        {"at": 64, "constant": "OFF_QSA_IDX", "width": 8},
-                                        {"at": 72, "constant": "OFF_QSA_TAIL", "width": 8},
-                                        {"at": 80, "param": 7},
-                                        {"at": 84, "constant": "MAX_COMP_GROUPS"},
-                                        {"at": 88, "param": 8},
-                                        {"at": 92, "param": 9},
+                                        {"at": 56, "u64": 0},
+                                        {"at": 64, "constant": "REC_SLOT_STRIDE", "width": 8},
+                                        {"at": 72, "constant": "OFF_QSA_IDX", "width": 8},
+                                        {"at": 80, "constant": "OFF_QSA_TAIL", "width": 8},
+                                        {"at": 88, "param": 7},
+                                        {"at": 92, "constant": "MAX_COMP_GROUPS"},
+                                        {"at": 96, "param": 8},
+                                        {"at": 100, "param": 9},
+                                        {"at": 104, "constant": "QSA_QKV_IDX"},
+                                        {"at": 108, "u32": 0},
                                     ],
                                 }
                             }
@@ -3143,6 +3420,62 @@ def generate_qwen4_manifest(
             },
         },
     )
+    if has_dflash:
+        mb.add_op(
+            "qsa_indexer_update_k_stage",
+            {
+                "params": [
+                    "in buffer<bf16>@vram",
+                    "in buffer<bf16>@vram",
+                    "in buffer<f32>@vram",
+                    "in buffer<f32>@vram",
+                    "in buffer<i32>@vram",
+                    "in buffer<i32>@vram",
+                    "inout state@vram_vmm",
+                    "u32",
+                    "u32",
+                    "u32",
+                    "out buffer<bf16>@vram",
+                ],
+                "impl": {
+                    "launches": [
+                        {
+                            "module": "qwen4_qsa",
+                            "entry": "qsa_indexer_update_k",
+                            "params": ["bytes<112>"],
+                            "grid": [1, 1, 1],
+                            "block": [128, 1, 1],
+                            "args": [
+                                {
+                                    "pack": {
+                                        "size": 112,
+                                        "fields": [
+                                            {"at": 0, "param": 0},
+                                            {"at": 8, "param": 1},
+                                            {"at": 16, "param": 2},
+                                            {"at": 24, "param": 3},
+                                            {"at": 32, "param": 4},
+                                            {"at": 40, "param": 5},
+                                            {"at": 48, "param": 6},
+                                            {"at": 56, "param": 10},
+                                            {"at": 64, "constant": "REC_SLOT_STRIDE", "width": 8},
+                                            {"at": 72, "constant": "OFF_QSA_IDX", "width": 8},
+                                            {"at": 80, "constant": "OFF_QSA_TAIL", "width": 8},
+                                            {"at": 88, "param": 7},
+                                            {"at": 92, "constant": "MAX_COMP_GROUPS"},
+                                            {"at": 96, "param": 8},
+                                            {"at": 100, "param": 9},
+                                            {"at": 104, "constant": "QSA_QKV_IDX"},
+                                            {"at": 108, "u32": 0},
+                                        ],
+                                    }
+                                }
+                            ],
+                        }
+                    ]
+                },
+            },
+        )
     qsa_idx_pack = {
         "pack": {
             "size": 112,
@@ -3162,7 +3495,7 @@ def generate_qwen4_manifest(
                 {"at": 96, "param": 10},
                 {"at": 100, "constant": "MAX_COMP_GROUPS"},
                 {"at": 104, "param": 11},
-                {"at": 108, "u32": 0},
+                {"at": 108, "constant": "QSA_QKV_IDX"},
             ],
         }
     }
@@ -3351,6 +3684,85 @@ def generate_qwen4_manifest(
         },
     )
     mb.add_op(
+        "moe_router_gemv_g256",
+        {
+            "params": ["in buffer<bf16>@vram", "in buffer<bf16>@vram", "out buffer<f32>@vram", "u32"],
+            "impl": {
+                "launches": [
+                    {
+                        "module": "qwen4_moe",
+                        "entry": "moe_router_gemv_g256",
+                        "grid": [NUM_EXPERTS, 1, 1],
+                        "block": [128, 1, 1],
+                    }
+                ]
+            },
+        },
+    )
+    mb.add_op(
+        "moe_topk_plan_and_publish",
+        {
+            "params": [
+                "in buffer<bf16>@vram",
+                "in buffer<f32>@vram",
+                "in buffer<u64>@vram",
+                "in buffer<u32>@vram",
+                "inout buffer<i32>@vram",
+                "inout buffer<i32>@vram",
+                "inout buffer<u64>@vram",
+                "inout buffer<u64>@vram",
+                "out buffer<u8>@vram",
+                "out buffer<u8>@mailbox",
+                "out buffer<bf16>@mailbox",
+                "out buffer<u64>@mailbox",
+                "out buffer<u64>@mailbox",
+                "out buffer<u64>@mailbox",
+                "u32",
+                "u32",
+                "u32",
+            ],
+            "impl": {
+                "launches": [
+                    {
+                        "module": "qwen4_moe",
+                        "entry": "moe_topk_plan_and_publish",
+                        "params": ["bytes<136>"],
+                        "grid": [1, 1, 1],
+                        "block": [NUM_EXPERTS, 1, 1],
+                        "args": [
+                            {
+                                "pack": {
+                                    "size": 136,
+                                    "fields": [
+                                        {"at": 0, "param": 0},
+                                        {"at": 8, "param": 1},
+                                        {"at": 16, "u64": 0},
+                                        {"at": 24, "param": 2},
+                                        {"at": 32, "param": 3},
+                                        {"at": 40, "param": 4},
+                                        {"at": 48, "param": 5},
+                                        {"at": 56, "param": 6},
+                                        {"at": 64, "param": 7},
+                                        {"at": 72, "param": 8},
+                                        {"at": 80, "param": 9},
+                                        {"at": 88, "param": 10},
+                                        {"at": 96, "param": 11},
+                                        {"at": 104, "param": 12},
+                                        {"at": 112, "param": 13},
+                                        {"at": 120, "param": 14},
+                                        {"at": 124, "param": 15},
+                                        {"at": 128, "constant": "MAX_CACHE_SLOTS"},
+                                        {"at": 132, "param": 16},
+                                    ],
+                                }
+                            }
+                        ],
+                    }
+                ]
+            },
+        },
+    )
+    mb.add_op(
         "moe_plan_and_publish",
         {
             "params": [
@@ -3521,6 +3933,54 @@ def generate_qwen4_manifest(
                                         {"at": 40, "param": 5},
                                         {"at": 44, "u32": 0},
                                         {"at": 48, "u64": 0},
+                                    ],
+                                }
+                            }
+                        ],
+                    }
+                ]
+            },
+        },
+    )
+    mb.add_op(
+        "moe_combine_shared_hc",
+        {
+            "params": [
+                "in buffer<bf16>@vram",
+                "in buffer<bf16>@vram",
+                "in buffer<bf16>@vram",
+                "in buffer<f32>@vram",
+                "in buffer<f32>@mailbox",
+                "in buffer<u8>@vram",
+                "in buffer<u8>@mailbox",
+                "inout buffer<bf16>@vram",
+                "in buffer<f32>@vram",
+                "u32",
+            ],
+            "impl": {
+                "launches": [
+                    {
+                        "module": "qwen4_moe",
+                        "entry": "moe_combine_shared_hc",
+                        "params": ["bytes<80>"],
+                        "grid": ["tokens", 1, 1],
+                        "block": [256, 1, 1],
+                        "args": [
+                            {
+                                "pack": {
+                                    "size": 80,
+                                    "fields": [
+                                        {"at": 0, "param": 0},
+                                        {"at": 8, "param": 1},
+                                        {"at": 16, "param": 2},
+                                        {"at": 24, "param": 3},
+                                        {"at": 32, "param": 4},
+                                        {"at": 40, "param": 5},
+                                        {"at": 48, "param": 6},
+                                        {"at": 56, "param": 7},
+                                        {"at": 64, "param": 8},
+                                        {"at": 72, "param": 9},
+                                        {"at": 76, "u32": 0},
                                     ],
                                 }
                             }
@@ -3723,16 +4183,21 @@ def generate_qwen4_manifest(
         mb.add_op(
             "dflash_silu_mul_mlp",
             {
-                "params": ["in buffer<bf16>@vram", "in buffer<bf16>@vram", "out buffer<bf16>@vram"],
+                "params": ["in buffer<bf16>@vram", "out buffer<bf16>@vram"],
                 "impl": {
                     "launches": [
                         {
                             "module": "qwen4_core",
-                            "entry": "silu_mul_bf16",
-                            "params": ["in buffer<bf16>@vram", "in buffer<bf16>@vram", "out buffer<bf16>@vram", "u32"],
-                            "grid": [(DFLASH_BLOCK * DFLASH_MLP_INTER + 255) // 256, 1, 1],
+                            "entry": "silu_mul_bf16_interleaved",
+                            "params": ["in buffer<bf16>@vram", "out buffer<bf16>@vram", "u32", "u32"],
+                            "grid": [(DFLASH_BLOCK * DFLASH_MLP_INTER + 1023) // 1024, 1, 1],
                             "block": [256, 1, 1],
-                            "args": [{"param": 0}, {"param": 1}, {"param": 2}, {"u32": DFLASH_BLOCK * DFLASH_MLP_INTER}],
+                            "args": [
+                                {"param": 0},
+                                {"param": 1},
+                                {"u32": DFLASH_BLOCK},
+                                {"constant": "DFLASH_MLP_INTER"},
+                            ],
                         }
                     ]
                 },
@@ -3758,13 +4223,13 @@ def generate_qwen4_manifest(
                         {
                             "module": "qwen4_dflash2",
                             "entry": "dflash_block_qk_norm_rope",
-                            "params": ["bytes<80>"],
+                            "params": ["bytes<88>"],
                             "grid": [DFLASH_BLOCK, DFLASH_Q_HEADS + DFLASH_KV_HEADS, 1],
                             "block": [DFLASH_HEAD_DIM, 1, 1],
                             "args": [
                                 {
                                     "pack": {
-                                        "size": 80,
+                                        "size": 88,
                                         "fields": [
                                             {"at": 0, "param": 0},
                                             {"at": 8, "param": 1},
@@ -3777,6 +4242,8 @@ def generate_qwen4_manifest(
                                             {"at": 64, "param": 8},
                                             {"at": 72, "param": 9},
                                             {"at": 76, "constant": "MAX_CONTEXT"},
+                                            {"at": 80, "constant": "DFLASH_QKV_OUT"},
+                                            {"at": 84, "constant": "DFLASH_QKV_OUT"},
                                         ],
                                     }
                                 }
@@ -3797,21 +4264,30 @@ def generate_qwen4_manifest(
                     "in buffer<i32>@vram",
                     "in state@vram_vmm",
                     "out buffer<bf16>@vram",
+                    "inout buffer<u32>@vram",
                     "u32",
                     "u32",
                 ],
+                "scratch": {
+                    "part": {
+                        "arena": "vram",
+                        "dtype": "f32",
+                        "shape": [DFLASH_BLOCK, DFLASH_KV_HEADS, 8, 8, 132],
+                        "align": 64,
+                    }
+                },
                 "impl": {
                     "launches": [
                         {
                             "module": "qwen4_dflash2",
-                            "entry": "dflash_sliding_gqa_attn",
-                            "params": ["bytes<88>"],
-                            "grid": [DFLASH_BLOCK, DFLASH_Q_HEADS, 1],
+                            "entry": "dflash_sliding_gqa_attn_gqa8",
+                            "params": ["bytes<104>"],
+                            "grid": [DFLASH_BLOCK, DFLASH_KV_HEADS, 8],
                             "block": [256, 1, 1],
                             "args": [
                                 {
                                     "pack": {
-                                        "size": 88,
+                                        "size": 104,
                                         "fields": [
                                             {"at": 0, "param": 0},
                                             {"at": 8, "param": 1},
@@ -3820,11 +4296,14 @@ def generate_qwen4_manifest(
                                             {"at": 32, "param": 4},
                                             {"at": 40, "param": 5},
                                             {"at": 48, "param": 6},
-                                            {"at": 56, "constant": "REC_SLOT_STRIDE", "width": 8},
-                                            {"at": 64, "constant": "OFF_DFLASH_KV", "width": 8},
-                                            {"at": 72, "param": 7},
-                                            {"at": 76, "param": 8},
-                                            {"at": 80, "u64": 0},
+                                            {"at": 56, "scratch": "part"},
+                                            {"at": 64, "param": 7},
+                                            {"at": 72, "constant": "REC_SLOT_STRIDE", "width": 8},
+                                            {"at": 80, "constant": "OFF_DFLASH_KV", "width": 8},
+                                            {"at": 88, "param": 8},
+                                            {"at": 92, "param": 9},
+                                            {"at": 96, "constant": "DFLASH_QKV_OUT"},
+                                            {"at": 100, "u32": 0},
                                         ],
                                     }
                                 }
@@ -3876,7 +4355,7 @@ def generate_qwen4_manifest(
                                             {"at": 88, "param": 8},
                                             {"at": 92, "param": 9},
                                             {"at": 96, "constant": "MAX_CONTEXT"},
-                                            {"at": 100, "u32": 0},
+                                            {"at": 100, "constant": "DFLASH_CTX_KV_OUT"},
                                         ],
                                     }
                                 }
@@ -3929,7 +4408,7 @@ def generate_qwen4_manifest(
                                             {"at": 88, "param": 9},
                                             {"at": 92, "param": 10},
                                             {"at": 96, "constant": "MAX_CONTEXT"},
-                                            {"at": 100, "u32": 0},
+                                            {"at": 100, "constant": "DFLASH_CTX_KV_OUT"},
                                         ],
                                     }
                                 }
@@ -3958,14 +4437,49 @@ def generate_qwen4_manifest(
         mb.add_op(
             "dflash_logits_topk16",
             {
-                "params": ["in buffer<f32>@vram", "out buffer<i64>@vram", "out buffer<f32>@vram"],
+                "params": [
+                    "in buffer<f32>@vram",
+                    "out buffer<i64>@vram",
+                    "out buffer<f32>@vram",
+                    "inout buffer<u32>@vram",
+                ],
+                "scratch": {
+                    "scratch_ids": {
+                        "arena": "vram",
+                        "dtype": "i64",
+                        "shape": [DFLASH_PRED_ROWS, 16, DFLASH_TOP_K],
+                        "align": 64,
+                    },
+                    "scratch_vals": {
+                        "arena": "vram",
+                        "dtype": "f32",
+                        "shape": [DFLASH_PRED_ROWS, 16, DFLASH_TOP_K],
+                        "align": 64,
+                    },
+                },
                 "impl": {
                     "launches": [
                         {
                             "module": "qwen4_dflash2",
-                            "entry": "dflash_logits_topk16",
-                            "grid": [DFLASH_PRED_ROWS, 1, 1],
+                            "entry": "dflash_logits_topk16_split16",
+                            "params": [
+                                "in buffer<f32>@vram",
+                                "out buffer<i64>@vram",
+                                "out buffer<f32>@vram",
+                                "inout buffer<i64>@vram",
+                                "inout buffer<f32>@vram",
+                                "inout buffer<u32>@vram",
+                            ],
+                            "grid": [DFLASH_PRED_ROWS, 16, 1],
                             "block": [128, 1, 1],
+                            "args": [
+                                {"param": 0},
+                                {"param": 1},
+                                {"param": 2},
+                                {"scratch": "scratch_ids"},
+                                {"scratch": "scratch_vals"},
+                                {"param": 3},
+                            ],
                         }
                     ]
                 },
@@ -4047,60 +4561,6 @@ def generate_qwen4_manifest(
                             "entry": "dflash_finalize_accept",
                             "grid": [{"ceil_div": ["VOCAB", 256]}, 1, 1],
                             "block": [256, 1, 1],
-                        }
-                    ]
-                },
-            },
-        )
-        mb.add_op(
-            "dflash_stage_gdn_qkv",
-            {
-                "params": ["in buffer<bf16>@vram", "out buffer<bf16>@vram", "u32"],
-                "impl": {
-                    "launches": [
-                        {
-                            "module": "qwen4_dflash2",
-                            "entry": "dflash_stage_layer_bf16",
-                            "params": ["in buffer<bf16>@vram", "out buffer<bf16>@vram", "u32", "u32"],
-                            "grid": [(DFLASH_BLOCK * GDN_CONV_DIM + 255) // 256, 1, 1],
-                            "block": [256, 1, 1],
-                            "args": [{"param": 0}, {"param": 1}, {"param": 2}, {"constant": "GDN_CONV_DIM"}],
-                        }
-                    ]
-                },
-            },
-        )
-        mb.add_op(
-            "dflash_stage_gdn_ab",
-            {
-                "params": ["in buffer<bf16>@vram", "out buffer<bf16>@vram", "u32"],
-                "impl": {
-                    "launches": [
-                        {
-                            "module": "qwen4_dflash2",
-                            "entry": "dflash_stage_layer_bf16",
-                            "params": ["in buffer<bf16>@vram", "out buffer<bf16>@vram", "u32", "u32"],
-                            "grid": [1, 1, 1],
-                            "block": [256, 1, 1],
-                            "args": [{"param": 0}, {"param": 1}, {"param": 2}, {"constant": "GDN_V_HEADS"}],
-                        }
-                    ]
-                },
-            },
-        )
-        mb.add_op(
-            "dflash_stage_qsa_idx",
-            {
-                "params": ["in buffer<bf16>@vram", "out buffer<bf16>@vram", "u32"],
-                "impl": {
-                    "launches": [
-                        {
-                            "module": "qwen4_dflash2",
-                            "entry": "dflash_stage_layer_bf16",
-                            "params": ["in buffer<bf16>@vram", "out buffer<bf16>@vram", "u32", "u32"],
-                            "grid": [(DFLASH_BLOCK * QSA_IDX_OUT + 255) // 256, 1, 1],
-                            "block": [256, 1, 1],
-                            "args": [{"param": 0}, {"param": 1}, {"param": 2}, {"constant": "QSA_IDX_OUT"}],
                         }
                     ]
                 },
@@ -4381,6 +4841,15 @@ def generate_qwen4_manifest(
                 {"buf": "lru_clock"},
                 {"constant": "MAX_CACHE_SLOTS"},
                 {"constant": "NUM_LAYERS"},
+            ],
+        },
+        {
+            "label": "init_gemm_sync_cnt",
+            "op": "init_zero_u32",
+            "preserve_on_reset": True,
+            "args": [
+                {"buf": "gemm_sync_cnt"},
+                {"u32": 64},
             ],
         },
     ]

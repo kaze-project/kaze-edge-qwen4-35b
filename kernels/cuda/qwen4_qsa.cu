@@ -385,11 +385,11 @@ __device__ __forceinline__ void group4_softmax_accum(float d0, float d1, float d
 
 extern "C" {
 
-// Packed launch struct for `qsa_qk_norm_rope_cache` (112 B).
+// Packed launch struct for `qsa_qk_norm_rope_cache` (120 B).
 struct QsaPrepArgs {
-    const __nv_bfloat16* q_and_gate; // [tokens, 16, 512]
-    const __nv_bfloat16* k_in;       // [tokens, 2, 256]
-    const __nv_bfloat16* v_in;       // [tokens, 2, 256]
+    const __nv_bfloat16* q_and_gate; // [tokens, qg_stride] (default 8192 = 16*512)
+    const __nv_bfloat16* k_in;       // [tokens, kv_stride] (default 512 = 2*256)
+    const __nv_bfloat16* v_in;       // [tokens, kv_stride] (default 512 = 2*256)
     const __nv_bfloat16* q_norm_w;   // [256]
     const __nv_bfloat16* k_norm_w;   // [256]
     const float* rope_cos;           // [max_context, 32]
@@ -403,18 +403,21 @@ struct QsaPrepArgs {
     uint32_t num_qsa_layers;
     uint32_t tokens;
     uint32_t max_context;
+    uint32_t qg_stride; // 0 => 8192; 9856 => fused qsa_qkv_idx
+    uint32_t kv_stride; // 0 => 512; 9856 => fused qsa_qkv_idx
 };
-static_assert(sizeof(QsaPrepArgs) == 112u, "QsaPrepArgs size mismatch");
+static_assert(sizeof(QsaPrepArgs) == 120u, "QsaPrepArgs size mismatch");
 
-// Packed launch struct for `qsa_indexer_update_k` (96 B).
+// Packed launch struct for `qsa_indexer_update_k` (112 B).
 struct QsaIdxUpdateArgs {
-    const __nv_bfloat16* idx_qk;   // [tokens, 640] (512 Q + 128 K)
-    const __nv_bfloat16* k_norm_w; // [128]
-    const float* rope_cos;         // [max_context, 32]
-    const float* rope_sin;         // [max_context, 32]
-    const int32_t* position;       // [tokens]
-    const int32_t* slot;           // [1]
-    uint8_t* rec_state;            // per_seq state base
+    const __nv_bfloat16* idx_qk;    // [tokens, idx_stride] (512 Q + 128 K at offset 0)
+    const __nv_bfloat16* k_norm_w;  // [128]
+    const float* rope_cos;          // [max_context, 32]
+    const float* rope_sin;          // [max_context, 32]
+    const int32_t* position;        // [tokens]
+    const int32_t* slot;            // [1]
+    uint8_t* rec_state;             // per_seq state base
+    __nv_bfloat16* spec_qsa_idx_qk; // optional [num_qsa, 8, 640] (nullptr when not staging)
     uint64_t rec_slot_stride;
     uint64_t off_idx_comp_k;
     uint64_t off_idx_tail_k;
@@ -422,12 +425,14 @@ struct QsaIdxUpdateArgs {
     uint32_t max_comp_groups;
     uint32_t tokens;
     uint32_t commit_state;
+    uint32_t idx_stride; // 0 => 640; 9856 => fused qsa_qkv_idx
+    uint32_t pad;
 };
-static_assert(sizeof(QsaIdxUpdateArgs) == 96u, "QsaIdxUpdateArgs size mismatch");
+static_assert(sizeof(QsaIdxUpdateArgs) == 112u, "QsaIdxUpdateArgs size mismatch");
 
 // Packed launch struct for `qsa_indexer_score_topk` (112 B).
 struct QsaIdxScoreArgs {
-    const __nv_bfloat16* idx_qk;   // [tokens, 640]
+    const __nv_bfloat16* idx_qk;   // [tokens, idx_stride]
     const __nv_bfloat16* q_norm_w; // [128]
     const float* rope_cos;         // [max_context, 32]
     const float* rope_sin;         // [max_context, 32]
@@ -442,7 +447,7 @@ struct QsaIdxScoreArgs {
     uint32_t qsa_layer_idx;
     uint32_t max_comp_groups;
     uint32_t tokens;
-    uint32_t pad;
+    uint32_t idx_stride; // 0 => 640; 9856 => fused qsa_qkv_idx
 };
 static_assert(sizeof(QsaIdxScoreArgs) == 112u, "QsaIdxScoreArgs size mismatch");
 
@@ -515,7 +520,8 @@ __global__ void qsa_qk_norm_rope_cache(QsaPrepArgs a) {
 
     if (h_blk < kQsaQHeads) {
         uint32_t h = h_blk;
-        uint64_t qg_base = (static_cast<uint64_t>(t) * kQsaQHeads + h) * (2u * kQsaHeadDim);
+        uint32_t qg_s = (a.qg_stride != 0u) ? a.qg_stride : (kQsaQHeads * 2u * kQsaHeadDim);
+        uint64_t qg_base = static_cast<uint64_t>(t) * qg_s + static_cast<uint64_t>(h) * (2u * kQsaHeadDim);
         float qv = __bfloat162float(a.q_and_gate[qg_base + d]);
         a.gate_out[(static_cast<uint64_t>(t) * kQsaQHeads + h) * kQsaHeadDim + d] =
             a.q_and_gate[qg_base + kQsaHeadDim + d];
@@ -540,7 +546,8 @@ __global__ void qsa_qk_norm_rope_cache(QsaPrepArgs a) {
         a.q_out[(static_cast<uint64_t>(t) * kQsaQHeads + h) * kQsaHeadDim + d] = __float2bfloat16(out_v);
     } else {
         uint32_t kh = h_blk - kQsaQHeads;
-        uint64_t kv_in_off = (static_cast<uint64_t>(t) * kQsaKvHeads + kh) * kQsaHeadDim + d;
+        uint32_t kv_s = (a.kv_stride != 0u) ? a.kv_stride : (kQsaKvHeads * kQsaHeadDim);
+        uint64_t kv_in_off = static_cast<uint64_t>(t) * kv_s + static_cast<uint64_t>(kh) * kQsaHeadDim + d;
         float kv = __bfloat162float(a.k_in[kv_in_off]);
         __nv_bfloat16 vv = a.v_in[kv_in_off];
 
@@ -583,6 +590,15 @@ __global__ void qsa_indexer_update_k(QsaIdxUpdateArgs a) {
     __shared__ float red[4];
     __shared__ uint32_t s_contig_ok;
     uint32_t d = threadIdx.x;
+    uint32_t stride = (a.idx_stride != 0u) ? a.idx_stride : 640u;
+    if (a.spec_qsa_idx_qk != nullptr) {
+        __nv_bfloat16* dst_l = a.spec_qsa_idx_qk + static_cast<uint64_t>(a.qsa_layer_idx) * 8u * 640u;
+        uint32_t st_toks = (a.tokens < 8u) ? a.tokens : 8u;
+        for (uint32_t st = 0u; st < st_toks; ++st) {
+            dst_l[static_cast<uint64_t>(st) * 640u + 512u + d] =
+                a.idx_qk[static_cast<uint64_t>(st) * stride + 512u + d];
+        }
+    }
     int32_t sl = a.slot[0];
     if (sl <= 0) {
         return;
@@ -608,7 +624,7 @@ __global__ void qsa_indexer_update_k(QsaIdxUpdateArgs a) {
             return;
         }
         uint32_t slot_in_grp = static_cast<uint32_t>(p) & 3u;
-        float raw_k = __bfloat162float(a.idx_qk[static_cast<uint64_t>(t) * 640u + 512u + d]);
+        float raw_k = __bfloat162float(a.idx_qk[static_cast<uint64_t>(t) * stride + 512u + d]);
         tail[slot_in_grp] = raw_k;
 
         if (slot_in_grp == 3u) {
@@ -680,10 +696,10 @@ __global__ void qsa_indexer_update_k(QsaIdxUpdateArgs a) {
                 uint32_t g = g_base + gi;
                 if (g < a.max_comp_groups) {
                     uint32_t tb = t + gi * 4u;
-                    const __nv_bfloat16* r0 = a.idx_qk + static_cast<uint64_t>(tb + 0u) * 640u + 512u;
-                    const __nv_bfloat16* r1 = a.idx_qk + static_cast<uint64_t>(tb + 1u) * 640u + 512u;
-                    const __nv_bfloat16* r2 = a.idx_qk + static_cast<uint64_t>(tb + 2u) * 640u + 512u;
-                    const __nv_bfloat16* r3 = a.idx_qk + static_cast<uint64_t>(tb + 3u) * 640u + 512u;
+                    const __nv_bfloat16* r0 = a.idx_qk + static_cast<uint64_t>(tb + 0u) * stride + 512u;
+                    const __nv_bfloat16* r1 = a.idx_qk + static_cast<uint64_t>(tb + 1u) * stride + 512u;
+                    const __nv_bfloat16* r2 = a.idx_qk + static_cast<uint64_t>(tb + 2u) * stride + 512u;
+                    const __nv_bfloat16* r3 = a.idx_qk + static_cast<uint64_t>(tb + 3u) * stride + 512u;
 
                     float m0 = __bfloat162float(
                         __float2bfloat16(0.25f * (((__bfloat162float(r0[0u + lane]) + __bfloat162float(r1[0u + lane])) +
@@ -733,7 +749,7 @@ __global__ void qsa_indexer_update_k(QsaIdxUpdateArgs a) {
             uint32_t tb_last = t + fast_toks - 4u;
 #pragma unroll
             for (uint32_t i = 0u; i < 4u; ++i) {
-                tail[i] = __bfloat162float(a.idx_qk[static_cast<uint64_t>(tb_last + i) * 640u + 512u + d]);
+                tail[i] = __bfloat162float(a.idx_qk[static_cast<uint64_t>(tb_last + i) * stride + 512u + d]);
             }
             t += fast_toks;
             __syncthreads();
@@ -801,7 +817,8 @@ __global__ void __launch_bounds__(256, 2) qsa_indexer_score_topk(QsaIdxScoreArgs
 
     if (warp_id < kQsaIdxHeads) {
         uint32_t h = warp_id;
-        const __nv_bfloat16* qp = a.idx_qk + static_cast<uint64_t>(t) * 640u + h * kQsaIdxDim;
+        uint32_t idx_s = (a.idx_stride != 0u) ? a.idx_stride : 640u;
+        const __nv_bfloat16* qp = a.idx_qk + static_cast<uint64_t>(t) * idx_s + h * kQsaIdxDim;
         float q0 = __bfloat162float(qp[0u + lane]);
         float q1 = __bfloat162float(qp[32u + lane]);
         float q2 = __bfloat162float(qp[64u + lane]);
@@ -1272,7 +1289,8 @@ __global__ void __launch_bounds__(128, 2) qsa_indexer_score_split(QsaIdxScoreArg
         uint32_t h = r & 3u;
         if (lt < n_tok_blk && s_cg[lt] > kQsaGroupBudget) {
             uint32_t t = t_base + lt;
-            const __nv_bfloat16* qp = a.idx_qk + static_cast<uint64_t>(t) * 640u + h * kQsaIdxDim;
+            uint32_t idx_s = (a.idx_stride != 0u) ? a.idx_stride : 640u;
+            const __nv_bfloat16* qp = a.idx_qk + static_cast<uint64_t>(t) * idx_s + h * kQsaIdxDim;
             float q0 = __bfloat162float(qp[0u + lane]);
             float q1 = __bfloat162float(qp[32u + lane]);
             float q2 = __bfloat162float(qp[64u + lane]);

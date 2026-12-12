@@ -271,7 +271,7 @@ def test_dflash_sliding_attn_and_ring_wrap(cu: CudaDriver, rng: np.random.Genera
         "dflash_block_qk_norm_rope",
         (BLOCK, D_Q_HEADS + D_KV_HEADS, 1),
         (D_HEAD_DIM, 1, 1),
-        struct.pack("<QQQQQQQQQII", d_bq, d_bk, d_qnw, d_knw, d_cos, d_sin, d_bp, d_bqo, d_bko, BLOCK, max_ctx),
+        struct.pack("<QQQQQQQQQIIII", d_bq, d_bk, d_qnw, d_knw, d_cos, d_sin, d_bp, d_bqo, d_bko, BLOCK, max_ctx, 0, 0),
     )
     launch_pack(
         cu,
@@ -279,10 +279,40 @@ def test_dflash_sliding_attn_and_ring_wrap(cu: CudaDriver, rng: np.random.Genera
         "dflash_sliding_gqa_attn",
         (BLOCK, D_Q_HEADS, 1),
         (256, 1, 1),
-        struct.pack("<QQQQQQQQQIIQ", d_bqo, d_bko, d_bv, d_bp, d_slot, d_rec, d_ao, rec_stride, 0, layer_id, BLOCK, 0),
+        struct.pack("<QQQQQQQQQIIII", d_bqo, d_bko, d_bv, d_bp, d_slot, d_rec, d_ao, rec_stride, 0, layer_id, BLOCK, 0, 0),
     )
     cu.synchronize()
     got_ao = bf16_u16_to_f32(np.frombuffer(cu.copy_dtoh(d_ao, blk_q.size * 2), dtype=np.uint16).reshape(BLOCK, D_Q_HEADS, D_HEAD_DIM))
+
+    # Verify fused `df_qkv` (stride=2560) and `df_ctx_kv` (stride=512) match bit-exactly!
+    blk_qkv = np.concatenate([blk_q.reshape(BLOCK, 2048), blk_k.reshape(BLOCK, 256), blk_v.reshape(BLOCK, 256)], axis=-1)
+    d_bqkv = cu.alloc(blk_qkv.size * 2)
+    cu.copy_htod(d_bqkv, f32_to_bf16_u16(blk_qkv).tobytes())
+    d_ao2 = cu.alloc(blk_q.size * 2)
+    launch_pack(
+        cu,
+        "qwen4_dflash2",
+        "dflash_block_qk_norm_rope",
+        (BLOCK, D_Q_HEADS + D_KV_HEADS, 1),
+        (D_HEAD_DIM, 1, 1),
+        struct.pack(
+            "<QQQQQQQQQIIII",
+            d_bqkv, d_bqkv + 2048 * 2, d_qnw, d_knw, d_cos, d_sin, d_bp, d_bqo, d_bko, BLOCK, max_ctx, 2560, 2560,
+        ),
+    )
+    launch_pack(
+        cu,
+        "qwen4_dflash2",
+        "dflash_sliding_gqa_attn",
+        (BLOCK, D_Q_HEADS, 1),
+        (256, 1, 1),
+        struct.pack(
+            "<QQQQQQQQQIIII",
+            d_bqo, d_bko, d_bqkv + 2304 * 2, d_bp, d_slot, d_rec, d_ao2, rec_stride, 0, layer_id, BLOCK, 2560, 0,
+        ),
+    )
+    cu.synchronize()
+    assert cu.copy_dtoh(d_ao2, blk_q.size * 2) == cu.copy_dtoh(d_ao, blk_q.size * 2), "dflash strided qkv mismatch!"
 
     # Pure-NumPy sliding window 2048 causal GQA reference
     ctx_kn = apply_rope_full_np(rmsnorm_std_np(ctx_k, kn_w), np.arange(ctx_len)[:, None], cos, sin)
@@ -560,16 +590,16 @@ def test_rollback_invariance_all_nacc(cu: CudaDriver, rng: np.random.Generator) 
         for gl in range(num_gdn):
             launch_pack(
                 cu, "qwen4_gdn", "gdn_conv1d_silu", (32, 1, 1), (256, 1, 1),
-                struct.pack("<QQQQQQQQIIII", d_gqkv + gl * BLOCK * 8192 * 2, d_gcw + gl * 8192 * 4 * 2, d_pos, d_slot1, d_rec_spec, d_gcout, rec_stride, off_gdn_conv, gl, BLOCK, 0, 0),
+                struct.pack("<QQQQQQQQQQQQIIII", d_gqkv + gl * BLOCK * 8192 * 2, d_gcw + gl * 8192 * 4 * 2, d_pos, d_slot1, d_rec_spec, d_gcout, 0, 0, 0, 0, rec_stride, off_gdn_conv, gl, BLOCK, 0, 0),
             )
             launch_pack(
                 cu, "qwen4_gdn", "gdn_recurrence_f32", (32, 1, 1), (512, 1, 1),
-                struct.pack("<QQQQQQQQQQQQQIIIIQ", d_gqkc + gl * BLOCK * 8192 * 2, d_gz + gl * BLOCK * 4096 * 2, d_ga + gl * BLOCK * 32 * 2, d_gb + gl * BLOCK * 32 * 2, d_gal + gl * 32 * 2, d_gdt + gl * 32 * 2, d_gnw, d_pos, d_slot1, d_rec_spec, d_gout, rec_stride, off_gdn_ssm, gl, BLOCK, 0, 0, 0),
+                struct.pack("<QQQQQQQQQQQQQIIIIII", d_gqkc + gl * BLOCK * 8192 * 2, d_gz + gl * BLOCK * 4096 * 2, d_ga + gl * BLOCK * 32 * 2, d_gb + gl * BLOCK * 32 * 2, d_gal + gl * 32 * 2, d_gdt + gl * 32 * 2, d_gnw, d_pos, d_slot1, d_rec_spec, d_gout, rec_stride, off_gdn_ssm, gl, BLOCK, 0, 0, 0, 0),
             )
         for ql in range(num_qsa):
             launch_pack(
                 cu, "qwen4_qsa", "qsa_indexer_update_k", (1, 1, 1), (128, 1, 1),
-                struct.pack("<QQQQQQQQQQIIII", d_qiqk + ql * BLOCK * 640 * 2, d_qkn + ql * 128 * 2, d_cos_qsa, d_sin_qsa, d_pos, d_slot1, d_rec_spec, rec_stride, off_qsa_idx, off_qsa_tail, ql, max_groups, BLOCK, 0),
+                struct.pack("<QQQQQQQQQQQIIIIII", d_qiqk + ql * BLOCK * 640 * 2, d_qkn + ql * 128 * 2, d_cos_qsa, d_sin_qsa, d_pos, d_slot1, d_rec_spec, 0, rec_stride, off_qsa_idx, off_qsa_tail, ql, max_groups, BLOCK, 0, 0, 0),
             )
 
         # Now commit exact `nacc` tokens on slot 1 + verify slot 0 immutability!
@@ -607,16 +637,16 @@ def test_rollback_invariance_all_nacc(cu: CudaDriver, rng: np.random.Generator) 
         for gl in range(num_gdn):
             launch_pack(
                 cu, "qwen4_gdn", "gdn_conv1d_silu", (32, 1, 1), (256, 1, 1),
-                struct.pack("<QQQQQQQQIIII", d_gqkv + gl * BLOCK * 8192 * 2, d_gcw + gl * 8192 * 4 * 2, d_pos, d_slot1, d_rec_seq, d_gcout, rec_stride, off_gdn_conv, gl, nacc, 1, 0),
+                struct.pack("<QQQQQQQQQQQQIIII", d_gqkv + gl * BLOCK * 8192 * 2, d_gcw + gl * 8192 * 4 * 2, d_pos, d_slot1, d_rec_seq, d_gcout, 0, 0, 0, 0, rec_stride, off_gdn_conv, gl, nacc, 1, 0),
             )
             launch_pack(
                 cu, "qwen4_gdn", "gdn_recurrence_f32", (32, 1, 1), (512, 1, 1),
-                struct.pack("<QQQQQQQQQQQQQIIIIQ", d_gqkc + gl * BLOCK * 8192 * 2, d_gz + gl * BLOCK * 4096 * 2, d_ga + gl * BLOCK * 32 * 2, d_gb + gl * BLOCK * 32 * 2, d_gal + gl * 32 * 2, d_gdt + gl * 32 * 2, d_gnw, d_pos, d_slot1, d_rec_seq, d_gout, rec_stride, off_gdn_ssm, gl, nacc, 1, 0, 0),
+                struct.pack("<QQQQQQQQQQQQQIIIIII", d_gqkc + gl * BLOCK * 8192 * 2, d_gz + gl * BLOCK * 4096 * 2, d_ga + gl * BLOCK * 32 * 2, d_gb + gl * BLOCK * 32 * 2, d_gal + gl * 32 * 2, d_gdt + gl * 32 * 2, d_gnw, d_pos, d_slot1, d_rec_seq, d_gout, rec_stride, off_gdn_ssm, gl, nacc, 1, 0, 0, 0),
             )
         for ql in range(num_qsa):
             launch_pack(
                 cu, "qwen4_qsa", "qsa_indexer_update_k", (1, 1, 1), (128, 1, 1),
-                struct.pack("<QQQQQQQQQQIIII", d_qiqk + ql * BLOCK * 640 * 2, d_qkn + ql * 128 * 2, d_cos_qsa, d_sin_qsa, d_pos, d_slot1, d_rec_seq, rec_stride, off_qsa_idx, off_qsa_tail, ql, max_groups, nacc, 1),
+                struct.pack("<QQQQQQQQQQQIIIIII", d_qiqk + ql * BLOCK * 640 * 2, d_qkn + ql * 128 * 2, d_cos_qsa, d_sin_qsa, d_pos, d_slot1, d_rec_seq, 0, rec_stride, off_qsa_idx, off_qsa_tail, ql, max_groups, nacc, 1, 0, 0),
             )
         launch_pack(
             cu, "qwen4_dflash2", "dflash_ctx_kv_store", (nacc, D_KV_HEADS, 1), (D_HEAD_DIM, 1, 1),
@@ -647,6 +677,82 @@ def test_rollback_invariance_all_nacc(cu: CudaDriver, rng: np.random.Generator) 
     print("L0 GPU dflash2 rollback/commit BIT-EXACT invariance (nacc=1..8) + slot=0 immutability: PASS")
 
 
+def test_dflash_gqa8_and_topk16_split16(cu: CudaDriver, rng: np.random.Generator) -> None:
+    """L0 tests for `dflash_sliding_gqa_attn_gqa8` (vs FP64 NumPy) and `dflash_logits_topk16_split16` (bit-exact)."""
+    # 1. dflash_sliding_gqa_attn_gqa8 at base_pos=16000 with fused df_qkv stride=2560
+    ring_shape = (1, 2, D_RING_SLOTS, D_KV_HEADS, D_HEAD_DIM)
+    kv_ring = round_bf16(rng.normal(0.0, 0.25, size=ring_shape).astype(np.float32))
+    rec_stride = kv_ring.size * 2
+    d_rec = cu.alloc(2 * rec_stride)
+    cu.copy_htod(d_rec + rec_stride, f32_to_bf16_u16(kv_ring).tobytes())
+
+    q_in = round_bf16(rng.normal(0.0, 0.5, size=(BLOCK, D_Q_HEADS, D_HEAD_DIM)).astype(np.float32))
+    bk = round_bf16(rng.normal(0.0, 0.5, size=(BLOCK, D_KV_HEADS, D_HEAD_DIM)).astype(np.float32))
+    qkv_fused = round_bf16(rng.normal(0.0, 0.5, size=(BLOCK, 2560)).astype(np.float32))
+    bv = qkv_fused[:, 2304:2560].reshape(BLOCK, D_KV_HEADS, D_HEAD_DIM)
+
+    base_p = 16000
+    pos = np.arange(base_p, base_p + BLOCK, dtype=np.int32)
+    sl = np.array([1], dtype=np.int32)
+    d_q = cu.alloc(q_in.size * 2)
+    d_bk = cu.alloc(bk.size * 2)
+    d_qkv = cu.alloc(qkv_fused.size * 2)
+    d_pos = cu.alloc(pos.nbytes)
+    d_sl = cu.alloc(sl.nbytes)
+    d_out = cu.alloc(q_in.size * 2)
+    d_spart = cu.alloc(BLOCK * D_KV_HEADS * 8 * 8 * 132 * 4)
+    d_cnt = cu.alloc(16 * 4)
+    cu.copy_htod(d_q, f32_to_bf16_u16(q_in).tobytes())
+    cu.copy_htod(d_bk, f32_to_bf16_u16(bk).tobytes())
+    cu.copy_htod(d_qkv, f32_to_bf16_u16(qkv_fused).tobytes())
+    cu.copy_htod(d_pos, pos.tobytes())
+    cu.copy_htod(d_sl, sl.tobytes())
+
+    launch_pack(
+        cu, "qwen4_dflash2", "dflash_sliding_gqa_attn_gqa8", (BLOCK, D_KV_HEADS, 8), (256, 1, 1),
+        struct.pack("<QQQQQQQQQQQIIII", d_q, d_bk, d_qkv + 2304 * 2, d_pos, d_sl, d_rec, d_out, d_spart, d_cnt, rec_stride, 0, 0, BLOCK, 2560, 0),
+    )
+    cu.synchronize()
+    got_attn = bf16_u16_to_f32(np.frombuffer(cu.copy_dtoh(d_out, q_in.size * 2), dtype=np.uint16)).reshape(BLOCK, D_Q_HEADS, D_HEAD_DIM)
+    assert int(np.max(np.frombuffer(cu.copy_dtoh(d_cnt, 16 * 4), dtype=np.uint32))) == 0
+
+    for t in (0, 3, 7):
+        win_start = base_p + t - (D_WINDOW - 1)
+        rslots = np.arange(win_start, base_p) % D_RING_SLOTS
+        for kh in range(D_KV_HEADS):
+            K = np.concatenate([kv_ring[0, 0, rslots, kh, :].astype(np.float64), bk[: t + 1, kh, :].astype(np.float64)], axis=0)
+            V = np.concatenate([kv_ring[0, 1, rslots, kh, :].astype(np.float64), bv[: t + 1, kh, :].astype(np.float64)], axis=0)
+            for hl in range(8):
+                h = kh * 8 + hl
+                sc = (K @ q_in[t, h, :].astype(np.float64)) / np.sqrt(float(D_HEAD_DIM))
+                w = np.exp(sc - sc.max())
+                w /= w.sum()
+                ref = round_bf16((w @ V).astype(np.float32))
+                err = float(np.max(np.abs(got_attn[t, h] - ref)))
+                assert err < 2e-3, f"gqa8 attn mismatch at t={t}, h={h}: err={err}"
+
+    # 2. dflash_logits_topk16_split16 BIT-EXACT match with dflash_logits_topk16
+    logits = rng.normal(0.0, 2.0, size=(PRED_ROWS, VOCAB)).astype(np.float32)
+    d_log = cu.alloc(logits.nbytes)
+    d_ci1 = cu.alloc(PRED_ROWS * D_TOP_K * 8)
+    d_cv1 = cu.alloc(PRED_ROWS * D_TOP_K * 4)
+    d_ci2 = cu.alloc(PRED_ROWS * D_TOP_K * 8)
+    d_cv2 = cu.alloc(PRED_ROWS * D_TOP_K * 4)
+    d_si = cu.alloc(PRED_ROWS * 16 * D_TOP_K * 8)
+    d_sv = cu.alloc(PRED_ROWS * 16 * D_TOP_K * 4)
+    cu.copy_htod(d_log, logits.tobytes())
+    cu.launch("qwen4_dflash2", "dflash_logits_topk16", (PRED_ROWS, 1, 1), (128, 1, 1), [ctypes.c_uint64(d_log), ctypes.c_uint64(d_ci1), ctypes.c_uint64(d_cv1)])
+    cu.launch(
+        "qwen4_dflash2", "dflash_logits_topk16_split16", (PRED_ROWS, 16, 1), (128, 1, 1),
+        [ctypes.c_uint64(d_log), ctypes.c_uint64(d_ci2), ctypes.c_uint64(d_cv2), ctypes.c_uint64(d_si), ctypes.c_uint64(d_sv), ctypes.c_uint64(d_cnt)],
+    )
+    cu.synchronize()
+    assert cu.copy_dtoh(d_ci1, PRED_ROWS * D_TOP_K * 8) == cu.copy_dtoh(d_ci2, PRED_ROWS * D_TOP_K * 8), "topk16_split16 ids mismatch!"
+    assert cu.copy_dtoh(d_cv1, PRED_ROWS * D_TOP_K * 4) == cu.copy_dtoh(d_cv2, PRED_ROWS * D_TOP_K * 4), "topk16_split16 vals mismatch!"
+    assert int(np.max(np.frombuffer(cu.copy_dtoh(d_cnt, 16 * 4), dtype=np.uint32))) == 0
+    print("L0 GPU dflash2 gqa8 sliding attn + split16 topk16 (BIT-EXACT): PASS")
+
+
 def test_all_dflash2_cubins(kernels_dir: Path | None = None, gpu: int = 0) -> None:
     kdir = discover_kernels_dir(kernels_dir)
     rng = np.random.default_rng(2026)
@@ -657,6 +763,7 @@ def test_all_dflash2_cubins(kernels_dir: Path | None = None, gpu: int = 0) -> No
         test_dflash_sliding_attn_and_ring_wrap(cu, rng)
         test_dflash_topk16_selector_and_verify(cu, rng)
         test_rollback_invariance_all_nacc(cu, rng)
+        test_dflash_gqa8_and_topk16_split16(cu, rng)
 
 
 def main() -> None:
