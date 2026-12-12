@@ -601,6 +601,10 @@ def compute_scenario_totals(
     ple_in_ram: bool = False,
     idx_fp8: bool = False,
     kv_bytes_per_tok_layer: int = 2048,
+    w8_lm_head: bool = False,
+    w8_gdn: bool = False,
+    w8_qsa: bool = False,
+    w8_shared: bool = False,
 ) -> dict[str, Any]:
     """Exact 4-engine analytical totals for one step of Qwen4-35B-A3B-NVFP4."""
     tokens = rows * seqs
@@ -620,7 +624,8 @@ def compute_scenario_totals(
 
     # Dense VRAM reads per step:
     # - embed + lm_head (last row only for prefill/decode):
-    vram_r = tokens * HIDDEN * 2 + VOCAB * HIDDEN * 2
+    lm_w_b = int(VOCAB * HIDDEN * 1.03125) if w8_lm_head else (VOCAB * HIDDEN * 2)
+    vram_r = tokens * HIDDEN * 2 + lm_w_b
     vram_w = tokens * HC_HIDDEN * 2 + VOCAB * 4
     flops = 2 * 1 * VOCAB * HIDDEN
 
@@ -634,7 +639,8 @@ def compute_scenario_totals(
 
     # GDN (num_gdn layers)
     # Weights: qkv(8192x2048) + z(4096x2048) + a(32x2048) + b(32x2048) + out(2048x4096)
-    gdn_w = ((8192 + 4096 + 64) * HIDDEN + HIDDEN * 4096) * 2
+    gdn_w_elems = (8192 + 4096 + 64) * HIDDEN + HIDDEN * 4096
+    gdn_w = int(gdn_w_elems * 1.03125) if w8_gdn else (gdn_w_elems * 2)
     gdn_state = 32 * 128 * 128 * 4
     vram_r += num_gdn * (gdn_w + gdn_state + tokens * (HIDDEN + 8192 + 4096) * 2)
     vram_w += num_gdn * (gdn_state + tokens * (8192 + 4096 + HIDDEN) * 2)
@@ -645,7 +651,8 @@ def compute_scenario_totals(
 
     # QSA (num_qsa layers)
     # Weights: q(8192x2048) + k(512x2048) + v(512x2048) + o(2048x4096) + idx(640x2048)
-    qsa_w = ((8192 + 512 + 512 + 640) * HIDDEN + HIDDEN * 4096) * 2
+    qsa_w_elems = (8192 + 512 + 512 + 640) * HIDDEN + HIDDEN * 4096
+    qsa_w = int(qsa_w_elems * 1.03125) if w8_qsa else (qsa_w_elems * 2)
     eff_ctx = min(context, 2051)
     idx_grp_bytes = 132 if idx_fp8 else 256
     kv_r = eff_ctx * kv_bytes_per_tok_layer + (context // 4) * idx_grp_bytes
@@ -658,7 +665,8 @@ def compute_scenario_totals(
     )
 
     # MoE (num_layers): router + shared expert + GPU routed NVFP4 + CPU routed NVFP4
-    moe_dense_w = (NUM_EXPERTS * HIDDEN + 3 * SHARED_INTER * HIDDEN + HIDDEN) * 2
+    sh_w_b = int(3 * SHARED_INTER * HIDDEN * 1.03125) if w8_shared else (3 * SHARED_INTER * HIDDEN * 2)
+    moe_dense_w = (NUM_EXPERTS * HIDDEN + HIDDEN) * 2 + sh_w_b
     vram_r += num_layers * int(moe_dense_w + gpu_exec_exp * EXPERT_BYTES + tokens * TOP_K * HIDDEN * 4)
     vram_w += num_layers * int(gpu_fetch_exp * EXPERT_BYTES + tokens * (TOP_K * (MOE_INTER * 2 + HIDDEN * 4) + HIDDEN * 4))
     flops += num_layers * int(
@@ -730,11 +738,16 @@ def main() -> None:
     ple_in_ram = False
     idx_fp8 = False
     kv_bytes_per_tok_layer = 2048
+    w8_lm_head = False
+    w8_gdn = False
+    w8_qsa = False
+    w8_shared = False
     if args.manifest is not None and args.manifest.is_file():
         manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
         consts = manifest.get("constants", {})
         num_layers = int(consts.get("NUM_LAYERS", num_layers))
-        ple_buf = manifest.get("buffers", {}).get("w.ple.table", {})
+        m_bufs = manifest.get("buffers", {})
+        ple_buf = m_bufs.get("w.ple.table", {})
         ple_arena = manifest.get("arenas", {}).get(str(ple_buf.get("arena", "")), {})
         ple_in_ram = str(ple_arena.get("tier", "")) == "host_pinned"
         idx_st = manifest.get("states", {}).get("qsa_idx_cache", {})
@@ -742,6 +755,11 @@ def main() -> None:
         kv_st = manifest.get("states", {}).get("kv_cache", {})
         if "bytes_per_token" in kv_st and num_layers >= 4:
             kv_bytes_per_tok_layer = int(kv_st["bytes_per_token"]) // (num_layers // 4)
+        w8_dtypes = {"i8", "fp8e4m3"}
+        w8_lm_head = str(m_bufs.get("w.lm_head", {}).get("dtype", "")) in w8_dtypes
+        w8_gdn = str(m_bufs.get("w.l0.gdn.in_all", {}).get("dtype", "")) in w8_dtypes
+        w8_qsa = str(m_bufs.get("w.l3.qsa.qkv_idx", {}).get("dtype", "")) in w8_dtypes
+        w8_shared = str(m_bufs.get("w.l0.moe.sh_gate_up", {}).get("dtype", "")) in w8_dtypes
 
     num_qsa = num_layers // 4
     num_gdn = num_layers - num_qsa
@@ -1355,6 +1373,32 @@ def main() -> None:
                 "cpu_flops": 0,
                 "nvme_bytes": 0,
             },
+            "derive_bf16_to_q8b128": {
+                "engine": "gpu",
+                "op_class": "elementwise_rw",
+                "dtype": "int8",
+                "is_fusable_glue": False,
+                "vram_bytes_read": 0,
+                "vram_bytes_write": f"{HIDDEN} * {HIDDEN}",
+                "flops": f"{HIDDEN} * {HIDDEN} * 2",
+                "pcie_bytes": f"{HIDDEN} * {HIDDEN} * 2",
+                "cpu_dram_bytes": f"{HIDDEN} * {HIDDEN} * 2",
+                "cpu_flops": 0,
+                "nvme_bytes": 0,
+            },
+            "out_proj_hc_combine_q8b128": {
+                "engine": "gpu",
+                "op_class": "gemm",
+                "dtype": "int8",
+                "is_fusable_glue": False,
+                "vram_bytes_read": f"tokens * (4096 + {HC_HIDDEN}) * 2 + {HIDDEN} * 4096 + {HIDDEN} * 128 + tokens * 16",
+                "vram_bytes_write": f"tokens * {HC_HIDDEN} * 2",
+                "flops": f"2 * tokens * {HIDDEN} * 4096 + tokens * {HC_HIDDEN} * 2",
+                "pcie_bytes": 0,
+                "cpu_dram_bytes": 0,
+                "cpu_flops": 0,
+                "nvme_bytes": 0,
+            },
             "dflash_selector_walk_fp8": {
                 "engine": "gpu",
                 "op_class": "elementwise_rw",
@@ -1376,19 +1420,24 @@ def main() -> None:
         for op_name in sorted(manifest.get("ops", {}).keys()):
             if op_name in ops:
                 continue
-            if op_name.startswith(("gemm_fp8_m8_", "gemm_fp8_pf_")):
+            if op_name.startswith(("gemm_fp8_m8_", "gemm_fp8_pf_", "gemm_q8_m8_", "gemm_q8_pf_")):
                 is_f32 = op_name.endswith("_f32")
-                tag = op_name[len("gemm_fp8_m8_") :] if op_name.startswith("gemm_fp8_m8_") else op_name[len("gemm_fp8_pf_") :]
+                is_q8 = op_name.startswith("gemm_q8_")
+                for pfx in ("gemm_fp8_m8_", "gemm_fp8_pf_", "gemm_q8_m8_", "gemm_q8_pf_"):
+                    if op_name.startswith(pfx):
+                        tag = op_name[len(pfx) :]
+                        break
                 if is_f32:
                     tag = tag[:-4]
                 n_val = int(m_consts.get(tag, HIDDEN))
                 out_b = 4 if is_f32 else 2
+                scale_b = (n_val * (HIDDEN // 128) * 4) if is_q8 else (n_val * 4)
                 ops[op_name] = {
                     "engine": "gpu",
                     "op_class": "gemm",
-                    "dtype": "fp8",
+                    "dtype": "int8" if is_q8 else "fp8",
                     "is_fusable_glue": False,
-                    "vram_bytes_read": f"tokens * {HIDDEN} * 2 + {n_val} * {HIDDEN} + {n_val} * 4",
+                    "vram_bytes_read": f"tokens * {HIDDEN} * 2 + {n_val} * {HIDDEN} + {scale_b}",
                     "vram_bytes_write": f"tokens * {n_val} * {out_b}",
                     "flops": f"2 * tokens * {n_val} * {HIDDEN}",
                     "pcie_bytes": 0,
@@ -1437,6 +1486,10 @@ def main() -> None:
             ple_in_ram=ple_in_ram,
             idx_fp8=idx_fp8,
             kv_bytes_per_tok_layer=kv_bytes_per_tok_layer,
+            w8_lm_head=w8_lm_head,
+            w8_gdn=w8_gdn,
+            w8_qsa=w8_qsa,
+            w8_shared=w8_shared,
         )
 
     doc = {

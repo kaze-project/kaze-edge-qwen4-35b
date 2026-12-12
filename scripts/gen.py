@@ -683,6 +683,29 @@ def add_dflash_ctx_materialize_calls(
         )
 
 
+def parse_target_fp8_groups(raw: str | None) -> frozenset[str]:
+    if raw is None:
+        return frozenset()
+    text = str(raw).strip().lower()
+    if not text or text == "none":
+        return frozenset()
+    valid = {"shared", "gdn", "qsa", "lm_head"}
+    out: set[str] = set()
+    for part in text.split(","):
+        tok = part.strip()
+        if not tok or tok == "none":
+            continue
+        if tok == "all":
+            out.update(valid)
+        elif tok in valid:
+            out.add(tok)
+        else:
+            raise SystemExit(
+                f"Unsupported target_fp8 group `{tok}` (expected none|all or comma-separated subset of shared,gdn,qsa,lm_head)."
+            )
+    return frozenset(out)
+
+
 def build_step_calls(
     num_layers: int,
     topology: str,
@@ -695,6 +718,8 @@ def build_step_calls(
     emit_lm_head: bool = True,
     update_max_ctx_on_embed: bool = True,
     use_dflash_fp8: bool = False,
+    target_fp8_groups: frozenset[str] = frozenset(),
+    target_w8_dtype: str = "q8b128",
 ) -> list[dict[str, Any]]:
     calls: list[dict[str, Any]] = []
     has_ple = num_layers >= 2
@@ -702,6 +727,94 @@ def build_step_calls(
     gemm_op = "gemm_bf16_tn_prefill" if is_prefill else "gemm_bf16_tn"
     gemm_f32_op = "gemm_bf16_tn_f32_prefill" if is_prefill else "gemm_bf16_tn_f32"
     tap_map = {lid: idx for idx, lid in enumerate(DFLASH_TAP_TARGET_LAYERS)}
+    fp8_shared = "shared" in target_fp8_groups
+    fp8_gdn = "gdn" in target_fp8_groups
+    fp8_qsa = "qsa" in target_fp8_groups
+    fp8_lm_head = "lm_head" in target_fp8_groups
+    use_q8 = target_w8_dtype == "q8b128"
+
+    def add_dense_gemm(
+        label: str,
+        x_buf: str,
+        w_buf: str,
+        out_buf: str,
+        m_arg: dict[str, Any],
+        n_const: str,
+        k_const: str,
+        use_w8: bool,
+        lane: int = 0,
+        after: list[int] | None = None,
+    ) -> None:
+        if use_w8:
+            if is_prefill:
+                if use_q8:
+                    call: dict[str, Any] = {
+                        "label": label,
+                        "op": f"gemm_q8_pf_{n_const}",
+                        "lane": lane,
+                        "args": [
+                            {"buf": x_buf},
+                            {"buf": w_buf},
+                            {"buf": f"{w_buf}.scale"},
+                            {"buf": out_buf},
+                            {"buf": "act_q8"},
+                            {"buf": "act_q8_scale"},
+                            m_arg,
+                            {"constant": n_const},
+                            {"constant": k_const},
+                        ],
+                    }
+                else:
+                    call = {
+                        "label": label,
+                        "op": f"gemm_fp8_pf_{n_const}",
+                        "lane": lane,
+                        "args": [
+                            {"buf": x_buf},
+                            {"buf": w_buf},
+                            {"buf": f"{w_buf}.scale"},
+                            {"buf": out_buf},
+                            {"buf": "act_fp8"},
+                            {"buf": "act_scale"},
+                            {"buf": "const_one_f32"},
+                            m_arg,
+                            {"constant": n_const},
+                            {"constant": k_const},
+                        ],
+                    }
+            else:
+                op_pfx = "gemm_q8_m8_" if use_q8 else "gemm_fp8_m8_"
+                call = {
+                    "label": label,
+                    "op": f"{op_pfx}{n_const}",
+                    "lane": lane,
+                    "args": [
+                        {"buf": x_buf},
+                        {"buf": w_buf},
+                        {"buf": f"{w_buf}.scale"},
+                        {"buf": out_buf},
+                        m_arg,
+                        {"constant": n_const},
+                        {"constant": k_const},
+                    ],
+                }
+        else:
+            call = {
+                "label": label,
+                "op": gemm_op,
+                "lane": lane,
+                "args": [
+                    {"buf": x_buf},
+                    {"buf": w_buf},
+                    {"buf": out_buf},
+                    m_arg,
+                    {"constant": n_const},
+                    {"constant": k_const},
+                ],
+            }
+        if after is not None:
+            call["after"] = after
+        calls.append(call)
 
     embed_call: dict[str, Any] = {
         "label": "embed",
@@ -867,20 +980,15 @@ def build_step_calls(
 
         if layer % 4 != 3:
             # ---- Gated DeltaNet ----
-            calls.append(
-                {
-                    "label": f"l{layer}.gdn.in_proj",
-                    "op": gemm_op,
-                    "lane": 0,
-                    "args": [
-                        {"buf": "x_mixed"},
-                        {"buf": f"w.l{layer}.gdn.in_all"},
-                        {"buf": "gdn_in_all"},
-                        tok_arg,
-                        {"constant": "GDN_IN_ALL"},
-                        {"constant": "HIDDEN"},
-                    ],
-                }
+            add_dense_gemm(
+                f"l{layer}.gdn.in_proj",
+                "x_mixed",
+                f"w.l{layer}.gdn.in_all",
+                "gdn_in_all",
+                tok_arg,
+                "GDN_IN_ALL",
+                "HIDDEN",
+                fp8_gdn,
             )
             if stage_for_spec_commit:
                 calls.append(
@@ -948,53 +1056,60 @@ def build_step_calls(
                 }
             )
             if not is_prefill:
-                calls.append(
-                    {
-                        "label": f"l{layer}.gdn.out_proj_hc",
-                        "op": "out_proj_hc_combine_bf16",
-                        "lane": 0,
-                        "args": [
-                            {"buf": "gdn_out"},
-                            {"buf": f"w.l{layer}.gdn.out_proj"},
-                            {"buf": "h_streams"},
-                            {"buf": "inj_w"},
-                            tok_arg,
-                        ],
-                    }
-                )
+                if fp8_gdn:
+                    calls.append(
+                        {
+                            "label": f"l{layer}.gdn.out_proj_hc",
+                            "op": "out_proj_hc_combine_q8b128" if use_q8 else "out_proj_hc_combine_fp8",
+                            "lane": 0,
+                            "args": [
+                                {"buf": "gdn_out"},
+                                {"buf": f"w.l{layer}.gdn.out_proj"},
+                                {"buf": f"w.l{layer}.gdn.out_proj.scale"},
+                                {"buf": "h_streams"},
+                                {"buf": "inj_w"},
+                                tok_arg,
+                            ],
+                        }
+                    )
+                else:
+                    calls.append(
+                        {
+                            "label": f"l{layer}.gdn.out_proj_hc",
+                            "op": "out_proj_hc_combine_bf16",
+                            "lane": 0,
+                            "args": [
+                                {"buf": "gdn_out"},
+                                {"buf": f"w.l{layer}.gdn.out_proj"},
+                                {"buf": "h_streams"},
+                                {"buf": "inj_w"},
+                                tok_arg,
+                            ],
+                        }
+                    )
             else:
-                calls.append(
-                    {
-                        "label": f"l{layer}.gdn.out_proj",
-                        "op": gemm_op,
-                        "lane": 0,
-                        "args": [
-                            {"buf": "gdn_out"},
-                            {"buf": f"w.l{layer}.gdn.out_proj"},
-                            {"buf": "block_out"},
-                            tok_arg,
-                            {"constant": "HIDDEN"},
-                            {"constant": "GDN_V_DIM"},
-                        ],
-                    }
+                add_dense_gemm(
+                    f"l{layer}.gdn.out_proj",
+                    "gdn_out",
+                    f"w.l{layer}.gdn.out_proj",
+                    "block_out",
+                    tok_arg,
+                    "HIDDEN",
+                    "GDN_V_DIM",
+                    fp8_gdn,
                 )
             gdn_idx += 1
         else:
             # ---- Qwen Sparse Attention (QSA) ----
-            calls.append(
-                {
-                    "label": f"l{layer}.qsa.qkv_idx_proj",
-                    "op": gemm_op,
-                    "lane": 0,
-                    "args": [
-                        {"buf": "x_mixed"},
-                        {"buf": f"w.l{layer}.qsa.qkv_idx"},
-                        {"buf": "qsa_qkv_idx"},
-                        tok_arg,
-                        {"constant": "QSA_QKV_IDX"},
-                        {"constant": "HIDDEN"},
-                    ],
-                }
+            add_dense_gemm(
+                f"l{layer}.qsa.qkv_idx_proj",
+                "x_mixed",
+                f"w.l{layer}.qsa.qkv_idx",
+                "qsa_qkv_idx",
+                tok_arg,
+                "QSA_QKV_IDX",
+                "HIDDEN",
+                fp8_qsa,
             )
             calls.append(
                 {
@@ -1106,35 +1221,47 @@ def build_step_calls(
                 }
             )
             if not is_prefill:
-                calls.append(
-                    {
-                        "label": f"l{layer}.qsa.o_proj_hc",
-                        "op": "out_proj_hc_combine_bf16",
-                        "lane": 0,
-                        "args": [
-                            {"buf": "qsa_attn_out"},
-                            {"buf": f"w.l{layer}.qsa.o_proj"},
-                            {"buf": "h_streams"},
-                            {"buf": "inj_w"},
-                            tok_arg,
-                        ],
-                    }
-                )
+                if fp8_qsa:
+                    calls.append(
+                        {
+                            "label": f"l{layer}.qsa.o_proj_hc",
+                            "op": "out_proj_hc_combine_q8b128" if use_q8 else "out_proj_hc_combine_fp8",
+                            "lane": 0,
+                            "args": [
+                                {"buf": "qsa_attn_out"},
+                                {"buf": f"w.l{layer}.qsa.o_proj"},
+                                {"buf": f"w.l{layer}.qsa.o_proj.scale"},
+                                {"buf": "h_streams"},
+                                {"buf": "inj_w"},
+                                tok_arg,
+                            ],
+                        }
+                    )
+                else:
+                    calls.append(
+                        {
+                            "label": f"l{layer}.qsa.o_proj_hc",
+                            "op": "out_proj_hc_combine_bf16",
+                            "lane": 0,
+                            "args": [
+                                {"buf": "qsa_attn_out"},
+                                {"buf": f"w.l{layer}.qsa.o_proj"},
+                                {"buf": "h_streams"},
+                                {"buf": "inj_w"},
+                                tok_arg,
+                            ],
+                        }
+                    )
             else:
-                calls.append(
-                    {
-                        "label": f"l{layer}.qsa.o_proj",
-                        "op": gemm_op,
-                        "lane": 0,
-                        "args": [
-                            {"buf": "qsa_attn_out"},
-                            {"buf": f"w.l{layer}.qsa.o_proj"},
-                            {"buf": "block_out"},
-                            tok_arg,
-                            {"constant": "HIDDEN"},
-                            {"constant": "QSA_O_IN"},
-                        ],
-                    }
+                add_dense_gemm(
+                    f"l{layer}.qsa.o_proj",
+                    "qsa_attn_out",
+                    f"w.l{layer}.qsa.o_proj",
+                    "block_out",
+                    tok_arg,
+                    "HIDDEN",
+                    "QSA_O_IN",
+                    fp8_qsa,
                 )
             qsa_idx += 1
 
@@ -1268,21 +1395,17 @@ def build_step_calls(
             )
 
         # Shared expert on Lane 1 runs in parallel with CPU worker + PCIe expert fetch!
-        calls.append(
-            {
-                "label": f"l{layer}.moe.shared_gate_up",
-                "op": gemm_op,
-                "lane": 1,
-                "after": [plan_idx],
-                "args": [
-                    {"buf": "x_mixed"},
-                    {"buf": f"w.l{layer}.moe.sh_gate_up"},
-                    {"buf": "sh_gate_up"},
-                    tok_arg,
-                    {"constant": "MOE_SH_GATE_UP"},
-                    {"constant": "HIDDEN"},
-                ],
-            }
+        add_dense_gemm(
+            f"l{layer}.moe.shared_gate_up",
+            "x_mixed",
+            f"w.l{layer}.moe.sh_gate_up",
+            "sh_gate_up",
+            tok_arg,
+            "MOE_SH_GATE_UP",
+            "HIDDEN",
+            fp8_shared,
+            lane=1,
+            after=[plan_idx],
         )
         calls.append(
             {
@@ -1293,20 +1416,16 @@ def build_step_calls(
             }
         )
         sh_done_idx = len(calls)
-        calls.append(
-            {
-                "label": f"l{layer}.moe.shared_down",
-                "op": gemm_op,
-                "lane": 1,
-                "args": [
-                    {"buf": "sh_inter"},
-                    {"buf": f"w.l{layer}.moe.sh_down"},
-                    {"buf": "sh_out"},
-                    tok_arg,
-                    {"constant": "HIDDEN"},
-                    {"constant": "MOE_INTER"},
-                ],
-            }
+        add_dense_gemm(
+            f"l{layer}.moe.shared_down",
+            "sh_inter",
+            f"w.l{layer}.moe.sh_down",
+            "sh_out",
+            tok_arg,
+            "HIDDEN",
+            "MOE_INTER",
+            fp8_shared,
+            lane=1,
         )
 
         # Lane 0: Fetch promoted experts (UVA or Hardware DMA) -> GPU NVFP4 MoE -> Wait CPU done
@@ -1428,29 +1547,55 @@ def build_step_calls(
                 "args": [{"buf": "x_mixed"}, {"buf": "final_x"}, tok_arg],
             }
         )
-        calls.append(
-            {
-                "label": "lm_head",
-                "op": "gemm_bf16_tn_f32",
-                "lane": 0,
-                "args": [
-                    {"buf": "final_x"},
-                    {"buf": "w.lm_head"},
-                    {"buf": "out_logits"},
-                    {"u32": 1},
-                    {"constant": "VOCAB"},
-                    {"constant": "HIDDEN"},
-                ],
-            }
-        )
+        if fp8_lm_head:
+            calls.append(
+                {
+                    "label": "lm_head",
+                    "op": "gemm_q8_m8_VOCAB_f32" if use_q8 else "gemm_fp8_m8_VOCAB_f32",
+                    "lane": 0,
+                    "args": [
+                        {"buf": "final_x"},
+                        {"buf": "w.lm_head"},
+                        {"buf": "w.lm_head.scale"},
+                        {"buf": "out_logits"},
+                        {"u32": 1},
+                        {"constant": "VOCAB"},
+                        {"constant": "HIDDEN"},
+                    ],
+                }
+            )
+        else:
+            calls.append(
+                {
+                    "label": "lm_head",
+                    "op": "gemm_bf16_tn_f32",
+                    "lane": 0,
+                    "args": [
+                        {"buf": "final_x"},
+                        {"buf": "w.lm_head"},
+                        {"buf": "out_logits"},
+                        {"u32": 1},
+                        {"constant": "VOCAB"},
+                        {"constant": "HIDDEN"},
+                    ],
+                }
+            )
     return calls
 
 
-def build_spec_decode_calls(num_layers: int, topology: str, use_dflash_fp8: bool = False) -> list[dict[str, Any]]:
+def build_spec_decode_calls(
+    num_layers: int,
+    topology: str,
+    use_dflash_fp8: bool = False,
+    target_fp8_groups: frozenset[str] = frozenset(),
+    target_w8_dtype: str = "q8b128",
+) -> list[dict[str, Any]]:
     """Fused single-graph Stage 2 DFlash2 draft + 8-token target verify + exact `nacc` state commit."""
     calls: list[dict[str, Any]] = []
     t8 = {"u32": DFLASH_BLOCK}
     t7 = {"u32": DFLASH_PRED_ROWS}
+    fp8_lm_head = "lm_head" in target_fp8_groups
+    lm_head_w8_op = "gemm_q8_m8_VOCAB_f32" if target_w8_dtype == "q8b128" else "gemm_fp8_m8_VOCAB_f32"
 
     def add_df_gemm(label: str, x_buf: str, w_buf: str, out_buf: str, m_arg: dict[str, Any], n_const: str, k_const: str) -> None:
         if use_dflash_fp8:
@@ -1663,21 +1808,39 @@ def build_spec_decode_calls(num_layers: int, topology: str, use_dflash_fp8: bool
             "args": [{"buf": "df_h"}, {"buf": "df_pred_h"}],
         }
     )
-    calls.append(
-        {
-            "label": "df.pred_lm_head",
-            "op": "gemm_bf16_tn_f32",
-            "lane": 0,
-            "args": [
-                {"buf": "df_pred_h"},
-                {"buf": "w.lm_head"},
-                {"buf": "df_pred_logits"},
-                t7,
-                {"constant": "VOCAB"},
-                {"constant": "HIDDEN"},
-            ],
-        }
-    )
+    if fp8_lm_head:
+        calls.append(
+            {
+                "label": "df.pred_lm_head",
+                "op": lm_head_w8_op,
+                "lane": 0,
+                "args": [
+                    {"buf": "df_pred_h"},
+                    {"buf": "w.lm_head"},
+                    {"buf": "w.lm_head.scale"},
+                    {"buf": "df_pred_logits"},
+                    t7,
+                    {"constant": "VOCAB"},
+                    {"constant": "HIDDEN"},
+                ],
+            }
+        )
+    else:
+        calls.append(
+            {
+                "label": "df.pred_lm_head",
+                "op": "gemm_bf16_tn_f32",
+                "lane": 0,
+                "args": [
+                    {"buf": "df_pred_h"},
+                    {"buf": "w.lm_head"},
+                    {"buf": "df_pred_logits"},
+                    t7,
+                    {"constant": "VOCAB"},
+                    {"constant": "HIDDEN"},
+                ],
+            }
+        )
     add_df_gemm("df.sel_hproj", "df_pred_h", "w.df.sel_hproj", "df_hidden_r", t7, "DFLASH_SEL_RANK", "HIDDEN")
     calls.append(
         {
@@ -1741,6 +1904,9 @@ def build_spec_decode_calls(num_layers: int, topology: str, use_dflash_fp8: bool
         tok_buf="spec_tokens",
         emit_lm_head=False,
         update_max_ctx_on_embed=False,
+        use_dflash_fp8=use_dflash_fp8,
+        target_fp8_groups=target_fp8_groups,
+        target_w8_dtype=target_w8_dtype,
     )
     base_idx = len(calls)
     for c in target_calls:
@@ -1749,21 +1915,39 @@ def build_spec_decode_calls(num_layers: int, topology: str, use_dflash_fp8: bool
             c["after"] = [idx + base_idx for idx in c["after"]]
         calls.append(c)
 
-    calls.append(
-        {
-            "label": "spec.verify_lm_head",
-            "op": "gemm_bf16_tn_f32",
-            "lane": 0,
-            "args": [
-                {"buf": "x_mixed"},
-                {"buf": "w.lm_head"},
-                {"buf": "spec_verify_logits"},
-                t8,
-                {"constant": "VOCAB"},
-                {"constant": "HIDDEN"},
-            ],
-        }
-    )
+    if fp8_lm_head:
+        calls.append(
+            {
+                "label": "spec.verify_lm_head",
+                "op": lm_head_w8_op,
+                "lane": 0,
+                "args": [
+                    {"buf": "x_mixed"},
+                    {"buf": "w.lm_head"},
+                    {"buf": "w.lm_head.scale"},
+                    {"buf": "spec_verify_logits"},
+                    t8,
+                    {"constant": "VOCAB"},
+                    {"constant": "HIDDEN"},
+                ],
+            }
+        )
+    else:
+        calls.append(
+            {
+                "label": "spec.verify_lm_head",
+                "op": "gemm_bf16_tn_f32",
+                "lane": 0,
+                "args": [
+                    {"buf": "x_mixed"},
+                    {"buf": "w.lm_head"},
+                    {"buf": "spec_verify_logits"},
+                    t8,
+                    {"constant": "VOCAB"},
+                    {"constant": "HIDDEN"},
+                ],
+            }
+        )
     calls.append(
         {
             "label": "spec.verify_argmax",
@@ -1871,6 +2055,8 @@ def generate_qwen4_manifest(
     kv_dtype_override: str | None = None,
     idx_dtype_override: str | None = None,
     dflash_dtype_override: str | None = None,
+    target_fp8_override: str | None = None,
+    target_w8_dtype_override: str | None = None,
     topology_override: str | None = None,
     offload_frac_q16_override: str | int | None = None,
     cpu_workers_override: int | None = None,
@@ -1926,6 +2112,18 @@ def generate_qwen4_manifest(
     if dflash_dtype not in {"bf16", "fp8_e4m3"}:
         raise SystemExit(f"Unsupported dflash_dtype `{dflash_dtype}` (expected bf16|fp8_e4m3).")
 
+    target_fp8_raw = target_fp8_override if target_fp8_override is not None else profile_cfg.get("target_fp8", "all")
+    target_fp8_groups = parse_target_fp8_groups(target_fp8_raw)
+    target_w8_dtype = str(target_w8_dtype_override or profile_cfg.get("target_w8_dtype", "q8b128")).strip().lower()
+    if target_w8_dtype not in {"q8b128", "fp8_e4m3"}:
+        raise SystemExit(f"Unsupported target_w8_dtype `{target_w8_dtype}` (expected q8b128|fp8_e4m3).")
+    fp8_shared = "shared" in target_fp8_groups
+    fp8_gdn = "gdn" in target_fp8_groups
+    fp8_qsa = "qsa" in target_fp8_groups
+    fp8_lm_head = "lm_head" in target_fp8_groups
+    use_target_q8 = bool(target_fp8_groups) and (target_w8_dtype == "q8b128")
+    use_target_fp8 = bool(target_fp8_groups) and (target_w8_dtype == "fp8_e4m3")
+
     max_tokens = int(max_tokens_override or profile_cfg.get("max_tokens", 1024))
     max_context = int(max_context_override or profile_cfg.get("max_context", 1048576))
     if max_context < 4096 or (max_context % QSA_PAGE_TOKENS) != 0:
@@ -1941,7 +2139,8 @@ def generate_qwen4_manifest(
     spec_tokens = int(profile_cfg.get("spec_tokens", 1))
     has_dflash = spec_tokens > 1
     use_dflash_fp8 = has_dflash and (dflash_dtype == "fp8_e4m3")
-    has_fp8_weights = use_dflash_fp8
+    has_fp8_weights = use_dflash_fp8 or use_target_fp8
+    has_q8_weights = use_target_q8
 
     if num_qsa == 0 or num_gdn == 0:
         raise SystemExit(f"Profile `{profile_name}` must include both GDN and QSA layers (got num_layers={num_layers}).")
@@ -2376,6 +2575,27 @@ def generate_qwen4_manifest(
                 "align": 64,
             },
         )
+    if has_q8_weights and (fp8_shared or fp8_gdn or fp8_qsa):
+        mb.add_buffer(
+            "act_q8",
+            {
+                "arena": "vram",
+                "dtype": "i8",
+                "shape": ["MAX_TOKENS", "GDN_V_DIM"],
+                "kind": "workspace",
+                "align": 64,
+            },
+        )
+        mb.add_buffer(
+            "act_q8_scale",
+            {
+                "arena": "vram",
+                "dtype": "f32",
+                "shape": ["MAX_TOKENS", 32],
+                "kind": "workspace",
+                "align": 64,
+            },
+        )
 
     # ---- VRAM Scratch Buffers ----
     for bname, dtype, shape in (
@@ -2557,8 +2777,47 @@ def generate_qwen4_manifest(
             }
         )
 
+    def add_q8b128_derived_w(name: str, shape_nk: list[Any], bind: Any, align: int = 64) -> None:
+        bind_list = [bind] if isinstance(bind, str) else bind
+        src_name = f"src.{name}"
+        sc_name = f"{name}.scale"
+        k_val = int(consts[shape_nk[1]]) if isinstance(shape_nk[1], str) else int(shape_nk[1])
+        if (k_val % 128) != 0:
+            raise SystemExit(f"Q8_0 block-128 weight `{name}` requires K % 128 == 0 (got K={k_val}).")
+        mb.add_buffer(
+            src_name,
+            {"arena": "ram_pool", "dtype": "bf16", "shape": shape_nk, "kind": "source", "bind": bind_list, "align": align},
+        )
+        mb.add_buffer(
+            name,
+            {"arena": "vram", "dtype": "i8", "shape": shape_nk, "kind": "weight", "align": align},
+        )
+        mb.add_buffer(
+            sc_name,
+            {"arena": "vram", "dtype": "f32", "shape": [shape_nk[0], k_val // 128], "kind": "weight", "align": align},
+        )
+        n_arg = {"constant": shape_nk[0]} if isinstance(shape_nk[0], str) else {"u32": int(shape_nk[0])}
+        k_arg = {"constant": shape_nk[1]} if isinstance(shape_nk[1], str) else {"u32": int(shape_nk[1])}
+        derive_calls.append(
+            {
+                "label": f"derive.{name}",
+                "op": "derive_bf16_to_q8b128",
+                "lane": 0,
+                "args": [{"buf": src_name}, {"buf": name}, {"buf": sc_name}, n_arg, k_arg],
+            }
+        )
+
+    def add_target_w8_w(name: str, shape_nk: list[Any], bind: Any) -> None:
+        if use_target_q8:
+            add_q8b128_derived_w(name, shape_nk, bind)
+        else:
+            add_fp8_derived_w(name, shape_nk, bind)
+
     add_w("w.embed", "vram", "bf16", ["VOCAB", "HIDDEN"], "model.language_model.embed_tokens.weight")
-    add_w("w.lm_head", "vram", "bf16", ["VOCAB", "HIDDEN"], "lm_head.weight")
+    if fp8_lm_head:
+        add_target_w8_w("w.lm_head", ["VOCAB", "HIDDEN"], "lm_head.weight")
+    else:
+        add_w("w.lm_head", "vram", "bf16", ["VOCAB", "HIDDEN"], "lm_head.weight")
     add_w("w.final_hc.hc_norm", "vram", "bf16", ["HC_HIDDEN"], "model.language_model.hyper_connection_mixer.hc_norm.weight")
     add_w("w.final_hc.down", "vram", "bf16", ["HC_LOWRANK", "HC_HIDDEN"], "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight")
     add_w("w.final_hc.up", "vram", "bf16", ["HC_HIDDEN", "HC_LOWRANK"], "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight")
@@ -2625,38 +2884,38 @@ def generate_qwen4_manifest(
 
         if l % 4 != 3:
             gp = f"{lp}.linear_attn"
-            add_w(
-                f"w.l{l}.gdn.in_all",
-                "vram",
-                "bf16",
-                ["GDN_IN_ALL", "HIDDEN"],
-                [
-                    f"{gp}.in_proj_qkv.weight",
-                    f"{gp}.in_proj_z.weight",
-                    f"{gp}.in_proj_a.weight",
-                    f"{gp}.in_proj_b.weight",
-                ],
-            )
+            gdn_in_bind = [
+                f"{gp}.in_proj_qkv.weight",
+                f"{gp}.in_proj_z.weight",
+                f"{gp}.in_proj_a.weight",
+                f"{gp}.in_proj_b.weight",
+            ]
+            if fp8_gdn:
+                add_target_w8_w(f"w.l{l}.gdn.in_all", ["GDN_IN_ALL", "HIDDEN"], gdn_in_bind)
+            else:
+                add_w(f"w.l{l}.gdn.in_all", "vram", "bf16", ["GDN_IN_ALL", "HIDDEN"], gdn_in_bind)
             add_w(f"w.l{l}.gdn.conv1d", "vram", "bf16", ["GDN_CONV_DIM", 4], f"{gp}.conv1d.weight")
             add_w(f"w.l{l}.gdn.a_log", "vram", "bf16", ["GDN_V_HEADS"], f"{gp}.A_log")
             add_w(f"w.l{l}.gdn.dt_bias", "vram", "bf16", ["GDN_V_HEADS"], f"{gp}.dt_bias")
             add_w(f"w.l{l}.gdn.norm", "vram", "bf16", [GDN_HEAD_DIM], f"{gp}.norm.weight")
-            add_w(f"w.l{l}.gdn.out_proj", "vram", "bf16", ["HIDDEN", "GDN_V_DIM"], f"{gp}.out_proj.weight")
+            if fp8_gdn:
+                add_target_w8_w(f"w.l{l}.gdn.out_proj", ["HIDDEN", "GDN_V_DIM"], f"{gp}.out_proj.weight")
+            else:
+                add_w(f"w.l{l}.gdn.out_proj", "vram", "bf16", ["HIDDEN", "GDN_V_DIM"], f"{gp}.out_proj.weight")
         else:
             qp = f"{lp}.self_attn"
-            add_w(
-                f"w.l{l}.qsa.qkv_idx",
-                "vram",
-                "bf16",
-                ["QSA_QKV_IDX", "HIDDEN"],
-                [
-                    f"{qp}.q_proj.weight",
-                    f"{qp}.k_proj.weight",
-                    f"{qp}.v_proj.weight",
-                    f"{qp}.indexer.index_qk_proj.weight",
-                ],
-            )
-            add_w(f"w.l{l}.qsa.o_proj", "vram", "bf16", ["HIDDEN", "QSA_O_IN"], f"{qp}.o_proj.weight")
+            qsa_in_bind = [
+                f"{qp}.q_proj.weight",
+                f"{qp}.k_proj.weight",
+                f"{qp}.v_proj.weight",
+                f"{qp}.indexer.index_qk_proj.weight",
+            ]
+            if fp8_qsa:
+                add_target_w8_w(f"w.l{l}.qsa.qkv_idx", ["QSA_QKV_IDX", "HIDDEN"], qsa_in_bind)
+                add_target_w8_w(f"w.l{l}.qsa.o_proj", ["HIDDEN", "QSA_O_IN"], f"{qp}.o_proj.weight")
+            else:
+                add_w(f"w.l{l}.qsa.qkv_idx", "vram", "bf16", ["QSA_QKV_IDX", "HIDDEN"], qsa_in_bind)
+                add_w(f"w.l{l}.qsa.o_proj", "vram", "bf16", ["HIDDEN", "QSA_O_IN"], f"{qp}.o_proj.weight")
             add_w(f"w.l{l}.qsa.q_norm", "vram", "bf16", [QSA_HEAD_DIM], f"{qp}.q_norm.weight")
             add_w(f"w.l{l}.qsa.k_norm", "vram", "bf16", [QSA_HEAD_DIM], f"{qp}.k_norm.weight")
             add_w(f"w.l{l}.qsa.idx_q_norm", "vram", "bf16", [128], f"{qp}.indexer.q_layernorm.weight")
@@ -2664,17 +2923,16 @@ def generate_qwen4_manifest(
 
         mp = f"{lp}.mlp"
         add_w(f"w.l{l}.moe.router", "vram", "bf16", ["NUM_EXPERTS", "HIDDEN"], f"{mp}.gate.weight")
-        add_w(
-            f"w.l{l}.moe.sh_gate_up",
-            "vram",
-            "bf16",
-            ["MOE_SH_GATE_UP", "HIDDEN"],
-            [
-                f"{mp}.shared_expert.gate_proj.weight",
-                f"{mp}.shared_expert.up_proj.weight",
-            ],
-        )
-        add_w(f"w.l{l}.moe.sh_down", "vram", "bf16", ["HIDDEN", "MOE_INTER"], f"{mp}.shared_expert.down_proj.weight")
+        sh_gu_bind = [
+            f"{mp}.shared_expert.gate_proj.weight",
+            f"{mp}.shared_expert.up_proj.weight",
+        ]
+        if fp8_shared:
+            add_target_w8_w(f"w.l{l}.moe.sh_gate_up", ["MOE_SH_GATE_UP", "HIDDEN"], sh_gu_bind)
+            add_target_w8_w(f"w.l{l}.moe.sh_down", ["HIDDEN", "MOE_INTER"], f"{mp}.shared_expert.down_proj.weight")
+        else:
+            add_w(f"w.l{l}.moe.sh_gate_up", "vram", "bf16", ["MOE_SH_GATE_UP", "HIDDEN"], sh_gu_bind)
+            add_w(f"w.l{l}.moe.sh_down", "vram", "bf16", ["HIDDEN", "MOE_INTER"], f"{mp}.shared_expert.down_proj.weight")
         add_w(f"w.l{l}.moe.sh_gate_w", "vram", "bf16", [1, "HIDDEN"], f"{mp}.shared_expert_gate.weight")
 
     add_w("ram.moe_experts", "ram_pool", "u8", ["NUM_LAYERS", "NUM_EXPERTS", "EXPERT_BYTES"], expert_bind, align=64)
@@ -2765,13 +3023,14 @@ def generate_qwen4_manifest(
             "impl": {"launches": [{"entry": "extern:cublaslt_bf16_tn"}]},
         },
     )
-    mb.add_op(
-        "gemm_bf16_tn_f32",
-        {
-            "params": ["in buffer<bf16>@vram", "in buffer<bf16>@vram", "out buffer<f32>@vram", "u32", "u32", "u32"],
-            "impl": {"launches": [{"entry": "extern:cublaslt_bf16_tn_f32"}]},
-        },
-    )
+    if not fp8_lm_head:
+        mb.add_op(
+            "gemm_bf16_tn_f32",
+            {
+                "params": ["in buffer<bf16>@vram", "in buffer<bf16>@vram", "out buffer<f32>@vram", "u32", "u32", "u32"],
+                "impl": {"launches": [{"entry": "extern:cublaslt_bf16_tn_f32"}]},
+            },
+        )
     mb.add_op(
         "gemm_bf16_tn_prefill",
         {
@@ -2996,18 +3255,224 @@ def generate_qwen4_manifest(
                 },
             )
 
+        fp8_m8_consts: list[str] = []
+        fp8_m8_f32_consts: list[str] = []
+        fp8_pf_consts: list[str] = []
         if use_dflash_fp8:
-            for nc in (
-                "HIDDEN",
-                "DFLASH_CTX_KV_OUT",
-                "DFLASH_CONV_OUT",
-                "DFLASH_QKV_OUT",
-                "DFLASH_MLP_GATE_UP",
-                "DFLASH_SEL_RANK",
-            ):
-                add_fp8_m8_op(nc, f32_out=False)
-            for nc in ("HIDDEN", "DFLASH_CTX_KV_OUT"):
-                add_fp8_prefill_op(nc)
+            fp8_m8_consts.extend(
+                [
+                    "HIDDEN",
+                    "DFLASH_CTX_KV_OUT",
+                    "DFLASH_CONV_OUT",
+                    "DFLASH_QKV_OUT",
+                    "DFLASH_MLP_GATE_UP",
+                    "DFLASH_SEL_RANK",
+                ]
+            )
+            fp8_pf_consts.extend(["HIDDEN", "DFLASH_CTX_KV_OUT"])
+        if use_target_fp8 and fp8_shared:
+            fp8_m8_consts.extend(["MOE_SH_GATE_UP", "HIDDEN"])
+            fp8_pf_consts.extend(["MOE_SH_GATE_UP", "HIDDEN"])
+        if use_target_fp8 and fp8_gdn:
+            fp8_m8_consts.append("GDN_IN_ALL")
+            fp8_pf_consts.extend(["GDN_IN_ALL", "HIDDEN"])
+        if use_target_fp8 and fp8_qsa:
+            fp8_m8_consts.append("QSA_QKV_IDX")
+            fp8_pf_consts.extend(["QSA_QKV_IDX", "HIDDEN"])
+        if use_target_fp8 and fp8_lm_head:
+            fp8_m8_f32_consts.append("VOCAB")
+
+        for nc in dict.fromkeys(fp8_m8_consts):
+            add_fp8_m8_op(nc, f32_out=False)
+        for nc in dict.fromkeys(fp8_m8_f32_consts):
+            add_fp8_m8_op(nc, f32_out=True)
+        for nc in dict.fromkeys(fp8_pf_consts):
+            add_fp8_prefill_op(nc)
+        if use_target_fp8 and (fp8_gdn or fp8_qsa):
+            mb.add_op(
+                "out_proj_hc_combine_fp8",
+                {
+                    "params": [
+                        "in buffer<bf16>@vram",
+                        "in buffer<fp8e4m3>@vram",
+                        "in buffer<f32>@vram",
+                        "inout buffer<bf16>@vram",
+                        "in buffer<f32>@vram",
+                        "u32",
+                    ],
+                    "impl": {
+                        "launches": [
+                            {
+                                "module": "qwen4_core",
+                                "entry": "out_proj_hc_combine_fp8",
+                                "grid": [256, 1, 1],
+                                "block": [256, 1, 1],
+                            }
+                        ]
+                    },
+                },
+            )
+
+    if has_q8_weights:
+        mb.add_op(
+            "derive_bf16_to_q8b128",
+            {
+                "params": [
+                    "in buffer<bf16>@ram_pool",
+                    "out buffer<i8>@vram",
+                    "out buffer<f32>@vram",
+                    "u32",
+                    "u32",
+                ],
+                "impl": {
+                    "launches": [
+                        {
+                            "module": "qwen4_core",
+                            "entry": "derive_bf16_to_q8b128",
+                            "grid": [1024, 1, 1],
+                            "block": [256, 1, 1],
+                        }
+                    ]
+                },
+            },
+        )
+
+        def add_q8_m8_op(n_const: str, f32_out: bool = False) -> None:
+            op_name = f"gemm_q8_m8_{n_const}_f32" if f32_out else f"gemm_q8_m8_{n_const}"
+            entry = "gemm_bf16_q8b128_m8_tn_f32" if f32_out else "gemm_bf16_q8b128_m8_tn"
+            out_ty = "out buffer<f32>@vram" if f32_out else "out buffer<bf16>@vram"
+            mb.add_op(
+                op_name,
+                {
+                    "params": [
+                        "in buffer<bf16>@vram",
+                        "in buffer<i8>@vram",
+                        "in buffer<f32>@vram",
+                        out_ty,
+                        "u32",
+                        "u32",
+                        "u32",
+                    ],
+                    "impl": {
+                        "launches": [
+                            {
+                                "module": "qwen4_core",
+                                "entry": entry,
+                                "grid": [{"ceil_div": [n_const, 8]}, 1, 1],
+                                "block": [256, 1, 1],
+                            }
+                        ]
+                    },
+                },
+            )
+
+        def add_q8_prefill_op(n_const: str) -> None:
+            mb.add_op(
+                f"gemm_q8_pf_{n_const}",
+                {
+                    "params": [
+                        "in buffer<bf16>@vram",
+                        "in buffer<i8>@vram",
+                        "in buffer<f32>@vram",
+                        "out buffer<bf16>@vram",
+                        "inout buffer<i8>@vram",
+                        "inout buffer<f32>@vram",
+                        "u32",
+                        "u32",
+                        "u32",
+                    ],
+                    "impl": {
+                        "launches": [
+                            {
+                                "module": "qwen4_core",
+                                "entry": "quant_bf16_to_q8b128",
+                                "params": [
+                                    "in buffer<bf16>@vram",
+                                    "out buffer<i8>@vram",
+                                    "out buffer<f32>@vram",
+                                    "u32",
+                                    "u32",
+                                ],
+                                "grid": ["tokens", 1, 1],
+                                "block": [256, 1, 1],
+                                "args": [{"param": 0}, {"param": 4}, {"param": 5}, {"param": 6}, {"param": 8}],
+                            },
+                            {
+                                "module": "qwen4_core",
+                                "entry": "gemm_q8b128_prefill_mma",
+                                "params": [
+                                    "in buffer<i8>@vram",
+                                    "in buffer<f32>@vram",
+                                    "in buffer<i8>@vram",
+                                    "in buffer<f32>@vram",
+                                    "out buffer<bf16>@vram",
+                                    "u32",
+                                    "u32",
+                                    "u32",
+                                ],
+                                "grid": [{"ceil_div": [n_const, 64]}, {"ceil_div": ["tokens", 64]}, 1],
+                                "block": [128, 1, 1],
+                                "args": [
+                                    {"param": 4},
+                                    {"param": 5},
+                                    {"param": 1},
+                                    {"param": 2},
+                                    {"param": 3},
+                                    {"param": 6},
+                                    {"param": 7},
+                                    {"param": 8},
+                                ],
+                            },
+                        ]
+                    },
+                },
+            )
+
+        q8_m8_consts: list[str] = []
+        q8_m8_f32_consts: list[str] = []
+        q8_pf_consts: list[str] = []
+        if fp8_shared:
+            q8_m8_consts.extend(["MOE_SH_GATE_UP", "HIDDEN"])
+            q8_pf_consts.extend(["MOE_SH_GATE_UP", "HIDDEN"])
+        if fp8_gdn:
+            q8_m8_consts.append("GDN_IN_ALL")
+            q8_pf_consts.extend(["GDN_IN_ALL", "HIDDEN"])
+        if fp8_qsa:
+            q8_m8_consts.append("QSA_QKV_IDX")
+            q8_pf_consts.extend(["QSA_QKV_IDX", "HIDDEN"])
+        if fp8_lm_head:
+            q8_m8_f32_consts.append("VOCAB")
+
+        for nc in dict.fromkeys(q8_m8_consts):
+            add_q8_m8_op(nc, f32_out=False)
+        for nc in dict.fromkeys(q8_m8_f32_consts):
+            add_q8_m8_op(nc, f32_out=True)
+        for nc in dict.fromkeys(q8_pf_consts):
+            add_q8_prefill_op(nc)
+        if fp8_gdn or fp8_qsa:
+            mb.add_op(
+                "out_proj_hc_combine_q8b128",
+                {
+                    "params": [
+                        "in buffer<bf16>@vram",
+                        "in buffer<i8>@vram",
+                        "in buffer<f32>@vram",
+                        "inout buffer<bf16>@vram",
+                        "in buffer<f32>@vram",
+                        "u32",
+                    ],
+                    "impl": {
+                        "launches": [
+                            {
+                                "module": "qwen4_core",
+                                "entry": "out_proj_hc_combine_q8b128",
+                                "grid": [256, 1, 1],
+                                "block": [256, 1, 1],
+                            }
+                        ]
+                    },
+                },
+            )
 
     # 3. Core / HyperConnection / PLE ops
     mb.add_op(
@@ -3262,28 +3727,29 @@ def generate_qwen4_manifest(
             },
         },
     )
-    mb.add_op(
-        "out_proj_hc_combine_bf16",
-        {
-            "params": [
-                "in buffer<bf16>@vram",
-                "in buffer<bf16>@vram",
-                "inout buffer<bf16>@vram",
-                "in buffer<f32>@vram",
-                "u32",
-            ],
-            "impl": {
-                "launches": [
-                    {
-                        "module": "qwen4_core",
-                        "entry": "out_proj_hc_combine_bf16",
-                        "grid": [256, 1, 1],
-                        "block": [256, 1, 1],
-                    }
-                ]
+    if not (fp8_gdn and fp8_qsa):
+        mb.add_op(
+            "out_proj_hc_combine_bf16",
+            {
+                "params": [
+                    "in buffer<bf16>@vram",
+                    "in buffer<bf16>@vram",
+                    "inout buffer<bf16>@vram",
+                    "in buffer<f32>@vram",
+                    "u32",
+                ],
+                "impl": {
+                    "launches": [
+                        {
+                            "module": "qwen4_core",
+                            "entry": "out_proj_hc_combine_bf16",
+                            "grid": [256, 1, 1],
+                            "block": [256, 1, 1],
+                        }
+                    ]
+                },
             },
-        },
-    )
+        )
     mb.add_op(
         "copy_last_row",
         {
@@ -5322,6 +5788,8 @@ def generate_qwen4_manifest(
         is_prefill=True,
         capture_dflash_taps=has_dflash,
         use_dflash_fp8=use_dflash_fp8,
+        target_fp8_groups=target_fp8_groups,
+        target_w8_dtype=target_w8_dtype,
     )
     decode_calls = build_step_calls(
         num_layers,
@@ -5331,6 +5799,8 @@ def generate_qwen4_manifest(
         is_prefill=False,
         capture_dflash_taps=has_dflash,
         use_dflash_fp8=use_dflash_fp8,
+        target_fp8_groups=target_fp8_groups,
+        target_w8_dtype=target_w8_dtype,
     )
 
     mb.add_program(
@@ -5352,7 +5822,13 @@ def generate_qwen4_manifest(
         },
     )
     if has_dflash:
-        spec_calls = build_spec_decode_calls(num_layers, topology, use_dflash_fp8=use_dflash_fp8)
+        spec_calls = build_spec_decode_calls(
+            num_layers,
+            topology,
+            use_dflash_fp8=use_dflash_fp8,
+            target_fp8_groups=target_fp8_groups,
+            target_w8_dtype=target_w8_dtype,
+        )
         mb.add_program(
             "spec_decode",
             {
@@ -5453,6 +5929,18 @@ def main() -> None:
         help="Reversible DFlash2 draft weight dtype via derive: true (default: fp8_e4m3, -377 MiB VRAM; 0.0 target KL)",
     )
     ap.add_argument(
+        "--target-fp8",
+        type=str,
+        default=None,
+        help="Reversible target dense 8-bit weight groups via derive: true (none|all or comma-separated subset of shared,gdn,qsa,lm_head)",
+    )
+    ap.add_argument(
+        "--target-w8-dtype",
+        choices=("q8b128", "fp8_e4m3"),
+        default=None,
+        help="8-bit weight format for --target-fp8 groups (default: q8b128 [INT8 block-128 + 660-TOPS INT8 MMA]; opt-in fp8_e4m3)",
+    )
+    ap.add_argument(
         "--topology",
         choices=("uva", "dma"),
         default=None,
@@ -5519,6 +6007,8 @@ def main() -> None:
         kv_dtype_override=args.kv_dtype,
         idx_dtype_override=args.idx_dtype,
         dflash_dtype_override=args.dflash_dtype,
+        target_fp8_override=args.target_fp8,
+        target_w8_dtype_override=args.target_w8_dtype,
         topology_override=args.topology,
         offload_frac_q16_override=args.offload_frac_q16,
         cpu_workers_override=args.cpu_workers,
