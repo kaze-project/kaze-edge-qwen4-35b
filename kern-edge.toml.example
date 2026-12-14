@@ -4,7 +4,7 @@
 gpu = 0
 machine = "machine.toml"
 nvme_dir = "/path/to/nvme/kern-edge-spill"
-# default_target = "default"
+# default_target = "spec_decode"
 # ram_budget = "64G"
 
 [targets.default]
@@ -13,7 +13,8 @@ reference = "artifacts/manifests/sm_89-avx512_vnni/default.json"
 kernels = "artifacts/kernels/sm_89-avx512_vnni"
 weights = "/path/to/Qwen4-35B-A3B-NVFP4"
 tokenizer = "/path/to/Qwen4-35B-A3B-NVFP4/tokenizer-compat"
-kew_cache = "/path/to/nvme/kern-edge-spill/qwen4-ple.kew"
+# Optional: only required for `--ple-tier nvme` or RAM-constrained NVMe overflow
+# kew_cache = "/path/to/nvme/kern-edge-spill/qwen4-ple.kew"
 workload = "workloads/guard.toml"
 
 [targets.spec_decode]
@@ -23,5 +24,6 @@ kernels = "artifacts/kernels/sm_89-avx512_vnni"
 weights = "/path/to/Qwen4-35B-A3B-NVFP4"
 draft_weights = "/path/to/Qwen4-35B-A3B-Dflash2"
 tokenizer = "/path/to/Qwen4-35B-A3B-NVFP4/tokenizer-compat"
-kew_cache = "/path/to/nvme/kern-edge-spill/qwen4-ple.kew"
+# Optional: only required for `--ple-tier nvme` or RAM-constrained NVMe overflow
+# kew_cache = "/path/to/nvme/kern-edge-spill/qwen4-ple.kew"
 workload = "workloads/serve.toml"

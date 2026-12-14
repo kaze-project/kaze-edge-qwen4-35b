@@ -1,5 +1,10 @@
 # Storage, quantization, and compute precision policy for Qwen4-35B-A3B-NVFP4 (+ DFlash2).
 # Model identity, targets, and offload profiles live in model.toml.
+#
+# Note: `[weights]` records source checkpoint storage dtypes; `[derived_weights]` and
+# `[kv_cache]`/`[qsa_idx_cache]` record default runtime precision tiering emitted by
+# `scripts/gen.py` (all reversible via `--target-fp8`, `--dflash-dtype`, `--kv-dtype`,
+# and `--idx-dtype` flags).
 
 [weights]
 embedding = "bf16"
@@ -10,6 +15,15 @@ ple_ngram_table = "fp8_e4m3"
 lm_head = "bf16"
 draft = "bf16"
 exclude_prefixes = ["model.visual.", "mtp."]
+
+[derived_weights]
+# Startup `derive: true` quantization from source BF16 (reversible; pass `--target-fp8 none` / `--dflash-dtype bf16` for BF16).
+target_dense = "q8_0_b128"
+target_dense_groups = ["shared", "gdn", "qsa", "lm_head"]
+target_dense_scale_dtype = "f32"
+target_dense_block_size = 128
+draft = "fp8_e4m3"
+draft_scale_dtype = "f32"
 
 [quantization]
 scheme = "nvfp4_block16"
@@ -25,9 +39,20 @@ moe_router = "f32"
 attention_qkv = "bf16"
 
 [kv_cache]
-storage = "bf16"
-scale_dtype = "f32"
+# Default per-32-dim Q8_0 (k8v8, 10,880 B/tok); reversible via `--kv-dtype {q8_0,k8v4,bf16,fp8_e4m3}`.
+storage = "q8_0"
+scale_dtype = "f16"
+block_size = 32
 page_tokens = 16
+opt_in_storage = ["k8v4", "bf16", "fp8_e4m3"]
+
+[qsa_idx_cache]
+# Default per-128-dim FP8 E4M3FN compressed indexer cache (330 B/tok, ~330 MiB @ 1M); opt-in `--idx-dtype bf16`.
+storage = "fp8_e4m3"
+scale_dtype = "f32"
+block_size = 128
+page_tokens = 16
+opt_in_storage = ["bf16"]
 
 [recurrent_state]
 storage = "f32"

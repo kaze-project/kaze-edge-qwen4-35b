@@ -2,7 +2,7 @@
 #
 # Profile roles:
 #   - `spec_decode`: Primary serving profile (40L target + 5L DFlash2 block_size=8; uses `serve.toml` + `guard.toml`).
-#   - `default`:     Stage 1 target-only 40L reference (no drafter; uses `guard.toml` for `prefill` + `decode` benchmarks).
+#   - `default`:     Stage 1 target-only 40L profile (no drafter; same default precision tiering as `spec_decode`; uses `guard.toml`).
 #   - `block0`:      4-layer heterogeneous bring-up/debug slice (3 GDN + 1 QSA + Layer 1 PLE) for fast verification.
 #   - `dma`:         Optional hardware DMA Copy Engine ablation target (compared against default `uva`).
 
@@ -32,7 +32,7 @@ supported_cpu_isas = [
 ]
 
 [profiles.spec_decode]
-description = "Primary serving profile: 40L Qwen4-35B-A3B-NVFP4 + DFlash2 5L drafter (block_size=8, UVA, 1M elastic KV)"
+description = "Primary serving profile: 40L Qwen4-35B-A3B-NVFP4 + DFlash2 5L drafter (block_size=8, UVA, q8_0_b128 dense, fp8_e4m3 draft & QSA idx, q8_0 1M elastic KV, auto RAM/NVMe PLE)"
 num_layers = 40
 dim = 2048
 topology = "uva"
@@ -45,7 +45,7 @@ workload = "workloads/serve.toml"
 guard = "workloads/guard.toml"
 
 [profiles.default]
-description = "Stage 1 lossless target-only 40L reference (no drafter, UVA, RAM-with-NVMe-overflow PLE, 1M elastic KV)"
+description = "Stage 1 target-only 40L profile (no drafter, UVA, q8_0_b128 dense, fp8_e4m3 QSA idx, q8_0 1M elastic KV, auto RAM/NVMe PLE; pass --kv-dtype bf16 --idx-dtype bf16 --target-fp8 none for BF16 lossless)"
 num_layers = 40
 dim = 2048
 topology = "uva"

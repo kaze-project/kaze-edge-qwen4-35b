@@ -6057,7 +6057,7 @@ def main() -> None:
         "--target-fp8",
         type=str,
         default=None,
-        help="Reversible target dense 8-bit weight groups via derive: true (none|all or comma-separated subset of shared,gdn,qsa,lm_head)",
+        help="Reversible target dense 8-bit weight groups via derive: true (default: all; none|all or comma-separated subset of shared,gdn,qsa,lm_head)",
     )
     ap.add_argument(
         "--target-w8-dtype",
