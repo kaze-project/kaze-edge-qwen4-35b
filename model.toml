@@ -32,12 +32,12 @@ supported_cpu_isas = [
 ]
 
 [profiles.spec_decode]
-description = "Primary serving profile: 40L Qwen4-35B-A3B-NVFP4 + DFlash2 5L drafter (block_size=8, UVA, q8_0_b128 dense, fp8_e4m3 draft & QSA idx, q8_0 1M elastic KV, auto RAM/NVMe PLE)"
+description = "Primary serving profile: 40L Qwen4-35B-A3B-NVFP4 + DFlash2 5L drafter (block_size=8, max_seqs=4, UVA, q8_0_b128 dense, fp8_e4m3 draft & QSA idx, q8_0 1M elastic KV, auto RAM/NVMe PLE)"
 num_layers = 40
 dim = 2048
 topology = "uva"
 kv_mode = "paged"
-max_seqs = 1
+max_seqs = 4
 max_tokens = 1024
 max_context = 1048576
 spec_tokens = 8
@@ -45,12 +45,12 @@ workload = "workloads/serve.toml"
 guard = "workloads/guard.toml"
 
 [profiles.default]
-description = "Stage 1 target-only 40L profile (no drafter, UVA, q8_0_b128 dense, fp8_e4m3 QSA idx, q8_0 1M elastic KV, auto RAM/NVMe PLE; pass --kv-dtype bf16 --idx-dtype bf16 --target-fp8 none for BF16 lossless)"
+description = "Stage 1 target-only 40L profile (no drafter, max_seqs=4, UVA, q8_0_b128 dense, fp8_e4m3 QSA idx, q8_0 1M elastic KV, auto RAM/NVMe PLE; pass --kv-dtype bf16 --idx-dtype bf16 --target-fp8 none for BF16 lossless)"
 num_layers = 40
 dim = 2048
 topology = "uva"
 kv_mode = "paged"
-max_seqs = 1
+max_seqs = 4
 max_tokens = 1024
 max_context = 1048576
 workload = "workloads/guard.toml"
@@ -62,7 +62,7 @@ num_layers = 4
 dim = 2048
 topology = "uva"
 kv_mode = "paged"
-max_seqs = 1
+max_seqs = 4
 max_tokens = 1024
 max_context = 1048576
 workload = "workloads/guard.toml"
@@ -74,7 +74,7 @@ num_layers = 40
 dim = 2048
 topology = "dma"
 kv_mode = "paged"
-max_seqs = 1
+max_seqs = 4
 max_tokens = 1024
 max_context = 1048576
 workload = "workloads/guard.toml"
