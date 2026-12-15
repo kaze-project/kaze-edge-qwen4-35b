@@ -796,18 +796,19 @@ def test_dflash_gqa8_and_topk16_split16(cu: CudaDriver, rng: np.random.Generator
     d_cv1 = cu.alloc(PRED_ROWS * D_TOP_K * 4)
     d_ci2 = cu.alloc(PRED_ROWS * D_TOP_K * 8)
     d_cv2 = cu.alloc(PRED_ROWS * D_TOP_K * 4)
-    d_si = cu.alloc(PRED_ROWS * 16 * D_TOP_K * 8)
-    d_sv = cu.alloc(PRED_ROWS * 16 * D_TOP_K * 4)
+    d_si = cu.alloc(PRED_ROWS * 32 * D_TOP_K * 8)
+    d_sv = cu.alloc(PRED_ROWS * 32 * D_TOP_K * 4)
     cu.copy_htod(d_log, logits.tobytes())
     cu.launch("qwen4_dflash2", "dflash_logits_topk16", (PRED_ROWS, 1, 1), (128, 1, 1), [ctypes.c_uint64(d_log), ctypes.c_uint64(d_ci1), ctypes.c_uint64(d_cv1)])
-    cu.launch(
-        "qwen4_dflash2", "dflash_logits_topk16_split16", (PRED_ROWS, 16, 1), (128, 1, 1),
-        [ctypes.c_uint64(d_log), ctypes.c_uint64(d_ci2), ctypes.c_uint64(d_cv2), ctypes.c_uint64(d_si), ctypes.c_uint64(d_sv), ctypes.c_uint64(d_cnt)],
-    )
-    cu.synchronize()
-    assert cu.copy_dtoh(d_ci1, PRED_ROWS * D_TOP_K * 8) == cu.copy_dtoh(d_ci2, PRED_ROWS * D_TOP_K * 8), "topk16_split16 ids mismatch!"
-    assert cu.copy_dtoh(d_cv1, PRED_ROWS * D_TOP_K * 4) == cu.copy_dtoh(d_cv2, PRED_ROWS * D_TOP_K * 4), "topk16_split16 vals mismatch!"
-    assert int(np.max(np.frombuffer(cu.copy_dtoh(d_cnt, 16 * 4), dtype=np.uint32))) == 0
+    for nchunks in (16, 32):
+        cu.launch(
+            "qwen4_dflash2", "dflash_logits_topk16_split16", (PRED_ROWS, nchunks, 1), (128, 1, 1),
+            [ctypes.c_uint64(d_log), ctypes.c_uint64(d_ci2), ctypes.c_uint64(d_cv2), ctypes.c_uint64(d_si), ctypes.c_uint64(d_sv), ctypes.c_uint64(d_cnt)],
+        )
+        cu.synchronize()
+        assert cu.copy_dtoh(d_ci1, PRED_ROWS * D_TOP_K * 8) == cu.copy_dtoh(d_ci2, PRED_ROWS * D_TOP_K * 8), f"topk16_split{nchunks} ids mismatch!"
+        assert cu.copy_dtoh(d_cv1, PRED_ROWS * D_TOP_K * 4) == cu.copy_dtoh(d_cv2, PRED_ROWS * D_TOP_K * 4), f"topk16_split{nchunks} vals mismatch!"
+        assert int(np.max(np.frombuffer(cu.copy_dtoh(d_cnt, 16 * 4), dtype=np.uint32))) == 0
 
     # 3. dflash_selector_walk_fp8 vs dflash_selector_walk (FP8 derived codebooks, exact token match on clear margins)
     small_v = 1024

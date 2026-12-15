@@ -1432,8 +1432,8 @@ __global__ void dflash_logits_topk16(const float* __restrict__ logits, int64_t* 
     merge_topk16_128(tid, s_lval, s_lid, s_wval, s_wid, true, row, cand_ids, cand_vals);
 }
 
-// Split-V 112-CTA deterministic top-16 over `draft_logits [7, 248320]` FP32 (bit-exact with `dflash_logits_topk16`).
-// Grid: (7, 16, 1), Block: (128, 1, 1). Last CTA per row merges 16x16=256 chunk candidates and self-resets `done_cnt`.
+// Split-V deterministic top-16 over `draft_logits [7, 248320]` FP32 (supports gridDim.y in {16, 32}; bit-exact!).
+// Grid: (7, 16|32, 1), Block: (128, 1, 1). Last CTA per row merges chunks via L2-coherent `__ldcg` & self-resets.
 __global__ void dflash_logits_topk16_split16(const float* __restrict__ logits, int64_t* __restrict__ cand_ids,
                                              float* __restrict__ cand_vals, int64_t* __restrict__ scratch_ids,
                                              float* __restrict__ scratch_vals, uint32_t* __restrict__ done_cnt) {
@@ -1445,15 +1445,17 @@ __global__ void dflash_logits_topk16_split16(const float* __restrict__ logits, i
 
     uint32_t row = blockIdx.x;
     uint32_t chunk = blockIdx.y;
+    uint32_t num_chunks = gridDim.y;
     uint32_t tid = threadIdx.x;
-    if (row >= kDflashPredRows || chunk >= 16u) {
+    if (row >= kDflashPredRows || chunk >= num_chunks || num_chunks > 128u) {
         return;
     }
 
     const float4* lrow4 = reinterpret_cast<const float4*>(logits + static_cast<uint64_t>(row) * kDflashVocab);
-    constexpr uint32_t kChunk4 = (kDflashVocab / 4u) / 16u; // 3880 exact (30 * 128 + 40)
-    uint32_t c_start = chunk * kChunk4;
-    uint32_t c_end = c_start + kChunk4;
+    constexpr uint32_t kVocab4 = kDflashVocab / 4u; // 62080 (exact multiple of both 16 and 32!)
+    uint32_t chunk4 = kVocab4 / num_chunks;
+    uint32_t c_start = chunk * chunk4;
+    uint32_t c_end = (chunk + 1u == num_chunks) ? kVocab4 : (c_start + chunk4);
 
 #pragma unroll
     for (uint32_t k = 0u; k < kDflashTopK; ++k) {
@@ -1463,14 +1465,18 @@ __global__ void dflash_logits_topk16_split16(const float* __restrict__ logits, i
     float block_thresh = -1e38f;
     float thresh = -1e38f;
 
-    // 30 full waves of 128 float4s (3840 float4s) with tightening after first 4 waves (512 float4s).
+    uint32_t full_end = c_start + ((c_end - c_start) & ~255u);
+    uint32_t p0_end = c_start + 256u;
+    if (p0_end > full_end) {
+        p0_end = full_end;
+    }
     uint32_t base4 = c_start;
     for (uint32_t phase = 0u; phase < 2u; ++phase) {
-        uint32_t p_end = (phase == 0u) ? (c_start + 512u) : (c_start + 3840u);
+        uint32_t p_end = (phase == 0u) ? p0_end : full_end;
         for (; base4 < p_end; base4 += 256u) {
             uint32_t i0 = base4 + tid;
-            float4 a = __ldg(lrow4 + i0);
-            float4 b = __ldg(lrow4 + i0 + 128u);
+            float4 a = __ldcs(lrow4 + i0);
+            float4 b = __ldcs(lrow4 + i0 + 128u);
             float ma = fmaxf(fmaxf(a.x, a.y), fmaxf(a.z, a.w));
             float mb = fmaxf(fmaxf(b.x, b.y), fmaxf(b.z, b.w));
             if (fmaxf(ma, mb) > thresh) {
@@ -1490,17 +1496,15 @@ __global__ void dflash_logits_topk16_split16(const float* __restrict__ logits, i
                 }
             }
         }
-        if (phase == 0u) {
+        if (phase == 0u && p0_end > c_start) {
             float t_phase = merge_topk16_128(tid, s_lval, s_lid, s_wval, s_wid, false, row, nullptr, nullptr);
             block_thresh = fmaxf(block_thresh, t_phase);
             thresh = fmaxf(thresh, block_thresh);
         }
     }
 
-    // 40-float4 tail [c_start + 3840, c_start + 3880).
-    if (c_start + 3840u + tid < c_end) {
-        uint32_t i_tail = c_start + 3840u + tid;
-        float4 v = __ldg(lrow4 + i_tail);
+    for (uint32_t i_tail = full_end + tid; i_tail < c_end; i_tail += 128u) {
+        float4 v = __ldcs(lrow4 + i_tail);
         if (fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w)) > thresh) {
             uint32_t bv = i_tail * 4u;
             topk16_insert(v.x, static_cast<int32_t>(bv + 0u), tid, s_lval, s_lid, block_thresh, thresh);
@@ -1510,13 +1514,13 @@ __global__ void dflash_logits_topk16_split16(const float* __restrict__ logits, i
         }
     }
 
-    // Write this chunk's sorted top-16 into scratch[row * 16 + chunk].
-    merge_topk16_128(tid, s_lval, s_lid, s_wval, s_wid, true, row * 16u + chunk, scratch_ids, scratch_vals);
+    // Write this chunk's sorted top-16 into scratch[row * num_chunks + chunk].
+    merge_topk16_128(tid, s_lval, s_lid, s_wval, s_wid, true, row * num_chunks + chunk, scratch_ids, scratch_vals);
     __threadfence();
     __syncthreads();
     if (tid == 0u) {
         uint32_t old = atomicAdd(&done_cnt[row], 1u);
-        s_is_last = (old == 15u) ? 1u : 0u;
+        s_is_last = (old == num_chunks - 1u) ? 1u : 0u;
     }
     __syncthreads();
     if (s_is_last == 0u) {
@@ -1526,13 +1530,13 @@ __global__ void dflash_logits_topk16_split16(const float* __restrict__ logits, i
         done_cnt[row] = 0u;
     }
 
-    // Last CTA loads the 16 sorted chunk lists into columns 0..15 of s_lval/s_lid and runs exact 16-round merge!
-    if (tid < 16u) {
-        uint64_t base = (static_cast<uint64_t>(row) * 16u + tid) * kDflashTopK;
+    // Last CTA loads all `num_chunks` sorted chunk lists via L2-coherent `__ldcg` and runs exact 16-round merge!
+    if (tid < num_chunks) {
+        uint64_t base = (static_cast<uint64_t>(row) * num_chunks + tid) * kDflashTopK;
 #pragma unroll
         for (uint32_t k = 0u; k < kDflashTopK; ++k) {
-            s_lval[k][tid] = scratch_vals[base + k];
-            s_lid[k][tid] = static_cast<int32_t>(scratch_ids[base + k]);
+            s_lval[k][tid] = __ldcg(scratch_vals + base + k);
+            s_lid[k][tid] = static_cast<int32_t>(__ldcg(scratch_ids + base + k));
         }
     } else {
         s_lval[0][tid] = -1e38f;

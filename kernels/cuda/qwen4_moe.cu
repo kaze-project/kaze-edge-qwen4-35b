@@ -2285,6 +2285,8 @@ static_assert(sizeof(MoeCombineHcArgs) == 80u, "MoeCombineHcArgs size mismatch")
 __global__ void moe_combine_shared_hc(MoeCombineHcArgs a) {
     __shared__ float s_red[8];
     uint32_t t = blockIdx.x;
+    uint32_t chunk = blockIdx.y;
+    uint32_t num_chunks = gridDim.y;
     uint32_t tid = threadIdx.x;
     if (t >= a.gpu_plan->tokens) {
         return;
@@ -2308,6 +2310,51 @@ __global__ void moe_combine_shared_hc(MoeCombineHcArgs a) {
         if (gpu_mask[k] != 0u) {
             gmask |= (1u << k);
         }
+    }
+
+    if (num_chunks > 1u) {
+        // Multi-CTA path (e.g., grid = (tokens, 4, 1)): 512 dims/CTA -> 2 dims/thread (coalesced float2 / bf16x2).
+        uint32_t dims_per_chunk = QWEN4_HIDDEN_SIZE / num_chunks;
+        uint32_t d2_base = (chunk * dims_per_chunk) >> 1u;
+        uint32_t d2_cnt = dims_per_chunk >> 1u;
+        for (uint32_t off = tid; off < d2_cnt; off += 256u) {
+            uint32_t d2 = d2_base + off;
+            float2 acc = make_float2(0.0f, 0.0f);
+#pragma unroll
+            for (uint32_t k = 0u; k < QWEN4_TOP_K; ++k) {
+                if ((gmask & (1u << k)) != 0u) {
+                    const float2* g_ptr = reinterpret_cast<const float2*>(
+                        a.gpu_slot_out + (static_cast<uint64_t>(t) * QWEN4_TOP_K + k) * QWEN4_HIDDEN_SIZE);
+                    float2 v = g_ptr[d2];
+                    acc.x += v.x;
+                    acc.y += v.y;
+                }
+            }
+            if (has_cpu != 0u) {
+                const float2* c_ptr =
+                    reinterpret_cast<const float2*>(a.mb_io_y + static_cast<uint64_t>(t) * QWEN4_HIDDEN_SIZE);
+                float2 c = c_ptr[d2];
+                acc.x += c.x;
+                acc.y += c.y;
+            }
+            const uint32_t* sh_u32 =
+                reinterpret_cast<const uint32_t*>(a.shared_out + static_cast<uint64_t>(t) * QWEN4_HIDDEN_SIZE);
+            uint32_t shv = sh_u32[d2];
+            acc.x = fmaf(sg, __uint_as_float(shv << 16u), acc.x);
+            acc.y = fmaf(sg, __uint_as_float(shv & 0xFFFF0000u), acc.y);
+            float2 bf = __bfloat1622float2(__floats2bfloat162_rn(acc.x, acc.y));
+            uint32_t* hs2 = reinterpret_cast<uint32_t*>(a.h_streams + static_cast<uint64_t>(t) * QWEN4_HC_HIDDEN);
+            constexpr uint32_t kStreamD2 = QWEN4_HIDDEN_SIZE / 2u;
+#pragma unroll
+            for (uint32_t s = 0u; s < QWEN4_HC_COUNT; ++s) {
+                float w = a.inj_w[static_cast<uint64_t>(t) * QWEN4_HC_COUNT + s];
+                uint32_t h2 = hs2[s * kStreamD2 + d2];
+                float2 hf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&h2));
+                __nv_bfloat162 o2 = __floats2bfloat162_rn(hf.x + w * bf.x, hf.y + w * bf.y);
+                hs2[s * kStreamD2 + d2] = *reinterpret_cast<const uint32_t*>(&o2);
+            }
+        }
+        return;
     }
 
     float4 a0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);

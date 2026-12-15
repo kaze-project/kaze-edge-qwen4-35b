@@ -1426,6 +1426,7 @@ def build_step_calls(
             fused_decode=not is_prefill,
             use_q8_hc=use_q8_hc,
         )
+        hc_mix_idx = len(calls) - 1
 
         if not is_prefill:
             calls.append(
@@ -1539,14 +1540,15 @@ def build_step_calls(
                 }
             )
 
-        # Shared expert on Lane 1 runs in parallel with CPU worker + PCIe expert fetch!
+        # Shared expert on Lane 1 runs in parallel with router + plan + CPU worker + PCIe expert fetch!
+        sh_after_idx = hc_mix_idx if not is_prefill else plan_idx
         if not is_prefill and fp8_shared and use_q8:
             calls.append(
                 {
                     "label": f"l{layer}.moe.shared_gate_up_silu",
                     "op": "gemm_q8_m8_sh_gate_up_silu",
                     "lane": 1,
-                    "after": [plan_idx],
+                    "after": [sh_after_idx],
                     "args": [
                         {"buf": "x_mixed"},
                         {"buf": f"w.l{layer}.moe.sh_gate_up"},
@@ -1569,7 +1571,7 @@ def build_step_calls(
                 "HIDDEN",
                 fp8_shared,
                 lane=1,
-                after=[plan_idx],
+                after=[sh_after_idx],
             )
             calls.append(
                 {
@@ -1960,15 +1962,33 @@ def build_spec_decode_calls(
                 ],
             }
         )
-        add_df_gemm(f"df.l{dl}.mlp_gate_up", "df_h", f"w.df.l{dl}.mlp_gate_up", "df_mlp_gate_up", t8, "DFLASH_MLP_GATE_UP", "HIDDEN")
-        calls.append(
-            {
-                "label": f"df.l{dl}.mlp_silu",
-                "op": "dflash_silu_mul_mlp",
-                "lane": 0,
-                "args": [{"buf": "df_mlp_gate_up"}, {"buf": "df_mlp_inter"}],
-            }
-        )
+        if use_dflash_fp8:
+            calls.append(
+                {
+                    "label": f"df.l{dl}.mlp_gate_up_silu",
+                    "op": "gemm_fp8_m8_df_gate_up_silu",
+                    "lane": 0,
+                    "args": [
+                        {"buf": "df_h"},
+                        {"buf": f"w.df.l{dl}.mlp_gate_up"},
+                        {"buf": f"w.df.l{dl}.mlp_gate_up.scale"},
+                        {"buf": "df_mlp_inter"},
+                        t8,
+                        {"constant": "DFLASH_MLP_INTER"},
+                        {"constant": "HIDDEN"},
+                    ],
+                }
+            )
+        else:
+            add_df_gemm(f"df.l{dl}.mlp_gate_up", "df_h", f"w.df.l{dl}.mlp_gate_up", "df_mlp_gate_up", t8, "DFLASH_MLP_GATE_UP", "HIDDEN")
+            calls.append(
+                {
+                    "label": f"df.l{dl}.mlp_silu",
+                    "op": "dflash_silu_mul_mlp",
+                    "lane": 0,
+                    "args": [{"buf": "df_mlp_gate_up"}, {"buf": "df_mlp_inter"}],
+                }
+            )
         add_df_gemm(f"df.l{dl}.mlp_down", "df_mlp_inter", f"w.df.l{dl}.mlp_down", "df_mlp_out", t8, "HIDDEN", "DFLASH_MLP_INTER")
         calls.append(
             {
@@ -2928,7 +2948,6 @@ def generate_qwen4_manifest(
             ("df_k_rot", "bf16", ["DFLASH_BLOCK", "DFLASH_KV_OUT"]),
             ("df_attn_out", "bf16", ["DFLASH_BLOCK", "HIDDEN"]),
             ("df_o_out", "bf16", ["DFLASH_BLOCK", "HIDDEN"]),
-            ("df_mlp_gate_up", "bf16", ["DFLASH_BLOCK", "DFLASH_MLP_GATE_UP"]),
             ("df_mlp_inter", "bf16", ["DFLASH_BLOCK", "DFLASH_MLP_INTER"]),
             ("df_mlp_out", "bf16", ["DFLASH_BLOCK", "HIDDEN"]),
             ("df_pred_h", "bf16", ["DFLASH_PRED_ROWS", "HIDDEN"]),
@@ -2946,6 +2965,8 @@ def generate_qwen4_manifest(
             ("spec_qsa_idx_qk", "bf16", ["NUM_QSA_LAYERS", "DFLASH_BLOCK", "QSA_IDX_OUT"]),
         ):
             mb.add_buffer(bname, {"arena": "vram", "dtype": dtype, "shape": shape, "kind": "workspace", "align": 64})
+        if not use_dflash_fp8:
+            mb.add_buffer("df_mlp_gate_up", {"arena": "vram", "dtype": "bf16", "shape": ["DFLASH_BLOCK", "DFLASH_MLP_GATE_UP"], "kind": "workspace", "align": 64})
 
     # ---- Unpinned CPU-only MoE Scratch Buffers (`pin_strategy: "none"`, zero RSS when 100% VRAM-resident) ----
     mb.add_buffer(
@@ -3461,7 +3482,7 @@ def generate_qwen4_manifest(
                             {
                                 "module": "qwen4_core",
                                 "entry": entry,
-                                "grid": [{"ceil_div": [n_const, 8]}, 1, 1],
+                                "grid": [{"ceil_div": [n_const, 16]}, 1, 1],
                                 "block": [256, 1, 1],
                             }
                         ]
@@ -3543,11 +3564,34 @@ def generate_qwen4_manifest(
                     "DFLASH_CTX_KV_OUT",
                     "DFLASH_CONV_OUT",
                     "DFLASH_QKV_OUT",
-                    "DFLASH_MLP_GATE_UP",
                     "DFLASH_SEL_RANK",
                 ]
             )
             fp8_pf_consts.extend(["HIDDEN", "DFLASH_CTX_KV_OUT"])
+            mb.add_op(
+                "gemm_fp8_m8_df_gate_up_silu",
+                {
+                    "params": [
+                        "in buffer<bf16>@vram",
+                        "in buffer<fp8e4m3>@vram",
+                        "in buffer<f32>@vram",
+                        "out buffer<bf16>@vram",
+                        "u32",
+                        "u32",
+                        "u32",
+                    ],
+                    "impl": {
+                        "launches": [
+                            {
+                                "module": "qwen4_core",
+                                "entry": "gemm_bf16_fp8_m8_silu_mul",
+                                "grid": [{"ceil_div": ["DFLASH_MLP_INTER", 8]}, 1, 1],
+                                "block": [256, 1, 1],
+                            }
+                        ]
+                    },
+                },
+            )
         if use_target_fp8 and fp8_shared:
             fp8_m8_consts.extend(["MOE_SH_GATE_UP", "HIDDEN"])
             fp8_pf_consts.extend(["MOE_SH_GATE_UP", "HIDDEN"])
@@ -3733,7 +3777,7 @@ def generate_qwen4_manifest(
                             {
                                 "module": "qwen4_core",
                                 "entry": "gemm_bf16_q8b128_m8_silu_mul",
-                                "grid": [{"ceil_div": ["MOE_INTER", 16]}, 1, 1],
+                                "grid": [{"ceil_div": ["MOE_INTER", 8]}, 1, 1],
                                 "block": [256, 1, 1],
                             }
                         ]
@@ -3856,8 +3900,8 @@ def generate_qwen4_manifest(
                             {
                                 "module": "qwen4_core",
                                 "entry": "hc_up_mix_q8b128",
-                                "grid": [256, 1, 1],
-                                "block": [512, 1, 1],
+                                "grid": [128, 1, 1],
+                                "block": [256, 1, 1],
                             }
                         ]
                     },
@@ -5725,7 +5769,7 @@ def generate_qwen4_manifest(
                         "module": "qwen4_moe",
                         "entry": "moe_combine_shared_hc",
                         "params": ["bytes<80>"],
-                        "grid": ["tokens", 1, 1],
+                        "grid": ["tokens", 4, 1],
                         "block": [256, 1, 1],
                         "args": [
                             {
@@ -5884,29 +5928,30 @@ def generate_qwen4_manifest(
                 },
             },
         )
-        mb.add_op(
-            "dflash_silu_mul_mlp",
-            {
-                "params": ["in buffer<bf16>@vram", "out buffer<bf16>@vram"],
-                "impl": {
-                    "launches": [
-                        {
-                            "module": "qwen4_core",
-                            "entry": "silu_mul_bf16_interleaved",
-                            "params": ["in buffer<bf16>@vram", "out buffer<bf16>@vram", "u32", "u32"],
-                            "grid": [(DFLASH_BLOCK * DFLASH_MLP_INTER + 1023) // 1024, 1, 1],
-                            "block": [256, 1, 1],
-                            "args": [
-                                {"param": 0},
-                                {"param": 1},
-                                {"u32": DFLASH_BLOCK},
-                                {"constant": "DFLASH_MLP_INTER"},
-                            ],
-                        }
-                    ]
+        if not use_dflash_fp8:
+            mb.add_op(
+                "dflash_silu_mul_mlp",
+                {
+                    "params": ["in buffer<bf16>@vram", "out buffer<bf16>@vram"],
+                    "impl": {
+                        "launches": [
+                            {
+                                "module": "qwen4_core",
+                                "entry": "silu_mul_bf16_interleaved",
+                                "params": ["in buffer<bf16>@vram", "out buffer<bf16>@vram", "u32", "u32"],
+                                "grid": [(DFLASH_BLOCK * DFLASH_MLP_INTER + 1023) // 1024, 1, 1],
+                                "block": [256, 1, 1],
+                                "args": [
+                                    {"param": 0},
+                                    {"param": 1},
+                                    {"u32": DFLASH_BLOCK},
+                                    {"constant": "DFLASH_MLP_INTER"},
+                                ],
+                            }
+                        ]
+                    },
                 },
-            },
-        )
+            )
         mb.add_op(
             "dflash_block_qk_norm_rope",
             {
@@ -6147,13 +6192,13 @@ def generate_qwen4_manifest(
                     "scratch_ids": {
                         "arena": "vram",
                         "dtype": "i64",
-                        "shape": [DFLASH_PRED_ROWS, 16, DFLASH_TOP_K],
+                        "shape": [DFLASH_PRED_ROWS, 32, DFLASH_TOP_K],
                         "align": 64,
                     },
                     "scratch_vals": {
                         "arena": "vram",
                         "dtype": "f32",
-                        "shape": [DFLASH_PRED_ROWS, 16, DFLASH_TOP_K],
+                        "shape": [DFLASH_PRED_ROWS, 32, DFLASH_TOP_K],
                         "align": 64,
                     },
                 },
@@ -6170,7 +6215,7 @@ def generate_qwen4_manifest(
                                 "inout buffer<f32>@vram",
                                 "inout buffer<u32>@vram",
                             ],
-                            "grid": [DFLASH_PRED_ROWS, 16, 1],
+                            "grid": [DFLASH_PRED_ROWS, 32, 1],
                             "block": [128, 1, 1],
                             "args": [
                                 {"param": 0},
