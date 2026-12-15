@@ -398,6 +398,7 @@ def add_hc_calls(
     gemm_op: str = "gemm_bf16_tn",
     after_prev: list[int] | None = None,
     fused_decode: bool = False,
+    use_q8_hc: bool = False,
 ) -> None:
     c0: dict[str, Any] = {
         "label": f"{prefix}.hc_norm",
@@ -415,6 +416,59 @@ def add_hc_calls(
     calls.append(c0)
 
     if fused_decode:
+        if use_q8_hc:
+            if has_inject:
+                calls.append(
+                    {
+                        "label": f"{prefix}.hc_down_silu_inj",
+                        "op": "hc_down_silu_inj_q8b128",
+                        "lane": 0,
+                        "args": [
+                            {"buf": "h_normed"},
+                            {"buf": f"{w_prefix}.down"},
+                            {"buf": f"{w_prefix}.down.scale"},
+                            {"buf": f"{w_prefix}.inject"},
+                            {"buf": "hc_low"},
+                            {"buf": "inj_w"},
+                            {"buf": "hc_splitk_part"},
+                            {"buf": "gemm_sync_cnt"},
+                            tok_arg,
+                        ],
+                    }
+                )
+            else:
+                calls.append(
+                    {
+                        "label": f"{prefix}.hc_down_silu",
+                        "op": "hc_down_silu_only_q8b128",
+                        "lane": 0,
+                        "args": [
+                            {"buf": "h_normed"},
+                            {"buf": f"{w_prefix}.down"},
+                            {"buf": f"{w_prefix}.down.scale"},
+                            {"buf": "hc_low"},
+                            {"buf": "hc_splitk_part"},
+                            {"buf": "gemm_sync_cnt"},
+                            tok_arg,
+                        ],
+                    }
+                )
+            calls.append(
+                {
+                    "label": f"{prefix}.hc_up_mix",
+                    "op": "hc_up_mix_q8b128",
+                    "lane": 0,
+                    "args": [
+                        {"buf": "hc_low"},
+                        {"buf": f"{w_prefix}.up"},
+                        {"buf": f"{w_prefix}.up.scale"},
+                        {"buf": "h_normed"},
+                        {"buf": "x_mixed"},
+                        tok_arg,
+                    ],
+                }
+            )
+            return
         if has_inject:
             calls.append(
                 {
@@ -465,21 +519,41 @@ def add_hc_calls(
         )
         return
 
-    calls.append(
-        {
-            "label": f"{prefix}.hc_down",
-            "op": gemm_op,
-            "lane": 0,
-            "args": [
-                {"buf": "h_normed"},
-                {"buf": f"{w_prefix}.down"},
-                {"buf": "hc_low"},
-                tok_arg,
-                {"constant": "HC_LOWRANK"},
-                {"constant": "HC_HIDDEN"},
-            ],
-        }
-    )
+    if use_q8_hc:
+        calls.append(
+            {
+                "label": f"{prefix}.hc_down",
+                "op": "gemm_q8_pf_HC_LOWRANK",
+                "lane": 0,
+                "args": [
+                    {"buf": "h_normed"},
+                    {"buf": f"{w_prefix}.down"},
+                    {"buf": f"{w_prefix}.down.scale"},
+                    {"buf": "hc_low"},
+                    {"buf": "act_q8"},
+                    {"buf": "act_q8_scale"},
+                    tok_arg,
+                    {"constant": "HC_LOWRANK"},
+                    {"constant": "HC_HIDDEN"},
+                ],
+            }
+        )
+    else:
+        calls.append(
+            {
+                "label": f"{prefix}.hc_down",
+                "op": gemm_op,
+                "lane": 0,
+                "args": [
+                    {"buf": "h_normed"},
+                    {"buf": f"{w_prefix}.down"},
+                    {"buf": "hc_low"},
+                    tok_arg,
+                    {"constant": "HC_LOWRANK"},
+                    {"constant": "HC_HIDDEN"},
+                ],
+            }
+        )
     calls.append(
         {
             "label": f"{prefix}.hc_silu",
@@ -488,21 +562,41 @@ def add_hc_calls(
             "args": [{"buf": "hc_low"}, tok_arg],
         }
     )
-    calls.append(
-        {
-            "label": f"{prefix}.hc_up",
-            "op": gemm_op,
-            "lane": 0,
-            "args": [
-                {"buf": "hc_low"},
-                {"buf": f"{w_prefix}.up"},
-                {"buf": "hc_up"},
-                tok_arg,
-                {"constant": "HC_HIDDEN"},
-                {"constant": "HC_LOWRANK"},
-            ],
-        }
-    )
+    if use_q8_hc:
+        calls.append(
+            {
+                "label": f"{prefix}.hc_up",
+                "op": "gemm_q8_pf_HC_HIDDEN",
+                "lane": 0,
+                "args": [
+                    {"buf": "hc_low"},
+                    {"buf": f"{w_prefix}.up"},
+                    {"buf": f"{w_prefix}.up.scale"},
+                    {"buf": "hc_up"},
+                    {"buf": "act_q8"},
+                    {"buf": "act_q8_scale"},
+                    tok_arg,
+                    {"constant": "HC_HIDDEN"},
+                    {"constant": "HC_LOWRANK"},
+                ],
+            }
+        )
+    else:
+        calls.append(
+            {
+                "label": f"{prefix}.hc_up",
+                "op": gemm_op,
+                "lane": 0,
+                "args": [
+                    {"buf": "hc_low"},
+                    {"buf": f"{w_prefix}.up"},
+                    {"buf": "hc_up"},
+                    tok_arg,
+                    {"constant": "HC_HIDDEN"},
+                    {"constant": "HC_LOWRANK"},
+                ],
+            }
+        )
     if has_inject:
         calls.append(
             {
@@ -695,19 +789,20 @@ def parse_target_fp8_groups(raw: str | None) -> frozenset[str]:
     text = str(raw).strip().lower()
     if not text or text == "none":
         return frozenset()
-    valid = {"shared", "gdn", "qsa", "lm_head"}
+    base_all = {"shared", "gdn", "qsa", "lm_head", "hc"}
+    valid = base_all
     out: set[str] = set()
     for part in text.split(","):
         tok = part.strip()
         if not tok or tok == "none":
             continue
         if tok == "all":
-            out.update(valid)
+            out.update(base_all)
         elif tok in valid:
             out.add(tok)
         else:
             raise SystemExit(
-                f"Unsupported target_fp8 group `{tok}` (expected none|all or comma-separated subset of shared,gdn,qsa,lm_head)."
+                f"Unsupported target_fp8 group `{tok}` (expected none|all or comma-separated subset of shared,gdn,qsa,lm_head,hc)."
             )
     return frozenset(out)
 
@@ -738,6 +833,7 @@ def build_step_calls(
     fp8_qsa = "qsa" in target_fp8_groups
     fp8_lm_head = "lm_head" in target_fp8_groups
     use_q8 = target_w8_dtype == "q8b128"
+    use_q8_hc = ("hc" in target_fp8_groups) and use_q8
 
     def add_dense_gemm(
         label: str,
@@ -972,6 +1068,7 @@ def build_step_calls(
             tok_arg,
             gemm_op=gemm_op,
             fused_decode=not is_prefill,
+            use_q8_hc=use_q8_hc,
         )
         if capture_dflash_taps and layer in tap_map:
             calls.append(
@@ -1326,6 +1423,7 @@ def build_step_calls(
             tok_arg,
             gemm_op=gemm_op,
             fused_decode=not is_prefill,
+            use_q8_hc=use_q8_hc,
         )
 
         if not is_prefill:
@@ -1612,7 +1710,16 @@ def build_step_calls(
         )
 
     # ---- Final HyperConnection Mixer -> Last Row -> LM Head ----
-    add_hc_calls(calls, "final", "w.final_hc", False, tok_arg, gemm_op=gemm_op, fused_decode=not is_prefill)
+    add_hc_calls(
+        calls,
+        "final",
+        "w.final_hc",
+        False,
+        tok_arg,
+        gemm_op=gemm_op,
+        fused_decode=not is_prefill,
+        use_q8_hc=use_q8_hc,
+    )
     if capture_dflash_taps and not stage_for_spec_commit:
         add_dflash_ctx_materialize_calls(
             calls, "dflash_ctx", tok_arg, dynamic_limit=False, gemm_op=gemm_op, use_dflash_fp8=use_dflash_fp8
@@ -2210,6 +2317,7 @@ def generate_qwen4_manifest(
     fp8_qsa = "qsa" in target_fp8_groups
     fp8_lm_head = "lm_head" in target_fp8_groups
     use_target_q8 = bool(target_fp8_groups) and (target_w8_dtype == "q8b128")
+    use_q8_hc = ("hc" in target_fp8_groups) and use_target_q8
     use_target_fp8 = bool(target_fp8_groups) and (target_w8_dtype == "fp8_e4m3")
 
     max_seqs = int(max_seqs_override or profile_cfg.get("max_seqs", 4))
@@ -2728,13 +2836,13 @@ def generate_qwen4_manifest(
                 "align": 64,
             },
         )
-    if has_q8_weights and (fp8_shared or fp8_gdn or fp8_qsa):
+    if has_q8_weights and (fp8_shared or fp8_gdn or fp8_qsa or use_q8_hc):
         mb.add_buffer(
             "act_q8",
             {
                 "arena": "vram",
                 "dtype": "i8",
-                "shape": ["MAX_TOKENS", "GDN_V_DIM"],
+                "shape": ["MAX_TOKENS", "HC_HIDDEN" if use_q8_hc else "GDN_V_DIM"],
                 "kind": "workspace",
                 "align": 64,
             },
@@ -2744,7 +2852,7 @@ def generate_qwen4_manifest(
             {
                 "arena": "vram",
                 "dtype": "f32",
-                "shape": ["MAX_TOKENS", 32],
+                "shape": ["MAX_TOKENS", 64 if use_q8_hc else 32],
                 "kind": "workspace",
                 "align": 64,
             },
@@ -2973,8 +3081,12 @@ def generate_qwen4_manifest(
     else:
         add_w("w.lm_head", "vram", "bf16", ["VOCAB", "HIDDEN"], "lm_head.weight")
     add_w("w.final_hc.hc_norm", "vram", "bf16", ["HC_HIDDEN"], "model.language_model.hyper_connection_mixer.hc_norm.weight")
-    add_w("w.final_hc.down", "vram", "bf16", ["HC_LOWRANK", "HC_HIDDEN"], "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight")
-    add_w("w.final_hc.up", "vram", "bf16", ["HC_HIDDEN", "HC_LOWRANK"], "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight")
+    if use_q8_hc:
+        add_q8b128_derived_w("w.final_hc.down", ["HC_LOWRANK", "HC_HIDDEN"], "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight")
+        add_q8b128_derived_w("w.final_hc.up", ["HC_HIDDEN", "HC_LOWRANK"], "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight")
+    else:
+        add_w("w.final_hc.down", "vram", "bf16", ["HC_LOWRANK", "HC_HIDDEN"], "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight")
+        add_w("w.final_hc.up", "vram", "bf16", ["HC_HIDDEN", "HC_LOWRANK"], "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight")
 
     if has_ple:
         ple_p = "model.language_model.layers.1.ple"
@@ -3037,8 +3149,12 @@ def generate_qwen4_manifest(
 
         for hc_tag, hc_sub in (("attn_hc", "attn_hyper_connection"), ("mlp_hc", "mlp_hyper_connection")):
             add_w(f"w.l{l}.{hc_tag}.hc_norm", "vram", "bf16", ["HC_HIDDEN"], f"{lp}.{hc_sub}.hc_norm.weight")
-            add_w(f"w.l{l}.{hc_tag}.down", "vram", "bf16", ["HC_LOWRANK", "HC_HIDDEN"], f"{lp}.{hc_sub}.input_mix_weight_down.weight")
-            add_w(f"w.l{l}.{hc_tag}.up", "vram", "bf16", ["HC_HIDDEN", "HC_LOWRANK"], f"{lp}.{hc_sub}.input_mix_weight_up.weight")
+            if use_q8_hc:
+                add_q8b128_derived_w(f"w.l{l}.{hc_tag}.down", ["HC_LOWRANK", "HC_HIDDEN"], f"{lp}.{hc_sub}.input_mix_weight_down.weight")
+                add_q8b128_derived_w(f"w.l{l}.{hc_tag}.up", ["HC_HIDDEN", "HC_LOWRANK"], f"{lp}.{hc_sub}.input_mix_weight_up.weight")
+            else:
+                add_w(f"w.l{l}.{hc_tag}.down", "vram", "bf16", ["HC_LOWRANK", "HC_HIDDEN"], f"{lp}.{hc_sub}.input_mix_weight_down.weight")
+                add_w(f"w.l{l}.{hc_tag}.up", "vram", "bf16", ["HC_HIDDEN", "HC_LOWRANK"], f"{lp}.{hc_sub}.input_mix_weight_up.weight")
             add_w(f"w.l{l}.{hc_tag}.inject", "vram", "bf16", ["HC_COUNT", "HC_HIDDEN"], f"{lp}.{hc_sub}.block_inject_weight.weight")
 
         if l % 4 != 3:
@@ -3517,7 +3633,7 @@ def generate_qwen4_manifest(
             )
 
         def add_q8_prefill_op(n_const: str) -> None:
-            use_128 = n_const in {"GDN_IN_ALL", "QSA_QKV_IDX", "HIDDEN"}
+            use_128 = n_const in {"GDN_IN_ALL", "QSA_QKV_IDX", "HIDDEN", "HC_HIDDEN"}
             entry = "gemm_q8b128_prefill_mma_128x128" if use_128 else "gemm_q8b128_prefill_mma"
             tile = 128 if use_128 else 64
             blk = 256 if use_128 else 128
@@ -3620,6 +3736,121 @@ def generate_qwen4_manifest(
             q8_pf_consts.extend(["QSA_QKV_IDX", "HIDDEN"])
         if fp8_lm_head:
             q8_m8_f32_consts.append("VOCAB")
+        if use_q8_hc:
+            q8_pf_consts.extend(["HC_LOWRANK", "HC_HIDDEN"])
+            mb.add_op(
+                "hc_down_silu_inj_q8b128",
+                {
+                    "params": [
+                        "in buffer<bf16>@vram",
+                        "in buffer<i8>@vram",
+                        "in buffer<f32>@vram",
+                        "in buffer<bf16>@vram",
+                        "out buffer<bf16>@vram",
+                        "out buffer<f32>@vram",
+                        "inout buffer<f32>@vram",
+                        "inout buffer<u32>@vram",
+                        "u32",
+                    ],
+                    "impl": {
+                        "launches": [
+                            {
+                                "module": "qwen4_core",
+                                "entry": "hc_down_silu_inj_q8b128",
+                                "params": ["bytes<72>"],
+                                "grid": [17, 16, 1],
+                                "block": [256, 1, 1],
+                                "args": [
+                                    {
+                                        "pack": {
+                                            "size": 72,
+                                            "fields": [
+                                                {"at": 0, "param": 0},
+                                                {"at": 8, "param": 1},
+                                                {"at": 16, "param": 2},
+                                                {"at": 24, "param": 3},
+                                                {"at": 32, "param": 4},
+                                                {"at": 40, "param": 5},
+                                                {"at": 48, "param": 6},
+                                                {"at": 56, "param": 7},
+                                                {"at": 64, "param": 8},
+                                                {"at": 68, "u32": 1},
+                                            ],
+                                        }
+                                    }
+                                ],
+                            }
+                        ]
+                    },
+                },
+            )
+            mb.add_op(
+                "hc_down_silu_only_q8b128",
+                {
+                    "params": [
+                        "in buffer<bf16>@vram",
+                        "in buffer<i8>@vram",
+                        "in buffer<f32>@vram",
+                        "out buffer<bf16>@vram",
+                        "inout buffer<f32>@vram",
+                        "inout buffer<u32>@vram",
+                        "u32",
+                    ],
+                    "impl": {
+                        "launches": [
+                            {
+                                "module": "qwen4_core",
+                                "entry": "hc_down_silu_inj_q8b128",
+                                "params": ["bytes<72>"],
+                                "grid": [16, 16, 1],
+                                "block": [256, 1, 1],
+                                "args": [
+                                    {
+                                        "pack": {
+                                            "size": 72,
+                                            "fields": [
+                                                {"at": 0, "param": 0},
+                                                {"at": 8, "param": 1},
+                                                {"at": 16, "param": 2},
+                                                {"at": 24, "u64": 0},
+                                                {"at": 32, "param": 3},
+                                                {"at": 40, "u64": 0},
+                                                {"at": 48, "param": 4},
+                                                {"at": 56, "param": 5},
+                                                {"at": 64, "param": 6},
+                                                {"at": 68, "u32": 0},
+                                            ],
+                                        }
+                                    }
+                                ],
+                            }
+                        ]
+                    },
+                },
+            )
+            mb.add_op(
+                "hc_up_mix_q8b128",
+                {
+                    "params": [
+                        "in buffer<bf16>@vram",
+                        "in buffer<i8>@vram",
+                        "in buffer<f32>@vram",
+                        "in buffer<bf16>@vram",
+                        "out buffer<bf16>@vram",
+                        "u32",
+                    ],
+                    "impl": {
+                        "launches": [
+                            {
+                                "module": "qwen4_core",
+                                "entry": "hc_up_mix_q8b128",
+                                "grid": [256, 1, 1],
+                                "block": [512, 1, 1],
+                            }
+                        ]
+                    },
+                },
+            )
 
         for nc in dict.fromkeys(q8_m8_consts):
             add_q8_m8_op(nc, f32_out=False)
@@ -3701,114 +3932,115 @@ def generate_qwen4_manifest(
             },
         },
     )
-    mb.add_op(
-        "hc_down_silu_inj_mma",
-        {
-            "params": [
-                "in buffer<bf16>@vram",
-                "in buffer<bf16>@vram",
-                "in buffer<bf16>@vram",
-                "out buffer<bf16>@vram",
-                "out buffer<f32>@vram",
-                "inout buffer<f32>@vram",
-                "inout buffer<u32>@vram",
-                "u32",
-            ],
-            "impl": {
-                "launches": [
-                    {
-                        "module": "qwen4_core",
-                        "entry": "hc_down_silu_inj_mma_sk8",
-                        "params": ["bytes<64>"],
-                        "grid": [17, 16, 1],
-                        "block": [512, 1, 1],
-                        "args": [
-                            {
-                                "pack": {
-                                    "size": 64,
-                                    "fields": [
-                                        {"at": 0, "param": 0},
-                                        {"at": 8, "param": 1},
-                                        {"at": 16, "param": 2},
-                                        {"at": 24, "param": 3},
-                                        {"at": 32, "param": 4},
-                                        {"at": 40, "param": 5},
-                                        {"at": 48, "param": 6},
-                                        {"at": 56, "param": 7},
-                                        {"at": 60, "u32": 1},
-                                    ],
+    if not use_q8_hc:
+        mb.add_op(
+            "hc_down_silu_inj_mma",
+            {
+                "params": [
+                    "in buffer<bf16>@vram",
+                    "in buffer<bf16>@vram",
+                    "in buffer<bf16>@vram",
+                    "out buffer<bf16>@vram",
+                    "out buffer<f32>@vram",
+                    "inout buffer<f32>@vram",
+                    "inout buffer<u32>@vram",
+                    "u32",
+                ],
+                "impl": {
+                    "launches": [
+                        {
+                            "module": "qwen4_core",
+                            "entry": "hc_down_silu_inj_mma_sk8",
+                            "params": ["bytes<64>"],
+                            "grid": [17, 16, 1],
+                            "block": [512, 1, 1],
+                            "args": [
+                                {
+                                    "pack": {
+                                        "size": 64,
+                                        "fields": [
+                                            {"at": 0, "param": 0},
+                                            {"at": 8, "param": 1},
+                                            {"at": 16, "param": 2},
+                                            {"at": 24, "param": 3},
+                                            {"at": 32, "param": 4},
+                                            {"at": 40, "param": 5},
+                                            {"at": 48, "param": 6},
+                                            {"at": 56, "param": 7},
+                                            {"at": 60, "u32": 1},
+                                        ],
+                                    }
                                 }
-                            }
-                        ],
-                    }
-                ]
+                            ],
+                        }
+                    ]
+                },
             },
-        },
-    )
-    mb.add_op(
-        "hc_down_silu_only_mma",
-        {
-            "params": [
-                "in buffer<bf16>@vram",
-                "in buffer<bf16>@vram",
-                "out buffer<bf16>@vram",
-                "inout buffer<f32>@vram",
-                "inout buffer<u32>@vram",
-                "u32",
-            ],
-            "impl": {
-                "launches": [
-                    {
-                        "module": "qwen4_core",
-                        "entry": "hc_down_silu_inj_mma_sk8",
-                        "params": ["bytes<64>"],
-                        "grid": [16, 16, 1],
-                        "block": [512, 1, 1],
-                        "args": [
-                            {
-                                "pack": {
-                                    "size": 64,
-                                    "fields": [
-                                        {"at": 0, "param": 0},
-                                        {"at": 8, "param": 1},
-                                        {"at": 16, "u64": 0},
-                                        {"at": 24, "param": 2},
-                                        {"at": 32, "u64": 0},
-                                        {"at": 40, "param": 3},
-                                        {"at": 48, "param": 4},
-                                        {"at": 56, "param": 5},
-                                        {"at": 60, "u32": 0},
-                                    ],
+        )
+        mb.add_op(
+            "hc_down_silu_only_mma",
+            {
+                "params": [
+                    "in buffer<bf16>@vram",
+                    "in buffer<bf16>@vram",
+                    "out buffer<bf16>@vram",
+                    "inout buffer<f32>@vram",
+                    "inout buffer<u32>@vram",
+                    "u32",
+                ],
+                "impl": {
+                    "launches": [
+                        {
+                            "module": "qwen4_core",
+                            "entry": "hc_down_silu_inj_mma_sk8",
+                            "params": ["bytes<64>"],
+                            "grid": [16, 16, 1],
+                            "block": [512, 1, 1],
+                            "args": [
+                                {
+                                    "pack": {
+                                        "size": 64,
+                                        "fields": [
+                                            {"at": 0, "param": 0},
+                                            {"at": 8, "param": 1},
+                                            {"at": 16, "u64": 0},
+                                            {"at": 24, "param": 2},
+                                            {"at": 32, "u64": 0},
+                                            {"at": 40, "param": 3},
+                                            {"at": 48, "param": 4},
+                                            {"at": 56, "param": 5},
+                                            {"at": 60, "u32": 0},
+                                        ],
+                                    }
                                 }
-                            }
-                        ],
-                    }
-                ]
+                            ],
+                        }
+                    ]
+                },
             },
-        },
-    )
-    mb.add_op(
-        "hc_up_mix_mma",
-        {
-            "params": [
-                "in buffer<bf16>@vram",
-                "in buffer<bf16>@vram",
-                "in buffer<bf16>@vram",
-                "out buffer<bf16>@vram",
-                "u32",
-            ],
-            "impl": {
-                "launches": [
-                    {
-                        "module": "qwen4_core",
-                        "entry": "hc_up_mix_mma_g256",
-                        "grid": [256, 1, 1],
-                        "block": [512, 1, 1],
-                    }
-                ]
+        )
+        mb.add_op(
+            "hc_up_mix_mma",
+            {
+                "params": [
+                    "in buffer<bf16>@vram",
+                    "in buffer<bf16>@vram",
+                    "in buffer<bf16>@vram",
+                    "out buffer<bf16>@vram",
+                    "u32",
+                ],
+                "impl": {
+                    "launches": [
+                        {
+                            "module": "qwen4_core",
+                            "entry": "hc_up_mix_mma_g256",
+                            "grid": [256, 1, 1],
+                            "block": [512, 1, 1],
+                        }
+                    ]
+                },
             },
-        },
-    )
+        )
     mb.add_op(
         "hc_mix_and_inject_gate",
         {

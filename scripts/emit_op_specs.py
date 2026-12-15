@@ -657,6 +657,7 @@ def compute_scenario_totals(
     w8_gdn: bool = False,
     w8_qsa: bool = False,
     w8_shared: bool = False,
+    w8_hc: bool = False,
 ) -> dict[str, Any]:
     """Exact 4-engine analytical totals for one step of Qwen4-35B-A3B-NVFP4."""
     tokens = rows * seqs
@@ -684,7 +685,10 @@ def compute_scenario_totals(
     # HyperConnections: 2 * num_layers + 1 final mixer
     n_hc = 2 * num_layers + 1
     # down (256x8192) + up (8192x256) + inject (4x8192) + norms
-    hc_w = (HC_LOWRANK * HC_HIDDEN * 2 + 4 * HC_HIDDEN) * 2
+    if w8_hc:
+        hc_w = int(HC_LOWRANK * HC_HIDDEN * 2 * 1.03125) + 4 * HC_HIDDEN * 2
+    else:
+        hc_w = (HC_LOWRANK * HC_HIDDEN * 2 + 4 * HC_HIDDEN) * 2
     vram_r += n_hc * (hc_w + tokens * HC_HIDDEN * 6)
     vram_w += n_hc * (tokens * (HC_HIDDEN * 4 + HIDDEN * 2 + HC_LOWRANK * 2))
     flops += n_hc * (2 * tokens * HC_LOWRANK * HC_HIDDEN * 2 + 2 * tokens * 4 * HC_HIDDEN)
@@ -794,6 +798,7 @@ def main() -> None:
     w8_gdn = False
     w8_qsa = False
     w8_shared = False
+    w8_hc = False
     if args.manifest is not None and args.manifest.is_file():
         manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
         consts = manifest.get("constants", {})
@@ -812,6 +817,7 @@ def main() -> None:
         w8_gdn = str(m_bufs.get("w.l0.gdn.in_all", {}).get("dtype", "")) in w8_dtypes
         w8_qsa = str(m_bufs.get("w.l3.qsa.qkv_idx", {}).get("dtype", "")) in w8_dtypes
         w8_shared = str(m_bufs.get("w.l0.moe.sh_gate_up", {}).get("dtype", "")) in w8_dtypes
+        w8_hc = str(m_bufs.get("w.l0.hc_attn.down", {}).get("dtype", "")) in w8_dtypes
 
     num_qsa = num_layers // 4
     num_gdn = num_layers - num_qsa
@@ -1464,6 +1470,45 @@ def main() -> None:
                 "cpu_flops": 0,
                 "nvme_bytes": 0,
             },
+            "hc_down_silu_inj_q8b128": {
+                "engine": "gpu",
+                "op_class": "gemm",
+                "dtype": "int8",
+                "is_fusable_glue": False,
+                "vram_bytes_read": f"tokens * {HC_HIDDEN} * 2 + {HC_LOWRANK} * {HC_HIDDEN} + {HC_LOWRANK} * ({HC_HIDDEN} // 128) * 4 + {HC_COUNT} * {HC_HIDDEN} * 2",
+                "vram_bytes_write": f"tokens * ({HC_LOWRANK} * 2 + {HC_COUNT} * 4)",
+                "flops": f"2 * tokens * ({HC_LOWRANK} + {HC_COUNT}) * {HC_HIDDEN}",
+                "pcie_bytes": 0,
+                "cpu_dram_bytes": 0,
+                "cpu_flops": 0,
+                "nvme_bytes": 0,
+            },
+            "hc_down_silu_only_q8b128": {
+                "engine": "gpu",
+                "op_class": "gemm",
+                "dtype": "int8",
+                "is_fusable_glue": False,
+                "vram_bytes_read": f"tokens * {HC_HIDDEN} * 2 + {HC_LOWRANK} * {HC_HIDDEN} + {HC_LOWRANK} * ({HC_HIDDEN} // 128) * 4",
+                "vram_bytes_write": f"tokens * {HC_LOWRANK} * 2",
+                "flops": f"2 * tokens * {HC_LOWRANK} * {HC_HIDDEN}",
+                "pcie_bytes": 0,
+                "cpu_dram_bytes": 0,
+                "cpu_flops": 0,
+                "nvme_bytes": 0,
+            },
+            "hc_up_mix_q8b128": {
+                "engine": "gpu",
+                "op_class": "gemm",
+                "dtype": "int8",
+                "is_fusable_glue": False,
+                "vram_bytes_read": f"tokens * ({HC_LOWRANK} + {HC_HIDDEN}) * 2 + {HC_HIDDEN} * {HC_LOWRANK} + {HC_HIDDEN} * ({HC_LOWRANK} // 128) * 4",
+                "vram_bytes_write": f"tokens * {HIDDEN} * 2",
+                "flops": f"2 * tokens * {HC_HIDDEN} * {HC_LOWRANK} + tokens * {HC_HIDDEN} * 4",
+                "pcie_bytes": 0,
+                "cpu_dram_bytes": 0,
+                "cpu_flops": 0,
+                "nvme_bytes": 0,
+            },
             "gemm_q8_m8_sh_gate_up_silu": {
                 "engine": "gpu",
                 "op_class": "gemm",
@@ -1568,6 +1613,7 @@ def main() -> None:
             w8_gdn=w8_gdn,
             w8_qsa=w8_qsa,
             w8_shared=w8_shared,
+            w8_hc=w8_hc,
         )
 
     doc = {

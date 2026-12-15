@@ -2367,6 +2367,83 @@ def test_gpu_q8b128_derive_and_gemm_ops(cu: CudaDriver, rng: np.random.Generator
         ref_sh = round_bf16((silu(ref_gu[:, :inter_sh].astype(np.float64)) * ref_gu[:, inter_sh:].astype(np.float64)).astype(np.float32))
         assert float(np.max(np.abs(got_sh - ref_sh))) < 2e-2, f"gemm_bf16_q8b128_m8_silu_mul M={m_tok}"
 
+    # 2c. hc_down_silu_inj_q8b128 (has_inject=1 & 0, M=8 vs M=3 bit-exact) + hc_up_mix_q8b128
+    m_hc = 8
+    x_hc = round_bf16(rng.normal(0.0, 0.4, size=(m_hc, HC_HIDDEN)).astype(np.float32))
+    wd_bf = round_bf16(rng.normal(0.0, 0.05, size=(HC_LOWRANK, HC_HIDDEN)).astype(np.float32))
+    wi_bf = round_bf16(rng.normal(0.0, 0.05, size=(HC_COUNT, HC_HIDDEN)).astype(np.float32))
+    wu_bf = round_bf16(rng.normal(0.0, 0.05, size=(HC_HIDDEN, HC_LOWRANK)).astype(np.float32))
+    d_xhc = cu.alloc(x_hc.size * 2)
+    d_wd_bf = cu.alloc(wd_bf.size * 2)
+    d_wd_q8 = cu.alloc(wd_bf.size)
+    d_wd_sc = cu.alloc(HC_LOWRANK * (HC_HIDDEN // 128) * 4)
+    d_wi_bf = cu.alloc(wi_bf.size * 2)
+    d_wu_bf = cu.alloc(wu_bf.size * 2)
+    d_wu_q8 = cu.alloc(wu_bf.size)
+    d_wu_sc = cu.alloc(HC_HIDDEN * (HC_LOWRANK // 128) * 4)
+    d_hclow = cu.alloc(m_hc * HC_LOWRANK * 2)
+    d_injw = cu.alloc(m_hc * HC_COUNT * 4)
+    d_spart = cu.alloc(17 * 2048 * 4)
+    d_cnt = cu.alloc(64 * 4)
+    d_mixed = cu.alloc(m_hc * HIDDEN * 2)
+    cu.copy_htod(d_xhc, f32_to_bf16_u16(x_hc).tobytes())
+    cu.copy_htod(d_wd_bf, f32_to_bf16_u16(wd_bf).tobytes())
+    cu.copy_htod(d_wi_bf, f32_to_bf16_u16(wi_bf).tobytes())
+    cu.copy_htod(d_wu_bf, f32_to_bf16_u16(wu_bf).tobytes())
+    cu.copy_htod(d_cnt, bytes(64 * 4))
+    cu.launch(
+        "qwen4_core", "derive_bf16_to_q8b128", (HC_LOWRANK, 1, 1), (256, 1, 1),
+        [ctypes.c_uint64(d_wd_bf), ctypes.c_uint64(d_wd_q8), ctypes.c_uint64(d_wd_sc), ctypes.c_uint32(HC_LOWRANK), ctypes.c_uint32(HC_HIDDEN)],
+    )
+    cu.launch(
+        "qwen4_core", "derive_bf16_to_q8b128", (HC_HIDDEN, 1, 1), (256, 1, 1),
+        [ctypes.c_uint64(d_wu_bf), ctypes.c_uint64(d_wu_q8), ctypes.c_uint64(d_wu_sc), ctypes.c_uint32(HC_HIDDEN), ctypes.c_uint32(HC_LOWRANK)],
+    )
+    cu.synchronize()
+    wd_i8 = np.frombuffer(cu.copy_dtoh(d_wd_q8, wd_bf.size), dtype=np.int8).reshape(HC_LOWRANK, HC_HIDDEN // 128, 128)
+    wd_sc = np.frombuffer(cu.copy_dtoh(d_wd_sc, HC_LOWRANK * (HC_HIDDEN // 128) * 4), dtype=np.float32).reshape(HC_HIDDEN // 128, HC_LOWRANK).T
+    wd_deq = (wd_i8.astype(np.float64) * wd_sc[:, :, None].astype(np.float64)).reshape(HC_LOWRANK, HC_HIDDEN)
+    wu_i8 = np.frombuffer(cu.copy_dtoh(d_wu_q8, wu_bf.size), dtype=np.int8).reshape(HC_HIDDEN, HC_LOWRANK // 128, 128)
+    wu_sc = np.frombuffer(cu.copy_dtoh(d_wu_sc, HC_HIDDEN * (HC_LOWRANK // 128) * 4), dtype=np.float32).reshape(HC_LOWRANK // 128, HC_HIDDEN).T
+    wu_deq = (wu_i8.astype(np.float64) * wu_sc[:, :, None].astype(np.float64)).reshape(HC_HIDDEN, HC_LOWRANK)
+    launch_pack(
+        cu, "qwen4_core", "hc_down_silu_inj_q8b128", (17, 16, 1), (256, 1, 1),
+        struct.pack("<QQQQQQQQII", d_xhc, d_wd_q8, d_wd_sc, d_wi_bf, d_hclow, d_injw, d_spart, d_cnt, m_hc, 1),
+    )
+    cu.synchronize()
+    got_low8 = bf16_u16_to_f32(np.frombuffer(cu.copy_dtoh(d_hclow, m_hc * HC_LOWRANK * 2), dtype=np.uint16)).reshape(m_hc, HC_LOWRANK)
+    got_inj8 = np.frombuffer(cu.copy_dtoh(d_injw, m_hc * HC_COUNT * 4), dtype=np.float32).reshape(m_hc, HC_COUNT)
+    ref_dot = round_bf16((x_hc.astype(np.float64) @ wd_deq.T).astype(np.float32))
+    ref_low = round_bf16(silu(ref_dot * 0.25).astype(np.float32))
+    ref_inj = (2.0 * sigmoid((x_hc.astype(np.float64) @ wi_bf.astype(np.float64).T) * 0.25)).astype(np.float32)
+    assert float(np.max(np.abs(got_low8 - ref_low))) < 2e-2, "hc_down_silu_inj_q8b128 low mismatch"
+    assert float(np.max(np.abs(got_inj8 - ref_inj))) < 2e-4, "hc_down_silu_inj_q8b128 inj mismatch"
+    assert int(np.max(np.frombuffer(cu.copy_dtoh(d_cnt, 64 * 4), dtype=np.uint32))) == 0
+    launch_pack(
+        cu, "qwen4_core", "hc_down_silu_inj_q8b128", (16, 16, 1), (256, 1, 1),
+        struct.pack("<QQQQQQQQII", d_xhc, d_wd_q8, d_wd_sc, 0, d_hclow, 0, d_spart, d_cnt, 3, 0),
+    )
+    cu.synchronize()
+    got_low3 = bf16_u16_to_f32(np.frombuffer(cu.copy_dtoh(d_hclow, 3 * HC_LOWRANK * 2), dtype=np.uint16)).reshape(3, HC_LOWRANK)
+    assert np.array_equal(got_low3, got_low8[:3]), "hc_down_silu_inj_q8b128 M=3 vs M=8 drift!"
+    cu.copy_htod(d_hclow, f32_to_bf16_u16(got_low8).tobytes())
+    cu.launch(
+        "qwen4_core", "hc_up_mix_q8b128", (256, 1, 1), (512, 1, 1),
+        [ctypes.c_uint64(d_hclow), ctypes.c_uint64(d_wu_q8), ctypes.c_uint64(d_wu_sc), ctypes.c_uint64(d_xhc), ctypes.c_uint64(d_mixed), ctypes.c_uint32(m_hc)],
+    )
+    cu.synchronize()
+    got_mix8 = bf16_u16_to_f32(np.frombuffer(cu.copy_dtoh(d_mixed, m_hc * HIDDEN * 2), dtype=np.uint16)).reshape(m_hc, HIDDEN)
+    ref_up = round_bf16((got_low8.astype(np.float64) @ wu_deq.T).astype(np.float32)).reshape(m_hc, HC_COUNT, HIDDEN)
+    ref_mix = round_bf16((np.sum(sigmoid(ref_up.astype(np.float64)) * x_hc.reshape(m_hc, HC_COUNT, HIDDEN).astype(np.float64), axis=1) * 0.25).astype(np.float32))
+    assert float(np.max(np.abs(got_mix8 - ref_mix))) < 1e-2, "hc_up_mix_q8b128 mismatch"
+    cu.launch(
+        "qwen4_core", "hc_up_mix_q8b128", (256, 1, 1), (512, 1, 1),
+        [ctypes.c_uint64(d_hclow), ctypes.c_uint64(d_wu_q8), ctypes.c_uint64(d_wu_sc), ctypes.c_uint64(d_xhc), ctypes.c_uint64(d_mixed), ctypes.c_uint32(3)],
+    )
+    cu.synchronize()
+    got_mix3 = bf16_u16_to_f32(np.frombuffer(cu.copy_dtoh(d_mixed, 3 * HIDDEN * 2), dtype=np.uint16)).reshape(3, HIDDEN)
+    assert np.array_equal(got_mix3, got_mix8[:3]), "hc_up_mix_q8b128 M=3 vs M=8 drift!"
+
     # 3. out_proj_hc_combine_q8b128 (M=8, [2048, 4096])
     m_op = 8
     x_op = round_bf16(rng.normal(0.0, 0.3, size=(m_op, 4096)).astype(np.float32))
