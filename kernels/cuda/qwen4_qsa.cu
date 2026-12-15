@@ -19,6 +19,20 @@ constexpr uint32_t kQsaIdxDim = 128u;
 constexpr uint32_t kQsaCompressRatio = 4u;
 constexpr uint32_t kQsaGroupBudget = 512u; // 2048 tokens / 4
 constexpr uint32_t kQsaRadixCandCap = 2048u;
+constexpr uint32_t kQsaRadixMultiCandCap = 4096u;
+// Per-token workspace layout in `radix_ws` ([8, 12832] u32 = 401 KiB total, 100% L2-resident):
+//   [0..2047]      hist1[2048]
+//   [2048..4095]   hist2[2048]
+//   [4096..8191]   cand_key[4096]
+//   [8192..12287]  cand_idx[4096]
+//   [12288..12799] dst[512]
+//   [12800..12815] meta[16] (0:p1_done, 1:b1, 2:c1, 3:rem1, 4:write_cnt, 5:cand_cnt, 6:p2_done)
+constexpr uint32_t kQsaRadixWsHist2Off = 2048u;
+constexpr uint32_t kQsaRadixWsCandKeyOff = 4096u;
+constexpr uint32_t kQsaRadixWsCandIdxOff = 8192u;
+constexpr uint32_t kQsaRadixWsDstOff = 12288u;
+constexpr uint32_t kQsaRadixWsMetaOff = 12800u;
+constexpr uint32_t kQsaRadixWsStrideU32 = 12832u;
 constexpr uint32_t kQsaFp8GrpSize = 32u;
 constexpr uint32_t kQsaFp8NumGrps = kQsaHeadDim / kQsaFp8GrpSize;                                         // 8
 constexpr uint64_t kFp8DataPageBytes = static_cast<uint64_t>(kQsaPageTokens) * kQsaKvHeads * kQsaHeadDim; // 8,192 B
@@ -1349,6 +1363,70 @@ __device__ __forceinline__ void compute_idx_scores_layout(const QsaIdxScoreArgs&
     fits_ws = (static_cast<uint64_t>(a.tokens) * static_cast<uint64_t>(row_stride) <= cap_floats);
 }
 
+// Register-accelerated deterministic ascending bitonic sort of `s_dst[0..511]` (256 active threads = 8 warps).
+// Writes the final k=512 stage directly to `dst[0..511]` with zero extra SMEM round-trip.
+__device__ __forceinline__ void bitonic_sort_512_256(int32_t* s_dst, int32_t* dst, uint32_t tid) {
+    uint32_t warp_id = tid >> 5u;
+    uint32_t lane = tid & 31u;
+    uint32_t w_base = warp_id * 64u;
+    if (tid < 256u) {
+        int32_t x0 = s_dst[w_base + lane];
+        int32_t x1 = s_dst[w_base + 32u + lane];
+#pragma unroll
+        for (uint32_t k = 2u; k <= 16u; k <<= 1u) {
+            bool asc_sub = ((lane & k) == 0u);
+#pragma unroll
+            for (uint32_t j = k >> 1u; j > 0u; j >>= 1u) {
+                x0 = warp_bitonic_step(x0, j, lane, asc_sub);
+                x1 = warp_bitonic_step(x1, j, lane, asc_sub);
+            }
+        }
+#pragma unroll
+        for (uint32_t j = 16u; j > 0u; j >>= 1u) {
+            x0 = warp_bitonic_step(x0, j, lane, true);
+            x1 = warp_bitonic_step(x1, j, lane, false);
+        }
+        warp_bitonic_merge64(x0, x1, lane, (warp_id & 1u) == 0u);
+        s_dst[w_base + lane] = x0;
+        s_dst[w_base + 32u + lane] = x1;
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (uint32_t k = 128u; k <= kQsaGroupBudget; k <<= 1u) {
+        for (uint32_t j = k >> 1u; j >= 64u; j >>= 1u) {
+            if (tid < 256u) {
+                uint32_t i = ((tid & ~(j - 1u)) << 1u) | (tid & (j - 1u));
+                uint32_t ixj = i | j;
+                int32_t a_v = s_dst[i];
+                int32_t b_v = s_dst[ixj];
+                bool asc = ((i & k) == 0u);
+                if ((a_v > b_v) == asc) {
+                    s_dst[i] = b_v;
+                    s_dst[ixj] = a_v;
+                }
+            }
+            __syncthreads();
+        }
+        if (tid < 256u) {
+            int32_t x0 = s_dst[w_base + lane];
+            int32_t x1 = s_dst[w_base + 32u + lane];
+            bool asc = ((w_base & k) == 0u);
+            warp_bitonic_merge64(x0, x1, lane, asc);
+            if (k < kQsaGroupBudget) {
+                s_dst[w_base + lane] = x0;
+                s_dst[w_base + 32u + lane] = x1;
+            } else {
+                dst[w_base + lane] = x0;
+                dst[w_base + 32u + lane] = x1;
+            }
+        }
+        if (k < kQsaGroupBudget) {
+            __syncthreads();
+        }
+    }
+}
+
 // Shared 256-thread 11-11-10 radix top-512 + ascending bitonic sort epilogue over `sc_row[0..complete_groups-1]`
 // given live Pass-1 histogram in `s_hist[0..2047]`.
 __device__ __forceinline__ void radix_topk_256_epilogue(const float* sc_row, uint32_t complete_groups, uint32_t* s_hist,
@@ -1378,6 +1456,8 @@ __device__ __forceinline__ void radix_topk_256_epilogue(const float* sc_row, uin
     __syncthreads();
 
     bool aligned_sc = ((reinterpret_cast<uintptr_t>(sc_row) & 15u) == 0u);
+    uint32_t loc_min = 0xFFFFFFFFu;
+    uint32_t loc_max = 0u;
     auto pass1_item = [&](uint32_t g, float sc) {
         uint32_t key = float_to_sortable_u32(sc);
         uint32_t top11 = key >> 21u;
@@ -1387,6 +1467,12 @@ __device__ __forceinline__ void radix_topk_256_epilogue(const float* sc_row, uin
                 s_dst[pos] = static_cast<int32_t>(g);
             }
         } else if (top11 == b1) {
+            if (key < loc_min) {
+                loc_min = key;
+            }
+            if (key > loc_max) {
+                loc_max = key;
+            }
             uint32_t mid11 = (key >> 10u) & 0x7FFu;
             atomicAdd(&s_hist[mid11], 1u);
             if (c1 <= kQsaRadixCandCap) {
@@ -1425,111 +1511,115 @@ __device__ __forceinline__ void radix_topk_256_epilogue(const float* sc_row, uin
     uint32_t thresh = 0u;
 
     if (!done) {
-        radix_find_bucket_256(s_hist, 2048u, rem1, s_warp_buf, s_found_b, s_found_c, s_rem_k);
-        uint32_t b2 = *s_found_b;
-        uint32_t c2 = *s_found_c;
-        uint32_t rem2 = *s_rem_k;
-        uint32_t pref2 = pref1 | (b2 << 10u);
-
 #pragma unroll
-        for (uint32_t i = tid; i < 1024u; i += 256u) {
-            s_hist[i] = 0u;
+        for (int off = 16; off > 0; off >>= 1) {
+            uint32_t omin = __shfl_down_sync(0xFFFFFFFFu, loc_min, off);
+            uint32_t omax = __shfl_down_sync(0xFFFFFFFFu, loc_max, off);
+            if (omin < loc_min) {
+                loc_min = omin;
+            }
+            if (omax > loc_max) {
+                loc_max = omax;
+            }
+        }
+        if (lane == 0u) {
+            s_warp_buf[warp_id] = loc_min;
         }
         __syncthreads();
-
-        if (c1 <= kQsaRadixCandCap) {
-            uint32_t n_cand = *s_cand_cnt;
-            for (uint32_t i = tid; i < n_cand; i += 256u) {
-                uint32_t key = s_cand_key[i];
-                uint32_t mid11 = (key >> 10u) & 0x7FFu;
-                if (mid11 > b2 || (mid11 == b2 && c2 == rem2)) {
-                    uint32_t pos = atomicAdd(s_write_cnt, 1u);
-                    if (pos < kQsaGroupBudget) {
-                        s_dst[pos] = static_cast<int32_t>(s_cand_idx[i]);
-                    }
-                } else if (mid11 == b2) {
-                    atomicAdd(&s_hist[key & 0x3FFu], 1u);
+        if (tid == 0u) {
+            uint32_t bmin = 0xFFFFFFFFu;
+#pragma unroll
+            for (uint32_t w = 0u; w < 8u; ++w) {
+                if (s_warp_buf[w] < bmin) {
+                    bmin = s_warp_buf[w];
                 }
+            }
+            *s_found_b = bmin;
+        }
+        __syncthreads();
+        if (lane == 0u) {
+            s_warp_buf[warp_id] = loc_max;
+        }
+        __syncthreads();
+        if (tid == 0u) {
+            uint32_t bmax = 0u;
+#pragma unroll
+            for (uint32_t w = 0u; w < 8u; ++w) {
+                if (s_warp_buf[w] > bmax) {
+                    bmax = s_warp_buf[w];
+                }
+            }
+            *s_found_c = bmax;
+        }
+        __syncthreads();
+        uint32_t bmin_k = *s_found_b;
+        uint32_t bmax_k = *s_found_c;
+        if (bmin_k == bmax_k && bmin_k != 0xFFFFFFFFu) {
+            thresh = bmin_k;
+        } else {
+            radix_find_bucket_256(s_hist, 2048u, rem1, s_warp_buf, s_found_b, s_found_c, s_rem_k);
+            uint32_t b2 = *s_found_b;
+            uint32_t c2 = *s_found_c;
+            uint32_t rem2 = *s_rem_k;
+            uint32_t pref2 = pref1 | (b2 << 10u);
+
+#pragma unroll
+            for (uint32_t i = tid; i < 1024u; i += 256u) {
+                s_hist[i] = 0u;
             }
             __syncthreads();
 
-            if (c2 == rem2) {
-                done = true;
-            } else {
-                radix_find_bucket_256(s_hist, 1024u, rem2, s_warp_buf, s_found_b, s_found_c, s_rem_k);
-                uint32_t b3 = *s_found_b;
-                uint32_t c3 = *s_found_c;
-                uint32_t rem3 = *s_rem_k;
-                thresh = pref2 | b3;
-
+            if (c1 <= kQsaRadixCandCap) {
+                uint32_t n_cand = *s_cand_cnt;
                 for (uint32_t i = tid; i < n_cand; i += 256u) {
                     uint32_t key = s_cand_key[i];
-                    if ((key >> 10u) == (pref2 >> 10u)) {
-                        if (key > thresh || (key == thresh && c3 == rem3)) {
-                            uint32_t pos = atomicAdd(s_write_cnt, 1u);
-                            if (pos < kQsaGroupBudget) {
-                                s_dst[pos] = static_cast<int32_t>(s_cand_idx[i]);
-                            }
-                        }
-                    }
-                }
-                __syncthreads();
-                done = (c3 == rem3);
-            }
-        } else {
-            auto pass2_item = [&](uint32_t g, float sc) {
-                uint32_t key = float_to_sortable_u32(sc);
-                if ((key >> 21u) == b1) {
                     uint32_t mid11 = (key >> 10u) & 0x7FFu;
                     if (mid11 > b2 || (mid11 == b2 && c2 == rem2)) {
                         uint32_t pos = atomicAdd(s_write_cnt, 1u);
                         if (pos < kQsaGroupBudget) {
-                            s_dst[pos] = static_cast<int32_t>(g);
+                            s_dst[pos] = static_cast<int32_t>(s_cand_idx[i]);
                         }
                     } else if (mid11 == b2) {
                         atomicAdd(&s_hist[key & 0x3FFu], 1u);
                     }
                 }
-            };
-            if (aligned_sc) {
-                uint32_t vec_n = complete_groups >> 2u;
-                const float4* sc4 = reinterpret_cast<const float4*>(sc_row);
-                for (uint32_t vi = tid; vi < vec_n; vi += 256u) {
-                    float4 v = sc4[vi];
-                    uint32_t g0 = vi << 2u;
-                    pass2_item(g0 + 0u, v.x);
-                    pass2_item(g0 + 1u, v.y);
-                    pass2_item(g0 + 2u, v.z);
-                    pass2_item(g0 + 3u, v.w);
-                }
-                uint32_t tail_g = (vec_n << 2u) + tid;
-                if (tail_g < complete_groups) {
-                    pass2_item(tail_g, sc_row[tail_g]);
+                __syncthreads();
+
+                if (c2 == rem2) {
+                    done = true;
+                } else {
+                    radix_find_bucket_256(s_hist, 1024u, rem2, s_warp_buf, s_found_b, s_found_c, s_rem_k);
+                    uint32_t b3 = *s_found_b;
+                    uint32_t c3 = *s_found_c;
+                    uint32_t rem3 = *s_rem_k;
+                    thresh = pref2 | b3;
+
+                    for (uint32_t i = tid; i < n_cand; i += 256u) {
+                        uint32_t key = s_cand_key[i];
+                        if ((key >> 10u) == (pref2 >> 10u)) {
+                            if (key > thresh || (key == thresh && c3 == rem3)) {
+                                uint32_t pos = atomicAdd(s_write_cnt, 1u);
+                                if (pos < kQsaGroupBudget) {
+                                    s_dst[pos] = static_cast<int32_t>(s_cand_idx[i]);
+                                }
+                            }
+                        }
+                    }
+                    __syncthreads();
+                    done = (c3 == rem3);
                 }
             } else {
-                for (uint32_t g = tid; g < complete_groups; g += 256u) {
-                    pass2_item(g, sc_row[g]);
-                }
-            }
-            __syncthreads();
-
-            if (c2 == rem2) {
-                done = true;
-            } else {
-                radix_find_bucket_256(s_hist, 1024u, rem2, s_warp_buf, s_found_b, s_found_c, s_rem_k);
-                uint32_t b3 = *s_found_b;
-                uint32_t c3 = *s_found_c;
-                uint32_t rem3 = *s_rem_k;
-                thresh = pref2 | b3;
-
-                auto pass3_item = [&](uint32_t g, float sc) {
+                auto pass2_item = [&](uint32_t g, float sc) {
                     uint32_t key = float_to_sortable_u32(sc);
-                    if ((key >> 10u) == (pref2 >> 10u)) {
-                        if (key > thresh || (key == thresh && c3 == rem3)) {
+                    if ((key >> 21u) == b1) {
+                        uint32_t mid11 = (key >> 10u) & 0x7FFu;
+                        if (mid11 > b2 || (mid11 == b2 && c2 == rem2)) {
                             uint32_t pos = atomicAdd(s_write_cnt, 1u);
                             if (pos < kQsaGroupBudget) {
                                 s_dst[pos] = static_cast<int32_t>(g);
                             }
+                        } else if (mid11 == b2) {
+                            atomicAdd(&s_hist[key & 0x3FFu], 1u);
                         }
                     }
                 };
@@ -1539,22 +1629,65 @@ __device__ __forceinline__ void radix_topk_256_epilogue(const float* sc_row, uin
                     for (uint32_t vi = tid; vi < vec_n; vi += 256u) {
                         float4 v = sc4[vi];
                         uint32_t g0 = vi << 2u;
-                        pass3_item(g0 + 0u, v.x);
-                        pass3_item(g0 + 1u, v.y);
-                        pass3_item(g0 + 2u, v.z);
-                        pass3_item(g0 + 3u, v.w);
+                        pass2_item(g0 + 0u, v.x);
+                        pass2_item(g0 + 1u, v.y);
+                        pass2_item(g0 + 2u, v.z);
+                        pass2_item(g0 + 3u, v.w);
                     }
                     uint32_t tail_g = (vec_n << 2u) + tid;
                     if (tail_g < complete_groups) {
-                        pass3_item(tail_g, sc_row[tail_g]);
+                        pass2_item(tail_g, sc_row[tail_g]);
                     }
                 } else {
                     for (uint32_t g = tid; g < complete_groups; g += 256u) {
-                        pass3_item(g, sc_row[g]);
+                        pass2_item(g, sc_row[g]);
                     }
                 }
                 __syncthreads();
-                done = (c3 == rem3);
+
+                if (c2 == rem2) {
+                    done = true;
+                } else {
+                    radix_find_bucket_256(s_hist, 1024u, rem2, s_warp_buf, s_found_b, s_found_c, s_rem_k);
+                    uint32_t b3 = *s_found_b;
+                    uint32_t c3 = *s_found_c;
+                    uint32_t rem3 = *s_rem_k;
+                    thresh = pref2 | b3;
+
+                    auto pass3_item = [&](uint32_t g, float sc) {
+                        uint32_t key = float_to_sortable_u32(sc);
+                        if ((key >> 10u) == (pref2 >> 10u)) {
+                            if (key > thresh || (key == thresh && c3 == rem3)) {
+                                uint32_t pos = atomicAdd(s_write_cnt, 1u);
+                                if (pos < kQsaGroupBudget) {
+                                    s_dst[pos] = static_cast<int32_t>(g);
+                                }
+                            }
+                        }
+                    };
+                    if (aligned_sc) {
+                        uint32_t vec_n = complete_groups >> 2u;
+                        const float4* sc4 = reinterpret_cast<const float4*>(sc_row);
+                        for (uint32_t vi = tid; vi < vec_n; vi += 256u) {
+                            float4 v = sc4[vi];
+                            uint32_t g0 = vi << 2u;
+                            pass3_item(g0 + 0u, v.x);
+                            pass3_item(g0 + 1u, v.y);
+                            pass3_item(g0 + 2u, v.z);
+                            pass3_item(g0 + 3u, v.w);
+                        }
+                        uint32_t tail_g = (vec_n << 2u) + tid;
+                        if (tail_g < complete_groups) {
+                            pass3_item(tail_g, sc_row[tail_g]);
+                        }
+                    } else {
+                        for (uint32_t g = tid; g < complete_groups; g += 256u) {
+                            pass3_item(g, sc_row[g]);
+                        }
+                    }
+                    __syncthreads();
+                    done = (c3 == rem3);
+                }
             }
         }
     }
@@ -1592,33 +1725,8 @@ __device__ __forceinline__ void radix_topk_256_epilogue(const float* sc_row, uin
         }
     }
 
-#pragma unroll 1
-    for (uint32_t k = 2u; k <= kQsaGroupBudget; k <<= 1u) {
-#pragma unroll 1
-        for (uint32_t j = k >> 1u; j > 0u; j >>= 1u) {
-            uint32_t i = ((tid & ~(j - 1u)) << 1u) | (tid & (j - 1u));
-            uint32_t ixj = i | j;
-            int32_t a_v = s_dst[i];
-            int32_t b_v = s_dst[ixj];
-            bool asc = ((i & k) == 0u);
-            if ((a_v > b_v) == asc) {
-                s_dst[i] = b_v;
-                s_dst[ixj] = a_v;
-            }
-            if (j >= 32u) {
-                __syncthreads();
-            } else {
-                __syncwarp();
-            }
-        }
-        if (k >= 32u) {
-            __syncthreads();
-        }
-    }
-
     int32_t* dst = topk_groups + static_cast<uint64_t>(t) * kQsaGroupBudget;
-    dst[tid] = s_dst[tid];
-    dst[tid + 256u] = s_dst[tid + 256u];
+    bitonic_sort_512_256(s_dst, dst, tid);
 }
 
 // Score compressed key groups and select deterministic top-512 groups via fused 11-11-10 radix select.
@@ -3175,71 +3283,573 @@ __global__ void __launch_bounds__(512, 2) qsa_indexer_radix_topk(QsaIdxScoreArgs
         }
     }
 
-    // Register-accelerated deterministic ascending bitonic sort of s_dst[0..511] (warps 0..7 -> 256 active threads).
-    // Stage 1 (k = 2..64): sort each 64-element warp slice 100% in registers via `__shfl_xor_sync` (0 SMEM!).
-    uint32_t w_base = warp_id * 64u;
-    if (tid < 256u) {
-        int32_t x0 = s_dst[w_base + lane];
-        int32_t x1 = s_dst[w_base + 32u + lane];
-        // k = 2, 4, 8, 16: independent bitonic blocks inside [0..31] and [32..63].
-#pragma unroll
-        for (uint32_t k = 2u; k <= 16u; k <<= 1u) {
-            bool asc_sub = ((lane & k) == 0u);
-#pragma unroll
-            for (uint32_t j = k >> 1u; j > 0u; j >>= 1u) {
-                x0 = warp_bitonic_step(x0, j, lane, asc_sub);
-                x1 = warp_bitonic_step(x1, j, lane, asc_sub);
-            }
+    int32_t* dst = a.topk_groups + static_cast<uint64_t>(t) * kQsaGroupBudget;
+    bitonic_sort_512_256(s_dst, dst, tid);
+}
+
+// Adaptive multi-CTA Pass-1 parallel radix top-512 over `scores_ws[t, 0..complete_groups-1]` (for `tokens <= 8`).
+// Scales active CTAs smoothly from 1 (<=8K ctx -> complete single-CTA fast path in p1!) up to 64 (512K..1M ctx).
+// 100% deterministic & bit-exact with `qsa_indexer_radix_topk`, L2-coherent (`atomicExch` + `__ldcg`), self-resetting.
+// Grid: `(tokens, 64, 1)`, Block: `(256, 1, 1)`.
+__global__ void __launch_bounds__(256, 4) qsa_indexer_radix_p1(QsaIdxScoreArgs a, uint32_t* __restrict__ radix_ws) {
+    __shared__ uint32_t s_hist[2048];
+    __shared__ int32_t s_dst[kQsaGroupBudget];
+    __shared__ uint32_t s_warp_buf[8];
+    __shared__ uint32_t s_found_b;
+    __shared__ uint32_t s_found_c;
+    __shared__ uint32_t s_rem_k;
+    __shared__ uint32_t s_write_cnt;
+    __shared__ uint32_t s_cand_cnt;
+    __shared__ uint32_t s_is_last;
+
+    uint32_t t = blockIdx.x;
+    uint32_t c = blockIdx.y;
+    uint32_t tid = threadIdx.x;
+    if (t >= a.tokens || t >= 8u) {
+        return;
+    }
+
+    uint32_t row_stride = 0u;
+    bool fits_ws = true;
+    compute_idx_scores_layout(a, row_stride, fits_ws);
+    if (!fits_ws) {
+        return;
+    }
+
+    int32_t p = a.position[t];
+    uint32_t num_seqs = (a.seqs > 0u) ? a.seqs : 1u;
+    uint32_t seq_idx =
+        (num_seqs > 1u) ? ((a.token_to_seq != nullptr) ? static_cast<uint32_t>(a.token_to_seq[t]) : t) : 0u;
+    if (seq_idx >= num_seqs) {
+        seq_idx = num_seqs - 1u;
+    }
+    int32_t sl = a.slot[seq_idx];
+    uint32_t complete_groups = (p >= 0) ? (static_cast<uint32_t>(p + 1) >> 2u) : 0u;
+    if (complete_groups > a.max_comp_groups) {
+        complete_groups = a.max_comp_groups;
+    }
+
+    if (sl <= 0 || complete_groups <= kQsaGroupBudget) {
+        if (c == 0u && tid == 0u) {
+            a.topk_counts[t] = 0;
         }
-        // k = 32: [0..31] ascending, [32..63] descending.
+        return;
+    }
+
+    uint32_t active_ctas = (complete_groups <= 8192u) ? 1u : ((complete_groups + 4095u) >> 12u);
+    if (active_ctas > gridDim.y) {
+        active_ctas = gridDim.y;
+    }
+    if (active_ctas == 0u) {
+        active_ctas = 1u;
+    }
+    if (c >= active_ctas) {
+        return;
+    }
+
+    uint32_t lane = tid & 31u;
 #pragma unroll
-        for (uint32_t j = 16u; j > 0u; j >>= 1u) {
-            x0 = warp_bitonic_step(x0, j, lane, true);
-            x1 = warp_bitonic_step(x1, j, lane, false);
-        }
-        // k = 64: merge [0..63] ascending (even warps) or descending (odd warps).
-        warp_bitonic_merge64(x0, x1, lane, (warp_id & 1u) == 0u);
-        s_dst[w_base + lane] = x0;
-        s_dst[w_base + 32u + lane] = x1;
+    for (uint32_t i = tid; i < 2048u; i += 256u) {
+        s_hist[i] = 0u;
     }
     __syncthreads();
 
-    // Stage 2 (k = 128, 256, 512): only cross-warp j >= 64 touch SMEM; j <= 32 stay 100% in registers!
+    const float* sc_row = a.scores_ws + static_cast<uint64_t>(t) * row_stride;
+    bool aligned_sc = ((reinterpret_cast<uintptr_t>(sc_row) & 15u) == 0u);
+    uint32_t* ws = radix_ws + static_cast<uint64_t>(t) * kQsaRadixWsStrideU32;
+
+    if (active_ctas == 1u) {
+        // Short-context single-CTA fast path (<=8K ctx): completes entirely inside p1 with 0 global hist atomics.
+        if (aligned_sc) {
+            uint32_t vec_n = complete_groups >> 2u;
+            uint32_t vec_waves = (vec_n + 255u) & ~255u;
+            const float4* sc4 = reinterpret_cast<const float4*>(sc_row);
+            for (uint32_t base = 0u; base < vec_waves; base += 256u) {
+                uint32_t vi = base + tid;
+                bool ok = (vi < vec_n);
+                float4 v = ok ? sc4[vi] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                warp_agg_hist_add(s_hist, float_to_sortable_u32(v.x) >> 21u, ok, lane);
+                warp_agg_hist_add(s_hist, float_to_sortable_u32(v.y) >> 21u, ok, lane);
+                warp_agg_hist_add(s_hist, float_to_sortable_u32(v.z) >> 21u, ok, lane);
+                warp_agg_hist_add(s_hist, float_to_sortable_u32(v.w) >> 21u, ok, lane);
+            }
+            uint32_t tail_g = (vec_n << 2u) + tid;
+            bool ok_t = (tail_g < complete_groups);
+            float sv = ok_t ? sc_row[tail_g] : 0.0f;
+            warp_agg_hist_add(s_hist, float_to_sortable_u32(sv) >> 21u, ok_t, lane);
+        } else {
+            uint32_t g_waves = (complete_groups + 255u) & ~255u;
+            for (uint32_t base = 0u; base < g_waves; base += 256u) {
+                uint32_t g = base + tid;
+                bool ok = (g < complete_groups);
+                float sv = ok ? sc_row[g] : 0.0f;
+                warp_agg_hist_add(s_hist, float_to_sortable_u32(sv) >> 21u, ok, lane);
+            }
+        }
+        __syncthreads();
+        radix_topk_256_epilogue(sc_row, complete_groups, s_hist, ws + kQsaRadixWsCandKeyOff, ws + kQsaRadixWsCandIdxOff,
+                                s_dst, s_warp_buf, &s_found_b, &s_found_c, &s_rem_k, &s_write_cnt, &s_cand_cnt,
+                                a.topk_groups, a.topk_counts, t, tid);
+        return;
+    }
+
+    uint32_t chunk = (((complete_groups + active_ctas - 1u) / active_ctas) + 3u) & ~3u;
+    uint32_t g_start = c * chunk;
+    uint32_t g_end = g_start + chunk;
+    if (g_start > complete_groups) {
+        g_start = complete_groups;
+    }
+    if (g_end > complete_groups) {
+        g_end = complete_groups;
+    }
+    uint32_t n_local = g_end - g_start;
+
+    if (n_local > 0u) {
+        const float* sc_loc = sc_row + g_start;
+        if (aligned_sc) {
+            uint32_t vec_n = n_local >> 2u;
+            uint32_t vec_waves = (vec_n + 255u) & ~255u;
+            const float4* sc4 = reinterpret_cast<const float4*>(sc_loc);
+            for (uint32_t base = 0u; base < vec_waves; base += 256u) {
+                uint32_t vi = base + tid;
+                bool ok = (vi < vec_n);
+                float4 v = ok ? sc4[vi] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                warp_agg_hist_add(s_hist, float_to_sortable_u32(v.x) >> 21u, ok, lane);
+                warp_agg_hist_add(s_hist, float_to_sortable_u32(v.y) >> 21u, ok, lane);
+                warp_agg_hist_add(s_hist, float_to_sortable_u32(v.z) >> 21u, ok, lane);
+                warp_agg_hist_add(s_hist, float_to_sortable_u32(v.w) >> 21u, ok, lane);
+            }
+            uint32_t tail_off = (vec_n << 2u) + tid;
+            bool ok_t = (tail_off < n_local);
+            float sv = ok_t ? sc_loc[tail_off] : 0.0f;
+            warp_agg_hist_add(s_hist, float_to_sortable_u32(sv) >> 21u, ok_t, lane);
+        } else {
+            uint32_t g_waves = (n_local + 255u) & ~255u;
+            for (uint32_t base = 0u; base < g_waves; base += 256u) {
+                uint32_t off = base + tid;
+                bool ok = (off < n_local);
+                float sv = ok ? sc_loc[off] : 0.0f;
+                warp_agg_hist_add(s_hist, float_to_sortable_u32(sv) >> 21u, ok, lane);
+            }
+        }
+    }
+    __syncthreads();
+
 #pragma unroll
-    for (uint32_t k = 128u; k <= kQsaGroupBudget; k <<= 1u) {
-        for (uint32_t j = k >> 1u; j >= 64u; j >>= 1u) {
-            if (tid < 256u) {
-                uint32_t i = ((tid & ~(j - 1u)) << 1u) | (tid & (j - 1u));
-                uint32_t ixj = i | j;
-                int32_t a_v = s_dst[i];
-                int32_t b_v = s_dst[ixj];
-                bool asc = ((i & k) == 0u);
-                if ((a_v > b_v) == asc) {
-                    s_dst[i] = b_v;
-                    s_dst[ixj] = a_v;
+    for (uint32_t i = tid; i < 2048u; i += 256u) {
+        uint32_t v = s_hist[i];
+        if (v != 0u) {
+            atomicAdd(&ws[i], v);
+        }
+    }
+    __threadfence();
+    __syncthreads();
+
+    uint32_t* ws_meta = ws + kQsaRadixWsMetaOff;
+    if (tid == 0u) {
+        s_is_last = (atomicAdd(&ws_meta[0], 1u) == (active_ctas - 1u)) ? 1u : 0u;
+    }
+    __syncthreads();
+
+    if (s_is_last != 0u) {
+#pragma unroll
+        for (uint32_t i = tid; i < 2048u; i += 256u) {
+            // L2-coherent read + atomic zero-reset of hist1 in one instruction!
+            s_hist[i] = atomicExch(&ws[i], 0u);
+        }
+        __syncthreads();
+        radix_find_bucket_256(s_hist, 2048u, kQsaGroupBudget, s_warp_buf, &s_found_b, &s_found_c, &s_rem_k);
+        if (tid == 0u) {
+            ws_meta[0] = 0u;
+            ws_meta[1] = s_found_b;
+            ws_meta[2] = s_found_c;
+            ws_meta[3] = s_rem_k;
+            ws_meta[4] = 0u;          // write_cnt
+            ws_meta[5] = 0u;          // cand_cnt
+            ws_meta[6] = 0u;          // p2_done_cnt
+            ws_meta[7] = 0xFFFFFFFFu; // min_key in b1
+            ws_meta[8] = 0u;          // max_key in b1
+            a.topk_counts[t] = static_cast<int32_t>(kQsaGroupBudget);
+        }
+    }
+}
+
+// Adaptive multi-CTA Pass-2 filter + last-CTA finalize + register bitonic sort (for `tokens <= 8`, `> 8K` ctx).
+// Grid: `(tokens, 64, 1)`, Block: `(256, 1, 1)`.
+__global__ void __launch_bounds__(256, 4) qsa_indexer_radix_p2(QsaIdxScoreArgs a, uint32_t* __restrict__ radix_ws) {
+    __shared__ uint32_t s_hist[2048];
+    __shared__ int32_t s_dst[kQsaGroupBudget];
+    __shared__ uint32_t s_warp_buf[8];
+    __shared__ uint32_t s_found_b;
+    __shared__ uint32_t s_found_c;
+    __shared__ uint32_t s_rem_k;
+    __shared__ uint32_t s_write_cnt;
+    __shared__ uint32_t s_is_last;
+
+    uint32_t t = blockIdx.x;
+    uint32_t c = blockIdx.y;
+    uint32_t tid = threadIdx.x;
+    if (t >= a.tokens || t >= 8u) {
+        return;
+    }
+
+    uint32_t row_stride = 0u;
+    bool fits_ws = true;
+    compute_idx_scores_layout(a, row_stride, fits_ws);
+    if (!fits_ws) {
+        return;
+    }
+
+    int32_t p = a.position[t];
+    uint32_t num_seqs = (a.seqs > 0u) ? a.seqs : 1u;
+    uint32_t seq_idx =
+        (num_seqs > 1u) ? ((a.token_to_seq != nullptr) ? static_cast<uint32_t>(a.token_to_seq[t]) : t) : 0u;
+    if (seq_idx >= num_seqs) {
+        seq_idx = num_seqs - 1u;
+    }
+    int32_t sl = a.slot[seq_idx];
+    uint32_t complete_groups = (p >= 0) ? (static_cast<uint32_t>(p + 1) >> 2u) : 0u;
+    if (complete_groups > a.max_comp_groups) {
+        complete_groups = a.max_comp_groups;
+    }
+    if (sl <= 0 || complete_groups <= kQsaGroupBudget) {
+        return;
+    }
+
+    uint32_t active_ctas = (complete_groups <= 8192u) ? 1u : ((complete_groups + 4095u) >> 12u);
+    if (active_ctas > gridDim.y) {
+        active_ctas = gridDim.y;
+    }
+    if (active_ctas <= 1u || c >= active_ctas) {
+        return;
+    }
+
+    uint32_t warp_id = tid >> 5u;
+    uint32_t lane = tid & 31u;
+    uint32_t* ws = radix_ws + static_cast<uint64_t>(t) * kQsaRadixWsStrideU32;
+    uint32_t* ws_hist2 = ws + kQsaRadixWsHist2Off;
+    uint32_t* ws_cand_key = ws + kQsaRadixWsCandKeyOff;
+    uint32_t* ws_cand_idx = ws + kQsaRadixWsCandIdxOff;
+    int32_t* ws_dst = reinterpret_cast<int32_t*>(ws + kQsaRadixWsDstOff);
+    uint32_t* ws_meta = ws + kQsaRadixWsMetaOff;
+
+    uint32_t b1 = __ldcg(&ws_meta[1]);
+    uint32_t c1 = __ldcg(&ws_meta[2]);
+    uint32_t rem1 = __ldcg(&ws_meta[3]);
+    uint32_t pref1 = b1 << 21u;
+    bool need_p2 = (c1 != rem1);
+
+    if (need_p2) {
+#pragma unroll
+        for (uint32_t i = tid; i < 2048u; i += 256u) {
+            s_hist[i] = 0u;
+        }
+        __syncthreads();
+    }
+
+    const float* sc_row = a.scores_ws + static_cast<uint64_t>(t) * row_stride;
+    bool aligned_sc = ((reinterpret_cast<uintptr_t>(sc_row) & 15u) == 0u);
+    uint32_t chunk = (((complete_groups + active_ctas - 1u) / active_ctas) + 3u) & ~3u;
+    uint32_t g_start = c * chunk;
+    uint32_t g_end = g_start + chunk;
+    if (g_start > complete_groups) {
+        g_start = complete_groups;
+    }
+    if (g_end > complete_groups) {
+        g_end = complete_groups;
+    }
+    uint32_t n_local = g_end - g_start;
+
+    uint32_t loc_min = 0xFFFFFFFFu;
+    uint32_t loc_max = 0u;
+
+    auto pass1_item = [&](uint32_t g, float sc) {
+        uint32_t key = float_to_sortable_u32(sc);
+        uint32_t top11 = key >> 21u;
+        if (top11 > b1 || (top11 == b1 && !need_p2)) {
+            uint32_t pos = atomicAdd(&ws_meta[4], 1u);
+            if (pos < kQsaGroupBudget) {
+                ws_dst[pos] = static_cast<int32_t>(g);
+            }
+        } else if (top11 == b1) {
+            if (key < loc_min) {
+                loc_min = key;
+            }
+            if (key > loc_max) {
+                loc_max = key;
+            }
+            uint32_t mid11 = (key >> 10u) & 0x7FFu;
+            atomicAdd(&s_hist[mid11], 1u);
+            if (c1 <= kQsaRadixMultiCandCap) {
+                uint32_t cp = atomicAdd(&ws_meta[5], 1u);
+                if (cp < kQsaRadixMultiCandCap) {
+                    ws_cand_key[cp] = key;
+                    ws_cand_idx[cp] = g;
                 }
             }
-            __syncthreads();
         }
-        if (tid < 256u) {
-            int32_t x0 = s_dst[w_base + lane];
-            int32_t x1 = s_dst[w_base + 32u + lane];
-            bool asc = ((w_base & k) == 0u);
-            warp_bitonic_merge64(x0, x1, lane, asc);
-            if (k < kQsaGroupBudget) {
-                s_dst[w_base + lane] = x0;
-                s_dst[w_base + 32u + lane] = x1;
-            } else {
-                // Final k=512 stage writes directly to global memory (0 extra SMEM round-trip, 0 final barrier!).
-                int32_t* dst = a.topk_groups + static_cast<uint64_t>(t) * kQsaGroupBudget;
-                dst[w_base + lane] = x0;
-                dst[w_base + 32u + lane] = x1;
+    };
+
+    if (n_local > 0u) {
+        const float* sc_loc = sc_row + g_start;
+        if (aligned_sc) {
+            uint32_t vec_n = n_local >> 2u;
+            const float4* sc4 = reinterpret_cast<const float4*>(sc_loc);
+            for (uint32_t vi = tid; vi < vec_n; vi += 256u) {
+                float4 v = sc4[vi];
+                uint32_t g0 = g_start + (vi << 2u);
+                pass1_item(g0 + 0u, v.x);
+                pass1_item(g0 + 1u, v.y);
+                pass1_item(g0 + 2u, v.z);
+                pass1_item(g0 + 3u, v.w);
+            }
+            uint32_t tail_off = (vec_n << 2u) + tid;
+            if (tail_off < n_local) {
+                pass1_item(g_start + tail_off, sc_loc[tail_off]);
+            }
+        } else {
+            for (uint32_t off = tid; off < n_local; off += 256u) {
+                pass1_item(g_start + off, sc_loc[off]);
             }
         }
-        if (k < kQsaGroupBudget) {
+    }
+    __syncthreads();
+
+    if (need_p2) {
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            uint32_t o_min = __shfl_down_sync(0xFFFFFFFFu, loc_min, off);
+            uint32_t o_max = __shfl_down_sync(0xFFFFFFFFu, loc_max, off);
+            if (o_min < loc_min) {
+                loc_min = o_min;
+            }
+            if (o_max > loc_max) {
+                loc_max = o_max;
+            }
+        }
+        if (lane == 0u) {
+            if (loc_min != 0xFFFFFFFFu) {
+                atomicMin(&ws_meta[7], loc_min);
+            }
+            if (loc_max != 0u) {
+                atomicMax(&ws_meta[8], loc_max);
+            }
+        }
+#pragma unroll
+        for (uint32_t i = tid; i < 2048u; i += 256u) {
+            uint32_t v = s_hist[i];
+            if (v != 0u) {
+                atomicAdd(&ws_hist2[i], v);
+            }
+        }
+    }
+    __threadfence();
+    __syncthreads();
+
+    if (tid == 0u) {
+        s_is_last = (atomicAdd(&ws_meta[6], 1u) == (active_ctas - 1u)) ? 1u : 0u;
+    }
+    __syncthreads();
+    if (s_is_last == 0u) {
+        return;
+    }
+
+    if (tid == 0u) {
+        ws_meta[6] = 0u;
+        s_write_cnt = __ldcg(&ws_meta[4]);
+    }
+    s_dst[tid] = __ldcg(&ws_dst[tid]);
+    s_dst[tid + 256u] = __ldcg(&ws_dst[tid + 256u]);
+    __syncthreads();
+
+    bool done = !need_p2;
+    uint32_t thresh = 0u;
+
+    if (!done) {
+#pragma unroll
+        for (uint32_t i = tid; i < 2048u; i += 256u) {
+            // L2-coherent read + atomic zero-reset of hist2 in one instruction!
+            s_hist[i] = atomicExch(&ws_hist2[i], 0u);
+        }
+        __syncthreads();
+
+        uint32_t min_k1 = __ldcg(&ws_meta[7]);
+        uint32_t max_k1 = __ldcg(&ws_meta[8]);
+        if (min_k1 == max_k1 && min_k1 != 0xFFFFFFFFu) {
+            // Every element in Pass-1 boundary bucket `b1` shares the exact same 32-bit key:
+            // jump straight to deterministic ascending tie-break (skips redundant Pass 2 & Pass 3 scans!).
+            thresh = min_k1;
+        } else {
+            radix_find_bucket_256(s_hist, 2048u, rem1, s_warp_buf, &s_found_b, &s_found_c, &s_rem_k);
+            uint32_t b2 = s_found_b;
+            uint32_t c2 = s_found_c;
+            uint32_t rem2 = s_rem_k;
+            uint32_t pref2 = pref1 | (b2 << 10u);
+
+#pragma unroll
+            for (uint32_t i = tid; i < 1024u; i += 256u) {
+                s_hist[i] = 0u;
+            }
+            __syncthreads();
+
+            if (c1 <= kQsaRadixMultiCandCap) {
+                uint32_t n_cand = __ldcg(&ws_meta[5]);
+                for (uint32_t i = tid; i < n_cand; i += 256u) {
+                    uint32_t key = __ldcg(&ws_cand_key[i]);
+                    uint32_t mid11 = (key >> 10u) & 0x7FFu;
+                    if (mid11 > b2 || (mid11 == b2 && c2 == rem2)) {
+                        uint32_t pos = atomicAdd(&s_write_cnt, 1u);
+                        if (pos < kQsaGroupBudget) {
+                            s_dst[pos] = static_cast<int32_t>(__ldcg(&ws_cand_idx[i]));
+                        }
+                    } else if (mid11 == b2) {
+                        atomicAdd(&s_hist[key & 0x3FFu], 1u);
+                    }
+                }
+                __syncthreads();
+
+                if (c2 == rem2) {
+                    done = true;
+                } else {
+                    radix_find_bucket_256(s_hist, 1024u, rem2, s_warp_buf, &s_found_b, &s_found_c, &s_rem_k);
+                    uint32_t b3 = s_found_b;
+                    uint32_t c3 = s_found_c;
+                    uint32_t rem3 = s_rem_k;
+                    thresh = pref2 | b3;
+
+                    for (uint32_t i = tid; i < n_cand; i += 256u) {
+                        uint32_t key = __ldcg(&ws_cand_key[i]);
+                        if ((key >> 10u) == (pref2 >> 10u)) {
+                            if (key > thresh || (key == thresh && c3 == rem3)) {
+                                uint32_t pos = atomicAdd(&s_write_cnt, 1u);
+                                if (pos < kQsaGroupBudget) {
+                                    s_dst[pos] = static_cast<int32_t>(__ldcg(&ws_cand_idx[i]));
+                                }
+                            }
+                        }
+                    }
+                    __syncthreads();
+                    done = (c3 == rem3);
+                }
+            } else {
+                auto pass2_item = [&](uint32_t g, float sc) {
+                    uint32_t key = float_to_sortable_u32(sc);
+                    if ((key >> 21u) == b1) {
+                        uint32_t mid11 = (key >> 10u) & 0x7FFu;
+                        if (mid11 > b2 || (mid11 == b2 && c2 == rem2)) {
+                            uint32_t pos = atomicAdd(&s_write_cnt, 1u);
+                            if (pos < kQsaGroupBudget) {
+                                s_dst[pos] = static_cast<int32_t>(g);
+                            }
+                        } else if (mid11 == b2) {
+                            atomicAdd(&s_hist[key & 0x3FFu], 1u);
+                        }
+                    }
+                };
+                if (aligned_sc) {
+                    uint32_t vec_n = complete_groups >> 2u;
+                    const float4* sc4 = reinterpret_cast<const float4*>(sc_row);
+                    for (uint32_t vi = tid; vi < vec_n; vi += 256u) {
+                        float4 v = sc4[vi];
+                        uint32_t g0 = vi << 2u;
+                        pass2_item(g0 + 0u, v.x);
+                        pass2_item(g0 + 1u, v.y);
+                        pass2_item(g0 + 2u, v.z);
+                        pass2_item(g0 + 3u, v.w);
+                    }
+                    uint32_t tail_g = (vec_n << 2u) + tid;
+                    if (tail_g < complete_groups) {
+                        pass2_item(tail_g, sc_row[tail_g]);
+                    }
+                } else {
+                    for (uint32_t g = tid; g < complete_groups; g += 256u) {
+                        pass2_item(g, sc_row[g]);
+                    }
+                }
+                __syncthreads();
+
+                if (c2 == rem2) {
+                    done = true;
+                } else {
+                    radix_find_bucket_256(s_hist, 1024u, rem2, s_warp_buf, &s_found_b, &s_found_c, &s_rem_k);
+                    uint32_t b3 = s_found_b;
+                    uint32_t c3 = s_found_c;
+                    uint32_t rem3 = s_rem_k;
+                    thresh = pref2 | b3;
+
+                    auto pass3_item = [&](uint32_t g, float sc) {
+                        uint32_t key = float_to_sortable_u32(sc);
+                        if ((key >> 10u) == (pref2 >> 10u)) {
+                            if (key > thresh || (key == thresh && c3 == rem3)) {
+                                uint32_t pos = atomicAdd(&s_write_cnt, 1u);
+                                if (pos < kQsaGroupBudget) {
+                                    s_dst[pos] = static_cast<int32_t>(g);
+                                }
+                            }
+                        }
+                    };
+                    if (aligned_sc) {
+                        uint32_t vec_n = complete_groups >> 2u;
+                        const float4* sc4 = reinterpret_cast<const float4*>(sc_row);
+                        for (uint32_t vi = tid; vi < vec_n; vi += 256u) {
+                            float4 v = sc4[vi];
+                            uint32_t g0 = vi << 2u;
+                            pass3_item(g0 + 0u, v.x);
+                            pass3_item(g0 + 1u, v.y);
+                            pass3_item(g0 + 2u, v.z);
+                            pass3_item(g0 + 3u, v.w);
+                        }
+                        uint32_t tail_g = (vec_n << 2u) + tid;
+                        if (tail_g < complete_groups) {
+                            pass3_item(tail_g, sc_row[tail_g]);
+                        }
+                    } else {
+                        for (uint32_t g = tid; g < complete_groups; g += 256u) {
+                            pass3_item(g, sc_row[g]);
+                        }
+                    }
+                    __syncthreads();
+                    done = (c3 == rem3);
+                }
+            }
+        }
+    }
+
+    if (!done) {
+        uint32_t wpos = s_write_cnt;
+        for (uint32_t g_base = 0u; g_base < complete_groups && wpos < kQsaGroupBudget; g_base += 256u) {
+            uint32_t g = g_base + tid;
+            bool match = (g < complete_groups) && (float_to_sortable_u32(sc_row[g]) == thresh);
+            uint32_t mask = __ballot_sync(0xFFFFFFFFu, match);
+            uint32_t lane_off = __popc(mask & ((1u << lane) - 1u));
+            uint32_t warp_cnt = __popc(mask);
+            if (lane == 0u) {
+                s_warp_buf[warp_id] = warp_cnt;
+            }
+            __syncthreads();
+
+            uint32_t warp_off = 0u;
+            uint32_t blk_cnt = 0u;
+#pragma unroll
+            for (uint32_t w = 0u; w < 8u; ++w) {
+                if (w < warp_id) {
+                    warp_off += s_warp_buf[w];
+                }
+                blk_cnt += s_warp_buf[w];
+            }
+            if (match) {
+                uint32_t out_i = wpos + warp_off + lane_off;
+                if (out_i < kQsaGroupBudget) {
+                    s_dst[out_i] = static_cast<int32_t>(g);
+                }
+            }
+            wpos += blk_cnt;
             __syncthreads();
         }
     }
+
+    int32_t* dst = a.topk_groups + static_cast<uint64_t>(t) * kQsaGroupBudget;
+    bitonic_sort_512_256(s_dst, dst, tid);
 }
 
 // Online-softmax GQA sparse/dense causal attention + sigmoid output gating.

@@ -1254,6 +1254,50 @@ def test_gpu_qsa_ops(cu: CudaDriver, rng: np.random.Generator) -> None:
                     ref_1 = np.frombuffer(cu.copy_dtoh(d_tkg1, 512 * 4), dtype=np.int32)
                     assert np.array_equal(got_g[ti], ref_1), f"FP8 chunked long-ctx prefill indexer not bit-exact at ti={ti}!"
 
+    # Part C3: Adaptive multi-CTA parallel radix top-512 (`qsa_indexer_radix_p1` + `qsa_indexer_radix_p2`)
+    # Bit-exact parity vs single-CTA `qsa_indexer_radix_topk` across 4K, 32K, 128K, 1M (262,144 groups) + ties + 3x self-reset!
+    max_g_1m = 262144
+    n_tok_m = 5
+    sc_1m = rng.uniform(0.0, 20.0, size=(n_tok_m, max_g_1m)).astype(np.float32)
+    # Row 3: massive tie at boundary (thousands of identical scores); Row 4: sparse positive + 262K exact zeros
+    sc_1m[3, 100:5000] = 12.5
+    sc_1m[4, :] = 0.0
+    sc_1m[4, [7, 500, 12345, 200000, 260000]] = np.array([3.5, 1.2, 8.8, 0.5, 4.1], dtype=np.float32)
+    d_sc_1m = cu.alloc(sc_1m.nbytes)
+    d_rws = cu.alloc(8 * 12832 * 4)
+    d_pos_m = cu.alloc(n_tok_m * 4)
+    d_tkg_ref = cu.alloc(n_tok_m * 512 * 4)
+    d_tkc_ref = cu.alloc(n_tok_m * 4)
+    d_tkg_par = cu.alloc(n_tok_m * 512 * 4)
+    d_tkc_par = cu.alloc(n_tok_m * 4)
+    cu.copy_htod(d_sc_1m, sc_1m.tobytes())
+    cu.copy_htod(d_rws, bytes(8 * 12832 * 4))
+    pos_m = np.array([1500, 4095, 131071, 1048575, 1048575], dtype=np.int32)
+    cu.copy_htod(d_pos_m, pos_m.tobytes())
+    pack_ref = struct.pack(
+        "<QQQQQQQQQQIIIIIIQQQII",
+        0, 0, d_pos_m, d_slot, 0, 0, 0, d_sc_1m, d_tkg_ref, d_tkc_ref,
+        0, 1, max_g_1m, n_tok_m, 0, 1, 0, 0, 0, 0, 0,
+    )
+    pack_par = struct.pack(
+        "<QQQQQQQQQQIIIIIIQQQII",
+        0, 0, d_pos_m, d_slot, 0, 0, 0, d_sc_1m, d_tkg_par, d_tkc_par,
+        0, 1, max_g_1m, n_tok_m, 0, 1, 0, 0, 0, 0, 0,
+    )
+    cu.launch("qwen4_qsa", "qsa_indexer_radix_topk", (n_tok_m, 1, 1), (512, 1, 1), [(ctypes.c_ubyte * 136)(*pack_ref)])
+    for rep in range(3):
+        p_arr = (ctypes.c_ubyte * 136)(*pack_par)
+        cu.launch("qwen4_qsa", "qsa_indexer_radix_p1", (n_tok_m, 32, 1), (256, 1, 1), [p_arr, ctypes.c_uint64(d_rws)])
+        cu.launch("qwen4_qsa", "qsa_indexer_radix_p2", (n_tok_m, 32, 1), (256, 1, 1), [p_arr, ctypes.c_uint64(d_rws)])
+        cu.synchronize()
+        got_c_par = np.frombuffer(cu.copy_dtoh(d_tkc_par, n_tok_m * 4), dtype=np.int32)
+        ref_c_par = np.frombuffer(cu.copy_dtoh(d_tkc_ref, n_tok_m * 4), dtype=np.int32)
+        assert np.array_equal(got_c_par, ref_c_par), f"multi-CTA radix count mismatch rep={rep}: {got_c_par} vs {ref_c_par}"
+        got_g_par = np.frombuffer(cu.copy_dtoh(d_tkg_par, n_tok_m * 512 * 4), dtype=np.int32).reshape(n_tok_m, 512)
+        ref_g_par = np.frombuffer(cu.copy_dtoh(d_tkg_ref, n_tok_m * 512 * 4), dtype=np.int32).reshape(n_tok_m, 512)
+        for ti in (1, 2, 3, 4):
+            assert np.array_equal(got_g_par[ti], ref_g_par[ti]), f"multi-CTA radix top-512 mismatch rep={rep} ti={ti}"
+
     # Part D: GQA 8:1 BF16 MMA attention (`qsa_sparse_gqa_attn_mma` + `qsa_sparse_gqa_reduce_gate` +
     # `qsa_sparse_gqa_prefill_mma`): dense pos=0..4, split_k=1/8/32, sparse union, dual-tier KV spill,
     # and bit-exact chunk invariance (8 vs 4+4)!

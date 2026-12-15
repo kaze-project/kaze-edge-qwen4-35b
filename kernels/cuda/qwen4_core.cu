@@ -1415,8 +1415,8 @@ __global__ void silu_mul_bf16_interleaved(const __nv_bfloat16* __restrict__ gate
 
 // Zero-initialize a small `u32` carry buffer once during `init`.
 __global__ void init_zero_u32(uint32_t* buf, uint32_t n) {
-    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx < n) {
+    uint32_t stride = gridDim.x * blockDim.x;
+    for (uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x; idx < n; idx += stride) {
         buf[idx] = 0u;
     }
 }

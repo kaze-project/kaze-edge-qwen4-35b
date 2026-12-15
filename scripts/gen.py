@@ -1326,6 +1326,7 @@ def build_step_calls(
                         {"buf": "seq_len"},
                         {"buf": "page_table"},
                         {"u32": 1} if stage_for_spec_commit else {"var": "seqs"},
+                        {"buf": "qsa_radix_ws"},
                     ],
                 }
             )
@@ -2804,6 +2805,17 @@ def generate_qwen4_manifest(
             "align": 64,
         },
     )
+    mb.add_buffer(
+        "qsa_radix_ws",
+        {
+            "arena": "vram",
+            "dtype": "u32",
+            "shape": [8, 12832],
+            "kind": "carry",
+            "preserve_on_reset": True,
+            "align": 128,
+        },
+    )
     if has_fp8_weights:
         mb.add_buffer(
             "const_one_f32",
@@ -3380,8 +3392,8 @@ def generate_qwen4_manifest(
                     {
                         "module": "qwen4_core",
                         "entry": "init_zero_u32",
-                        "grid": [1, 1, 1],
-                        "block": [64, 1, 1],
+                        "grid": [64, 1, 1],
+                        "block": [256, 1, 1],
                     }
                 ]
             },
@@ -5000,6 +5012,7 @@ def generate_qwen4_manifest(
                 "in buffer<i32>@vram",
                 "in buffer<u32>@vram",
                 "u32",
+                "inout buffer<u32>@vram",
             ],
             "impl": {
                 "launches": [
@@ -5011,6 +5024,24 @@ def generate_qwen4_manifest(
                         "block": [128, 1, 1],
                         "when": {"var": "tokens", "max": 8},
                         "args": [qsa_idx_pack],
+                    },
+                    {
+                        "module": "qwen4_qsa",
+                        "entry": "qsa_indexer_radix_p1",
+                        "params": ["bytes<136>", "inout buffer<u32>@vram"],
+                        "grid": ["tokens", 32, 1],
+                        "block": [256, 1, 1],
+                        "when": {"var": "tokens", "max": 8},
+                        "args": [qsa_idx_pack, {"param": 16}],
+                    },
+                    {
+                        "module": "qwen4_qsa",
+                        "entry": "qsa_indexer_radix_p2",
+                        "params": ["bytes<136>", "inout buffer<u32>@vram"],
+                        "grid": ["tokens", 32, 1],
+                        "block": [256, 1, 1],
+                        "when": {"var": "tokens", "max": 8},
+                        "args": [qsa_idx_pack, {"param": 16}],
                     },
                     {
                         "module": "qwen4_qsa",
@@ -5027,6 +5058,7 @@ def generate_qwen4_manifest(
                         "params": ["bytes<136>"],
                         "grid": ["tokens", 1, 1],
                         "block": [512, 1, 1],
+                        "when": {"var": "tokens", "min": 9},
                         "args": [qsa_idx_pack],
                     },
                     {
@@ -6562,6 +6594,15 @@ def generate_qwen4_manifest(
             "args": [
                 {"buf": "gemm_sync_cnt"},
                 {"u32": 64},
+            ],
+        },
+        {
+            "label": "init_qsa_radix_ws",
+            "op": "init_zero_u32",
+            "preserve_on_reset": True,
+            "args": [
+                {"buf": "qsa_radix_ws"},
+                {"u32": 8 * 12832},
             ],
         },
     ]
