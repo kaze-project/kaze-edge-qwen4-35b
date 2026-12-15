@@ -1732,6 +1732,22 @@ __global__ void moe_topk_plan_and_publish(MoePlanArgs a) {
     moe_plan_and_publish_core<true>(a, reinterpret_cast<const float*>(a.top_ids));
 }
 
+// Device-adaptive-K wrapper for `moe_topk_plan_and_publish` (`spec_decode` single-graph adaptive draft shaping).
+// Clamps `a.tokens` to `*active_k` in `[1..a.tokens]` so all downstream routed MoE kernels automatically skip inactive
+// tokens without recapturing the CUDA Graph! Grid: (1, 1, 1), Block: (256, 1, 1).
+__global__ void moe_topk_plan_and_publish_ak(MoePlanArgs a, const int32_t* active_k) {
+    if (a.tokens == 0u || a.tokens > 8u) {
+        return;
+    }
+    if (active_k != nullptr) {
+        int32_t ak = active_k[0];
+        if (ak >= 1 && static_cast<uint32_t>(ak) < a.tokens) {
+            a.tokens = static_cast<uint32_t>(ak);
+        }
+    }
+    moe_plan_and_publish_core<true>(a, reinterpret_cast<const float*>(a.top_ids));
+}
+
 // Ring hardware DMA Copy Engine worker doorbell (`dma` topology only).
 // Grid: (1, 1, 1), Block: (1, 1, 1).
 __global__ void moe_trigger_dma(const Qwen4GpuMoePlan* gpu_plan, uint64_t* mb_dma_done, uint64_t* mb_dma_ready,

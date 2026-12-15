@@ -821,6 +821,7 @@ def build_step_calls(
     use_dflash_fp8: bool = False,
     target_fp8_groups: frozenset[str] = frozenset(),
     target_w8_dtype: str = "q8b128",
+    output_tokens_stride: int = 1,
 ) -> list[dict[str, Any]]:
     calls: list[dict[str, Any]] = []
     has_ple = num_layers >= 2
@@ -1168,6 +1169,7 @@ def build_step_calls(
                         {"u32": commit_state},
                         *(({"buf": "gdn_wy_ws"},) if is_prefill else ()),
                         *(({"buf": "cu_seqlens"}, {"var": "seqs"}) if gdn_rec_op == "gdn_recurrence_decode_f32" else ()),
+                        *(({"buf": "d_active_k"},) if stage_for_spec_commit else ()),
                     ],
                 }
             )
@@ -1230,7 +1232,7 @@ def build_step_calls(
             calls.append(
                 {
                     "label": f"l{layer}.qsa.qk_norm_rope",
-                    "op": "qsa_qk_norm_rope_cache",
+                    "op": "qsa_qk_norm_rope_cache_ak" if stage_for_spec_commit else "qsa_qk_norm_rope_cache",
                     "lane": 0,
                     "args": [
                         {"buf": "qsa_qkv_idx"},
@@ -1251,6 +1253,7 @@ def build_step_calls(
                         {"buf": "seq_len"},
                         {"buf": "page_table"},
                         {"u32": 1} if stage_for_spec_commit else {"var": "seqs"},
+                        *(({"buf": "d_active_k"},) if stage_for_spec_commit else ()),
                     ],
                 }
             )
@@ -1307,7 +1310,7 @@ def build_step_calls(
             calls.append(
                 {
                     "label": f"l{layer}.qsa.idx_topk",
-                    "op": "qsa_indexer_score_topk",
+                    "op": "qsa_indexer_score_topk_ak" if stage_for_spec_commit else "qsa_indexer_score_topk",
                     "lane": 0,
                     "args": [
                         {"buf": "qsa_qkv_idx", "offset": qsa_idx_off},
@@ -1327,13 +1330,18 @@ def build_step_calls(
                         {"buf": "page_table"},
                         {"u32": 1} if stage_for_spec_commit else {"var": "seqs"},
                         {"buf": "qsa_radix_ws"},
+                        *(({"buf": "d_active_k"},) if stage_for_spec_commit else ()),
                     ],
                 }
             )
             calls.append(
                 {
                     "label": f"l{layer}.qsa.sparse_attn",
-                    "op": "qsa_sparse_gqa_attn_and_gate_prefill" if is_prefill else "qsa_sparse_gqa_attn_and_gate",
+                    "op": (
+                        "qsa_sparse_gqa_attn_and_gate_prefill"
+                        if is_prefill
+                        else ("qsa_sparse_gqa_attn_and_gate_ak" if stage_for_spec_commit else "qsa_sparse_gqa_attn_and_gate")
+                    ),
                     "lane": 0,
                     "args": [
                         {"buf": "qsa_q"},
@@ -1352,6 +1360,7 @@ def build_step_calls(
                         {"buf": "seq_len"},
                         {"buf": "page_table"},
                         {"u32": 1} if stage_for_spec_commit else {"var": "seqs"},
+                        *(({"buf": "d_active_k"},) if stage_for_spec_commit else ()),
                     ],
                 }
             )
@@ -1446,7 +1455,7 @@ def build_step_calls(
             calls.append(
                 {
                     "label": f"l{layer}.moe.topk_plan_publish",
-                    "op": "moe_topk_plan_and_publish",
+                    "op": "moe_topk_plan_and_publish_ak" if stage_for_spec_commit else "moe_topk_plan_and_publish",
                     "lane": 0,
                     "triggers_worker": "cpu_moe_worker",
                     "bypass_signals": ["mb.cpu_done"],
@@ -1468,6 +1477,7 @@ def build_step_calls(
                         {"u32": layer},
                         tok_arg,
                         {"u32": write_dma},
+                        *(({"buf": "d_active_k"},) if stage_for_spec_commit else ()),
                     ],
                 }
             )
@@ -1775,6 +1785,28 @@ def build_step_calls(
                     ],
                 }
             )
+        calls.append(
+            {
+                "label": "gpu_sample_logits",
+                "op": "gpu_sample_logits_split32",
+                "lane": 0,
+                "args": [
+                    {"buf": "out_logits"},
+                    {"buf": "sampling_temperature"},
+                    {"buf": "sampling_top_k"},
+                    {"buf": "sampling_top_p"},
+                    {"buf": "sampling_min_p"},
+                    {"buf": "sampling_seed"},
+                    {"buf": "seq_len"},
+                    {"buf": "output_tokens"},
+                    {"buf": "sample_ws_max"},
+                    {"buf": "sample_ws_id"},
+                    {"buf": "sample_done_cnt"},
+                    lm_m_arg,
+                    {"u32": output_tokens_stride},
+                ],
+            }
+        )
     return calls
 
 
@@ -2072,7 +2104,7 @@ def build_spec_decode_calls(
         calls.append(
             {
                 "label": "df.selector_walk",
-                "op": "dflash_selector_walk_fp8",
+                "op": "dflash_selector_walk_fp8_stoch",
                 "lane": 0,
                 "args": [
                     {"buf": "df_cand_ids"},
@@ -2084,6 +2116,13 @@ def build_spec_decode_calls(
                     {"buf": "w.df.sel_succ.scale"},
                     {"buf": "token_ids"},
                     {"buf": "spec_tokens"},
+                    {"buf": "sampling_temperature"},
+                    {"buf": "sampling_top_k"},
+                    {"buf": "sampling_seed"},
+                    {"buf": "position"},
+                    {"buf": "df_draft_cand_probs"},
+                    {"buf": "df_draft_chosen_prob"},
+                    {"buf": "d_active_k"},
                 ],
             }
         )
@@ -2091,7 +2130,7 @@ def build_spec_decode_calls(
         calls.append(
             {
                 "label": "df.selector_walk",
-                "op": "dflash_selector_walk",
+                "op": "dflash_selector_walk_stoch",
                 "lane": 0,
                 "args": [
                     {"buf": "df_cand_ids"},
@@ -2101,6 +2140,13 @@ def build_spec_decode_calls(
                     {"buf": "w.df.sel_succ"},
                     {"buf": "token_ids"},
                     {"buf": "spec_tokens"},
+                    {"buf": "sampling_temperature"},
+                    {"buf": "sampling_top_k"},
+                    {"buf": "sampling_seed"},
+                    {"buf": "position"},
+                    {"buf": "df_draft_cand_probs"},
+                    {"buf": "df_draft_chosen_prob"},
+                    {"buf": "d_active_k"},
                 ],
             }
         )
@@ -2163,21 +2209,43 @@ def build_spec_decode_calls(
         )
     calls.append(
         {
-            "label": "spec.verify_argmax",
-            "op": "dflash_verify_argmax",
+            "label": "spec.verify_sample",
+            "op": "dflash_verify_sample_split16",
             "lane": 0,
-            "args": [{"buf": "spec_verify_logits"}, {"buf": "spec_verify_pred"}],
+            "args": [
+                {"buf": "spec_verify_logits"},
+                {"buf": "spec_tokens"},
+                {"buf": "df_cand_ids"},
+                {"buf": "df_draft_cand_probs"},
+                {"buf": "df_draft_chosen_prob"},
+                {"buf": "sampling_temperature"},
+                {"buf": "sampling_top_k"},
+                {"buf": "sampling_top_p"},
+                {"buf": "sampling_min_p"},
+                {"buf": "sampling_seed"},
+                {"buf": "position"},
+                {"buf": "d_active_k"},
+                {"buf": "spec_verify_pred"},
+                {"buf": "spec_verify_accept"},
+                {"buf": "spec_verify_ws_max"},
+                {"buf": "spec_verify_ws_id"},
+                {"buf": "spec_verify_done_cnt"},
+            ],
         }
     )
     calls.append(
         {
             "label": "spec.finalize_accept",
-            "op": "dflash_finalize_accept",
+            "op": "dflash_finalize_accept_stoch",
             "lane": 0,
             "args": [
                 {"buf": "spec_tokens"},
                 {"buf": "spec_verify_pred"},
+                {"buf": "spec_verify_accept"},
                 {"buf": "spec_verify_logits"},
+                {"buf": "sampling_temperature"},
+                {"buf": "sampling_top_k"},
+                {"buf": "d_active_k"},
                 {"buf": "output_tokens"},
                 {"buf": "accepted_count"},
                 {"buf": "out_logits"},
@@ -2278,6 +2346,7 @@ def generate_qwen4_manifest(
     cpu_workers_override: int | None = None,
     numa_override: str | None = None,
     ple_tier_override: str | None = None,
+    adaptive_draft_thresh_override: float | None = None,
 ) -> dict[str, Any]:
     num_layers = int(num_layers_override or profile_cfg.get("num_layers", 40))
     topology = str(topology_override or profile_cfg.get("topology", "uva")).strip().lower()
@@ -2363,6 +2432,11 @@ def generate_qwen4_manifest(
     use_dflash_fp8 = has_dflash and (dflash_dtype == "fp8_e4m3")
     has_fp8_weights = use_dflash_fp8 or use_target_fp8
     has_q8_weights = use_target_q8
+    adaptive_draft_thresh = float(
+        adaptive_draft_thresh_override
+        if adaptive_draft_thresh_override is not None
+        else profile_cfg.get("adaptive_draft_thresh", 0.08)
+    )
 
     if num_qsa == 0 or num_gdn == 0:
         raise SystemExit(f"Profile `{profile_name}` must include both GDN and QSA layers (got num_layers={num_layers}).")
@@ -2750,17 +2824,34 @@ def generate_qwen4_manifest(
             "fill": "logits",
         },
     )
-    if has_dflash:
+    for sb_name, sb_dtype, sb_fill in (
+        ("sampling_temperature", "f32", "temperature"),
+        ("sampling_top_k", "i32", "top_k"),
+        ("sampling_top_p", "f32", "top_p"),
+        ("sampling_min_p", "f32", "min_p"),
+        ("sampling_seed", "i64", "seed"),
+    ):
         mb.add_buffer(
-            "output_tokens",
+            sb_name,
             {
                 "arena": "vram",
-                "dtype": "i64",
-                "shape": ["seqs", "DFLASH_BLOCK"],
-                "kind": "output",
-                "fill": "output_tokens",
+                "dtype": sb_dtype,
+                "shape": ["seqs"],
+                "kind": "input",
+                "fill": sb_fill,
             },
         )
+    mb.add_buffer(
+        "output_tokens",
+        {
+            "arena": "vram",
+            "dtype": "i64",
+            "shape": ["seqs", "DFLASH_BLOCK"] if has_dflash else ["seqs"],
+            "kind": "output",
+            "fill": "output_tokens",
+        },
+    )
+    if has_dflash:
         mb.add_buffer(
             "accepted_count",
             {
@@ -2836,6 +2927,48 @@ def generate_qwen4_manifest(
             "align": 128,
         },
     )
+    mb.add_buffer(
+        "sample_done_cnt",
+        {
+            "arena": "vram",
+            "dtype": "u32",
+            "shape": [max_seqs],
+            "kind": "carry",
+            "preserve_on_reset": True,
+            "align": 64,
+        },
+    )
+    mb.add_buffer(
+        "sample_ws_max",
+        {"arena": "vram", "dtype": "f32", "shape": [max_seqs, 32], "kind": "workspace", "align": 64},
+    )
+    mb.add_buffer(
+        "sample_ws_id",
+        {"arena": "vram", "dtype": "i32", "shape": [max_seqs, 32], "kind": "workspace", "align": 64},
+    )
+    if has_dflash:
+        mb.add_buffer(
+            "spec_verify_done_cnt",
+            {
+                "arena": "vram",
+                "dtype": "u32",
+                "shape": ["DFLASH_BLOCK"],
+                "kind": "carry",
+                "preserve_on_reset": True,
+                "align": 64,
+            },
+        )
+        mb.add_buffer(
+            "d_active_k",
+            {
+                "arena": "vram",
+                "dtype": "i32",
+                "shape": [1],
+                "kind": "carry",
+                "preserve_on_reset": True,
+                "align": 64,
+            },
+        )
     if has_fp8_weights:
         mb.add_buffer(
             "const_one_f32",
@@ -2955,9 +3088,14 @@ def generate_qwen4_manifest(
             ("df_hidden_r", "bf16", ["DFLASH_PRED_ROWS", "DFLASH_SEL_RANK"]),
             ("df_cand_ids", "i64", ["DFLASH_PRED_ROWS", "DFLASH_TOP_K"]),
             ("df_cand_vals", "f32", ["DFLASH_PRED_ROWS", "DFLASH_TOP_K"]),
+            ("df_draft_cand_probs", "f32", ["DFLASH_PRED_ROWS", "DFLASH_TOP_K"]),
+            ("df_draft_chosen_prob", "f32", ["DFLASH_PRED_ROWS"]),
             ("spec_tokens", "i64", ["DFLASH_BLOCK"]),
             ("spec_verify_logits", "f32", ["DFLASH_BLOCK", "VOCAB"]),
             ("spec_verify_pred", "i64", ["DFLASH_BLOCK"]),
+            ("spec_verify_accept", "u32", ["DFLASH_BLOCK"]),
+            ("spec_verify_ws_max", "f32", ["DFLASH_BLOCK", 16]),
+            ("spec_verify_ws_id", "i32", ["DFLASH_BLOCK", 16]),
             ("spec_gdn_qkv", "bf16", ["NUM_GDN_LAYERS", "DFLASH_BLOCK", "GDN_CONV_DIM"]),
             ("spec_gdn_qkv_conv", "bf16", ["NUM_GDN_LAYERS", "DFLASH_BLOCK", "GDN_CONV_DIM"]),
             ("spec_gdn_a", "bf16", ["NUM_GDN_LAYERS", "DFLASH_BLOCK", "GDN_V_HEADS"]),
@@ -3415,6 +3553,78 @@ def generate_qwen4_manifest(
                         "entry": "init_zero_u32",
                         "grid": [64, 1, 1],
                         "block": [256, 1, 1],
+                    }
+                ]
+            },
+        },
+    )
+    if has_dflash:
+        mb.add_op(
+            "init_i32_scalar",
+            {
+                "params": ["out buffer<i32>@vram", "i32"],
+                "impl": {
+                    "launches": [
+                        {
+                            "module": "qwen4_core",
+                            "entry": "init_i32_scalar",
+                            "grid": [1, 1, 1],
+                            "block": [1, 1, 1],
+                        }
+                    ]
+                },
+            },
+        )
+    mb.add_op(
+        "gpu_sample_logits_split32",
+        {
+            "params": [
+                "in buffer<f32>@vram",
+                "in buffer<f32>@vram",
+                "in buffer<i32>@vram",
+                "in buffer<f32>@vram",
+                "in buffer<f32>@vram",
+                "in buffer<i64>@vram",
+                "in buffer<i32>@vram",
+                "out buffer<i64>@vram",
+                "inout buffer<f32>@vram",
+                "inout buffer<i32>@vram",
+                "inout buffer<u32>@vram",
+                "u32",
+                "u32",
+            ],
+            "impl": {
+                "launches": [
+                    {
+                        "module": "qwen4_core",
+                        "entry": "gpu_sample_logits_split32",
+                        "params": ["bytes<104>"],
+                        "grid": ["seqs", 32, 1],
+                        "block": [256, 1, 1],
+                        "args": [
+                            {
+                                "pack": {
+                                    "size": 104,
+                                    "fields": [
+                                        {"at": 0, "param": 0},
+                                        {"at": 8, "param": 1},
+                                        {"at": 16, "param": 2},
+                                        {"at": 24, "param": 3},
+                                        {"at": 32, "param": 4},
+                                        {"at": 40, "param": 5},
+                                        {"at": 48, "param": 6},
+                                        {"at": 56, "param": 7},
+                                        {"at": 64, "param": 8},
+                                        {"at": 72, "param": 9},
+                                        {"at": 80, "param": 10},
+                                        {"at": 88, "param": 11},
+                                        {"at": 92, "param": 12},
+                                        {"at": 96, "constant": "VOCAB"},
+                                        {"at": 100, "u32": 0},
+                                    ],
+                                }
+                            }
+                        ],
                     }
                 ]
             },
@@ -4672,6 +4882,7 @@ def generate_qwen4_manifest(
                     "u32",
                     "u32",
                     "u32",
+                    "in buffer<i32>@vram",
                 ],
                 "impl": {
                     "launches": [
@@ -4686,12 +4897,12 @@ def generate_qwen4_manifest(
                         },
                         {
                             "module": "qwen4_gdn",
-                            "entry": "gdn_recurrence_vsplit_f32",
-                            "params": ["bytes<144>"],
+                            "entry": "gdn_recurrence_vsplit_f32_ak",
+                            "params": ["bytes<144>", "in buffer<i32>@vram"],
                             "grid": [GDN_V_HEADS, 4, 1],
                             "block": [256, 1, 1],
                             "when": {"var": "tokens", "min": 2},
-                            "args": [gdn_rec_pack],
+                            "args": [gdn_rec_pack, {"param": 14}],
                         },
                         {
                             "module": "qwen4_gdn",
@@ -4880,6 +5091,77 @@ def generate_qwen4_manifest(
             },
         },
     )
+    if has_dflash:
+        mb.add_op(
+            "qsa_qk_norm_rope_cache_ak",
+            {
+                "params": [
+                    "in buffer<bf16>@vram",
+                    "in buffer<bf16>@vram",
+                    "in buffer<bf16>@vram",
+                    "in buffer<bf16>@vram",
+                    "in buffer<bf16>@vram",
+                    "in buffer<i32>@vram",
+                    "in buffer<i32>@vram",
+                    "inout state@vram_vmm",
+                    "inout state@ram_pool",
+                    "in buffer<u64>@vram",
+                    "out buffer<bf16>@vram",
+                    "out buffer<bf16>@vram",
+                    "u32",
+                    "u32",
+                    "in buffer<i32>@vram",
+                    "in buffer<i32>@vram",
+                    "in buffer<u32>@vram",
+                    "u32",
+                    "in buffer<i32>@vram",
+                ],
+                "impl": {
+                    "launches": [
+                        {
+                            "module": "qwen4_qsa",
+                            "entry": f"{qsa_prep_entry}_ak",
+                            "params": ["bytes<152>", "in buffer<i32>@vram"],
+                            "grid": ["tokens", QSA_Q_HEADS + QSA_KV_HEADS, 1],
+                            "block": [QSA_HEAD_DIM, 1, 1],
+                            "args": [
+                                {
+                                    "pack": {
+                                        "size": 152,
+                                        "fields": [
+                                            {"at": 0, "param": 0},
+                                            {"at": 8, "param": 1},
+                                            {"at": 16, "param": 2},
+                                            {"at": 24, "param": 3},
+                                            {"at": 32, "param": 4},
+                                            {"at": 40, "param": 5},
+                                            {"at": 48, "param": 6},
+                                            {"at": 56, "param": 7},
+                                            {"at": 64, "param": 8},
+                                            {"at": 72, "param": 9},
+                                            {"at": 80, "param": 10},
+                                            {"at": 88, "param": 11},
+                                            {"at": 96, "param": 12},
+                                            {"at": 100, "constant": "NUM_QSA_LAYERS"},
+                                            {"at": 104, "param": 13},
+                                            {"at": 108, "constant": "MAX_CONTEXT"},
+                                            {"at": 112, "constant": "QSA_QKV_IDX"},
+                                            {"at": 116, "constant": "QSA_QKV_IDX"},
+                                            {"at": 120, "param": 14},
+                                            {"at": 128, "param": 15},
+                                            {"at": 136, "param": 16},
+                                            {"at": 144, "param": 17},
+                                            {"at": 148, "constant": "MAX_PAGES"},
+                                        ],
+                                    }
+                                },
+                                {"param": 18},
+                            ],
+                        }
+                    ]
+                },
+            },
+        )
     mb.add_op(
         "qsa_indexer_update_k",
         {
@@ -5118,6 +5400,60 @@ def generate_qwen4_manifest(
             },
         },
     )
+    if has_dflash:
+        mb.add_op(
+            "qsa_indexer_score_topk_ak",
+            {
+                "params": [
+                    "in buffer<bf16>@vram",
+                    "in buffer<bf16>@vram",
+                    "in buffer<i32>@vram",
+                    "in buffer<i32>@vram",
+                    "in state@vram_vmm",
+                    "in state@ram_pool",
+                    "in buffer<u64>@vram",
+                    "out buffer<f32>@vram",
+                    "out buffer<i32>@vram",
+                    "out buffer<i32>@vram",
+                    "u32",
+                    "u32",
+                    "in buffer<i32>@vram",
+                    "in buffer<i32>@vram",
+                    "in buffer<u32>@vram",
+                    "u32",
+                    "inout buffer<u32>@vram",
+                    "in buffer<i32>@vram",
+                ],
+                "impl": {
+                    "launches": [
+                        {
+                            "module": "qwen4_qsa",
+                            "entry": "qsa_indexer_score_split_fp8_ak" if use_fp8_idx else "qsa_indexer_score_split",
+                            "params": ["bytes<136>", "in buffer<i32>@vram"] if use_fp8_idx else ["bytes<136>"],
+                            "grid": ["seqs", 128, 1],
+                            "block": [128, 1, 1],
+                            "args": [qsa_idx_pack, {"param": 17}] if use_fp8_idx else [qsa_idx_pack],
+                        },
+                        {
+                            "module": "qwen4_qsa",
+                            "entry": "qsa_indexer_radix_p1_ak",
+                            "params": ["bytes<136>", "inout buffer<u32>@vram", "in buffer<i32>@vram"],
+                            "grid": ["tokens", 32, 1],
+                            "block": [256, 1, 1],
+                            "args": [qsa_idx_pack, {"param": 16}, {"param": 17}],
+                        },
+                        {
+                            "module": "qwen4_qsa",
+                            "entry": "qsa_indexer_radix_p2_ak",
+                            "params": ["bytes<136>", "inout buffer<u32>@vram", "in buffer<i32>@vram"],
+                            "grid": ["tokens", 32, 1],
+                            "block": [256, 1, 1],
+                            "args": [qsa_idx_pack, {"param": 16}, {"param": 17}],
+                        },
+                    ]
+                },
+            },
+        )
     qsa_mma_pack = {
         "pack": {
             "size": 144,
@@ -5248,6 +5584,65 @@ def generate_qwen4_manifest(
             },
         },
     )
+    if has_dflash:
+        mb.add_op(
+            "qsa_sparse_gqa_attn_and_gate_ak",
+            {
+                "params": [
+                    "in buffer<bf16>@vram",
+                    "in buffer<bf16>@vram",
+                    "in state@vram_vmm",
+                    "in state@ram_pool",
+                    "in buffer<u64>@vram",
+                    "in buffer<i32>@vram",
+                    "in buffer<i32>@vram",
+                    "in buffer<i32>@vram",
+                    "in buffer<i32>@vram",
+                    "out buffer<bf16>@vram",
+                    "u32",
+                    "u32",
+                    "in buffer<i32>@vram",
+                    "in buffer<i32>@vram",
+                    "in buffer<u32>@vram",
+                    "u32",
+                    "in buffer<i32>@vram",
+                ],
+                "scratch": {
+                    "partial_acc": {
+                        "arena": "vram",
+                        "dtype": "f32",
+                        "shape": [128, QSA_Q_HEADS, QSA_HEAD_DIM],
+                        "align": 64,
+                    },
+                    "partial_ml": {
+                        "arena": "vram",
+                        "dtype": "f32",
+                        "shape": [128, QSA_Q_HEADS, 2],
+                        "align": 64,
+                    },
+                },
+                "impl": {
+                    "launches": [
+                        {
+                            "module": "qwen4_qsa",
+                            "entry": f"{qsa_mma_entry}_ak",
+                            "params": ["bytes<144>", "in buffer<i32>@vram"],
+                            "grid": ["tokens", QSA_KV_HEADS, 8],
+                            "block": [128, 1, 1],
+                            "args": [qsa_mma_pack, {"param": 16}],
+                        },
+                        {
+                            "module": "qwen4_qsa",
+                            "entry": "qsa_sparse_gqa_reduce_gate_ak",
+                            "params": ["bytes<40>", "in buffer<i32>@vram"],
+                            "grid": ["tokens", QSA_Q_HEADS, 1],
+                            "block": [QSA_HEAD_DIM, 1, 1],
+                            "args": [qsa_reduce_pack(8), {"param": 16}],
+                        },
+                    ]
+                },
+            },
+        )
     qsa_prefill_pack = {
         "pack": {
             "size": 144,
@@ -5410,6 +5805,74 @@ def generate_qwen4_manifest(
             },
         },
     )
+    if has_dflash:
+        mb.add_op(
+            "moe_topk_plan_and_publish_ak",
+            {
+                "params": [
+                    "in buffer<bf16>@vram",
+                    "in buffer<f32>@vram",
+                    "in buffer<u64>@vram",
+                    "in buffer<u32>@vram",
+                    "inout buffer<i32>@vram",
+                    "inout buffer<i32>@vram",
+                    "inout buffer<u64>@vram",
+                    "inout buffer<u64>@vram",
+                    "out buffer<u8>@vram",
+                    "out buffer<u8>@mailbox",
+                    "out buffer<bf16>@mailbox",
+                    "out buffer<u64>@mailbox",
+                    "out buffer<u64>@mailbox",
+                    "out buffer<u64>@mailbox",
+                    "u32",
+                    "u32",
+                    "u32",
+                    "in buffer<i32>@vram",
+                ],
+                "impl": {
+                    "launches": [
+                        {
+                            "module": "qwen4_moe",
+                            "entry": "moe_topk_plan_and_publish_ak",
+                            "params": ["bytes<144>", "in buffer<i32>@vram"],
+                            "grid": [1, 1, 1],
+                            "block": [NUM_EXPERTS, 1, 1],
+                            "args": [
+                                {
+                                    "pack": {
+                                        "size": 144,
+                                        "fields": [
+                                            {"at": 0, "param": 0},
+                                            {"at": 8, "param": 1},
+                                            {"at": 16, "u64": 0},
+                                            {"at": 24, "param": 2},
+                                            {"at": 32, "param": 3},
+                                            {"at": 40, "param": 4},
+                                            {"at": 48, "param": 5},
+                                            {"at": 56, "param": 6},
+                                            {"at": 64, "param": 7},
+                                            {"at": 72, "param": 8},
+                                            {"at": 80, "param": 9},
+                                            {"at": 88, "param": 10},
+                                            {"at": 96, "param": 11},
+                                            {"at": 104, "param": 12},
+                                            {"at": 112, "param": 13},
+                                            {"at": 120, "param": 14},
+                                            {"at": 124, "param": 15},
+                                            {"at": 128, "constant": "MAX_CACHE_SLOTS"},
+                                            {"at": 132, "param": 16},
+                                            {"at": 136, "calib": "OFFLOAD_FRAC_Q16"},
+                                            {"at": 140, "u32": 0},
+                                        ],
+                                    }
+                                },
+                                {"param": 17},
+                            ],
+                        }
+                    ]
+                },
+            },
+        )
     mb.add_op(
         "moe_plan_and_publish",
         {
@@ -6232,7 +6695,7 @@ def generate_qwen4_manifest(
         )
         if use_dflash_fp8:
             mb.add_op(
-                "dflash_selector_walk_fp8",
+                "dflash_selector_walk_fp8_stoch",
                 {
                     "params": [
                         "in buffer<i64>@vram",
@@ -6244,19 +6707,26 @@ def generate_qwen4_manifest(
                         "in buffer<f32>@vram",
                         "in buffer<i64>@vram",
                         "out buffer<i64>@vram",
+                        "in buffer<f32>@vram",
+                        "in buffer<i32>@vram",
+                        "in buffer<i64>@vram",
+                        "in buffer<i32>@vram",
+                        "out buffer<f32>@vram",
+                        "out buffer<f32>@vram",
+                        "out buffer<i32>@vram",
                     ],
                     "impl": {
                         "launches": [
                             {
                                 "module": "qwen4_dflash2",
-                                "entry": "dflash_selector_walk_fp8",
-                                "params": ["bytes<80>"],
+                                "entry": "dflash_selector_walk_fp8_stoch",
+                                "params": ["bytes<144>"],
                                 "grid": [1, 1, 1],
                                 "block": [DFLASH_SEL_RANK, 1, 1],
                                 "args": [
                                     {
                                         "pack": {
-                                            "size": 80,
+                                            "size": 144,
                                             "fields": [
                                                 {"at": 0, "param": 0},
                                                 {"at": 8, "param": 1},
@@ -6267,7 +6737,16 @@ def generate_qwen4_manifest(
                                                 {"at": 48, "param": 6},
                                                 {"at": 56, "param": 7},
                                                 {"at": 64, "param": 8},
-                                                {"at": 72, "u64": 0},
+                                                {"at": 72, "param": 9},
+                                                {"at": 80, "param": 10},
+                                                {"at": 88, "param": 11},
+                                                {"at": 96, "param": 12},
+                                                {"at": 104, "param": 13},
+                                                {"at": 112, "param": 14},
+                                                {"at": 120, "param": 15},
+                                                {"at": 128, "f32": adaptive_draft_thresh},
+                                                {"at": 132, "u32": 0},
+                                                {"at": 136, "u64": 0},
                                             ],
                                         }
                                     }
@@ -6279,7 +6758,7 @@ def generate_qwen4_manifest(
             )
         else:
             mb.add_op(
-                "dflash_selector_walk",
+                "dflash_selector_walk_stoch",
                 {
                     "params": [
                         "in buffer<i64>@vram",
@@ -6289,19 +6768,26 @@ def generate_qwen4_manifest(
                         "in buffer<bf16>@vram",
                         "in buffer<i64>@vram",
                         "out buffer<i64>@vram",
+                        "in buffer<f32>@vram",
+                        "in buffer<i32>@vram",
+                        "in buffer<i64>@vram",
+                        "in buffer<i32>@vram",
+                        "out buffer<f32>@vram",
+                        "out buffer<f32>@vram",
+                        "out buffer<i32>@vram",
                     ],
                     "impl": {
                         "launches": [
                             {
                                 "module": "qwen4_dflash2",
-                                "entry": "dflash_selector_walk",
-                                "params": ["bytes<64>"],
+                                "entry": "dflash_selector_walk_stoch",
+                                "params": ["bytes<128>"],
                                 "grid": [1, 1, 1],
                                 "block": [DFLASH_SEL_RANK, 1, 1],
                                 "args": [
                                     {
                                         "pack": {
-                                            "size": 64,
+                                            "size": 128,
                                             "fields": [
                                                 {"at": 0, "param": 0},
                                                 {"at": 8, "param": 1},
@@ -6310,7 +6796,16 @@ def generate_qwen4_manifest(
                                                 {"at": 32, "param": 4},
                                                 {"at": 40, "param": 5},
                                                 {"at": 48, "param": 6},
-                                                {"at": 56, "u64": 0},
+                                                {"at": 56, "param": 7},
+                                                {"at": 64, "param": 8},
+                                                {"at": 72, "param": 9},
+                                                {"at": 80, "param": 10},
+                                                {"at": 88, "param": 11},
+                                                {"at": 96, "param": 12},
+                                                {"at": 104, "param": 13},
+                                                {"at": 112, "f32": adaptive_draft_thresh},
+                                                {"at": 116, "u32": 0},
+                                                {"at": 120, "u64": 0},
                                             ],
                                         }
                                     }
@@ -6321,28 +6816,81 @@ def generate_qwen4_manifest(
                 },
             )
         mb.add_op(
-            "dflash_verify_argmax",
+            "dflash_verify_sample_split16",
             {
-                "params": ["in buffer<f32>@vram", "out buffer<i64>@vram"],
+                "params": [
+                    "in buffer<f32>@vram",
+                    "in buffer<i64>@vram",
+                    "in buffer<i64>@vram",
+                    "in buffer<f32>@vram",
+                    "in buffer<f32>@vram",
+                    "in buffer<f32>@vram",
+                    "in buffer<i32>@vram",
+                    "in buffer<f32>@vram",
+                    "in buffer<f32>@vram",
+                    "in buffer<i64>@vram",
+                    "in buffer<i32>@vram",
+                    "in buffer<i32>@vram",
+                    "out buffer<i64>@vram",
+                    "out buffer<u32>@vram",
+                    "inout buffer<f32>@vram",
+                    "inout buffer<i32>@vram",
+                    "inout buffer<u32>@vram",
+                ],
                 "impl": {
                     "launches": [
                         {
                             "module": "qwen4_dflash2",
-                            "entry": "dflash_verify_argmax",
-                            "grid": [DFLASH_BLOCK, 1, 1],
+                            "entry": "dflash_verify_sample_split16",
+                            "params": ["bytes<160>"],
+                            "grid": [DFLASH_BLOCK, 16, 1],
                             "block": [256, 1, 1],
+                            "args": [
+                                {
+                                    "pack": {
+                                        "size": 160,
+                                        "fields": [
+                                            {"at": 0, "param": 0},
+                                            {"at": 8, "param": 1},
+                                            {"at": 16, "param": 2},
+                                            {"at": 24, "param": 3},
+                                            {"at": 32, "param": 4},
+                                            {"at": 40, "param": 5},
+                                            {"at": 48, "param": 6},
+                                            {"at": 56, "param": 7},
+                                            {"at": 64, "param": 8},
+                                            {"at": 72, "param": 9},
+                                            {"at": 80, "param": 10},
+                                            {"at": 88, "param": 11},
+                                            {"at": 96, "param": 12},
+                                            {"at": 104, "param": 13},
+                                            {"at": 112, "param": 14},
+                                            {"at": 120, "param": 15},
+                                            {"at": 128, "param": 16},
+                                            {"at": 136, "constant": "VOCAB"},
+                                            {"at": 140, "u32": 0},
+                                            {"at": 144, "u64": 0},
+                                            {"at": 152, "u64": 0},
+                                        ],
+                                    }
+                                }
+                            ],
                         }
                     ]
                 },
             },
         )
         mb.add_op(
-            "dflash_finalize_accept",
+            "dflash_finalize_accept_stoch",
             {
                 "params": [
                     "in buffer<i64>@vram",
                     "in buffer<i64>@vram",
+                    "in buffer<u32>@vram",
                     "in buffer<f32>@vram",
+                    "in buffer<f32>@vram",
+                    "in buffer<i32>@vram",
+                    "in buffer<i32>@vram",
                     "out buffer<i64>@vram",
                     "out buffer<i32>@vram",
                     "out buffer<f32>@vram",
@@ -6351,9 +6899,32 @@ def generate_qwen4_manifest(
                     "launches": [
                         {
                             "module": "qwen4_dflash2",
-                            "entry": "dflash_finalize_accept",
-                            "grid": [{"ceil_div": ["VOCAB", 256]}, 1, 1],
+                            "entry": "dflash_finalize_accept_stoch",
+                            "params": ["bytes<96>"],
+                            "grid": [{"ceil_div": ["VOCAB", 1024]}, 1, 1],
                             "block": [256, 1, 1],
+                            "args": [
+                                {
+                                    "pack": {
+                                        "size": 96,
+                                        "fields": [
+                                            {"at": 0, "param": 0},
+                                            {"at": 8, "param": 1},
+                                            {"at": 16, "param": 2},
+                                            {"at": 24, "param": 3},
+                                            {"at": 32, "param": 4},
+                                            {"at": 40, "param": 5},
+                                            {"at": 48, "param": 6},
+                                            {"at": 56, "param": 7},
+                                            {"at": 64, "param": 8},
+                                            {"at": 72, "param": 9},
+                                            {"at": 80, "constant": "VOCAB"},
+                                            {"at": 84, "u32": 0},
+                                            {"at": 88, "u64": 0},
+                                        ],
+                                    }
+                                }
+                            ],
                         }
                     ]
                 },
@@ -6650,7 +7221,39 @@ def generate_qwen4_manifest(
                 {"u32": 8 * 12832},
             ],
         },
+        {
+            "label": "init_sample_done_cnt",
+            "op": "init_zero_u32",
+            "preserve_on_reset": True,
+            "args": [
+                {"buf": "sample_done_cnt"},
+                {"u32": max_seqs},
+            ],
+        },
     ]
+    if has_dflash:
+        init_calls.append(
+            {
+                "label": "init_spec_verify_done_cnt",
+                "op": "init_zero_u32",
+                "preserve_on_reset": True,
+                "args": [
+                    {"buf": "spec_verify_done_cnt"},
+                    {"u32": DFLASH_BLOCK},
+                ],
+            }
+        )
+        init_calls.append(
+            {
+                "label": "init_d_active_k",
+                "op": "init_i32_scalar",
+                "preserve_on_reset": True,
+                "args": [
+                    {"buf": "d_active_k"},
+                    {"i32": DFLASH_BLOCK},
+                ],
+            }
+        )
     if has_fp8_weights:
         init_calls.append(
             {
@@ -6664,6 +7267,7 @@ def generate_qwen4_manifest(
         mb.add_program("derive_weights", {"derive": True, "calls": derive_calls})
     mb.add_program("init", {"init": True, "calls": init_calls})
 
+    out_tok_stride = DFLASH_BLOCK if has_dflash else 1
     prefill_calls = build_step_calls(
         num_layers,
         topology,
@@ -6674,6 +7278,7 @@ def generate_qwen4_manifest(
         use_dflash_fp8=use_dflash_fp8,
         target_fp8_groups=target_fp8_groups,
         target_w8_dtype=target_w8_dtype,
+        output_tokens_stride=out_tok_stride,
     )
     decode_calls = build_step_calls(
         num_layers,
@@ -6685,6 +7290,7 @@ def generate_qwen4_manifest(
         use_dflash_fp8=use_dflash_fp8,
         target_fp8_groups=target_fp8_groups,
         target_w8_dtype=target_w8_dtype,
+        output_tokens_stride=out_tok_stride,
     )
 
     mb.add_program(
@@ -6855,6 +7461,12 @@ def main() -> None:
         default="auto",
         help="Placement for 19.07 GiB w.ple.table: auto (>=64 GiB RAM -> ple_ram w/ ssd_ro overflow), ram, or nvme",
     )
+    ap.add_argument(
+        "--adaptive-draft-thresh",
+        type=float,
+        default=None,
+        help="DFlash2 T>0 confidence-chain adaptive draft length P_alive threshold (default: 0.08; <=0 disables)",
+    )
     ap.add_argument("--build-index", type=Path, default=None, help="Optional explicit build_index.json path")
     ap.add_argument("--write-config", action="store_true", help="Write local gitignored kern-edge.toml")
     ap.add_argument("--out", type=Path, default=None, help="Output manifest JSON path")
@@ -6900,6 +7512,7 @@ def main() -> None:
         cpu_workers_override=args.cpu_workers,
         numa_override=args.numa,
         ple_tier_override=ple_tier,
+        adaptive_draft_thresh_override=args.adaptive_draft_thresh,
     )
 
     out_path = args.out or (ROOT / "artifacts" / "manifests" / target_triple / f"{args.profile}.json")

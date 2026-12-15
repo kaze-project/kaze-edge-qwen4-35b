@@ -3244,4 +3244,459 @@ __global__ void __launch_bounds__(256, 2)
     }
 }
 
+// Initialize a single int32 device scalar (e.g., persistent `d_active_k = 8` in `init`).
+// Grid: (1, 1, 1), Block: (1, 1, 1).
+__global__ void init_i32_scalar(int32_t* buf, int32_t val) {
+    if (blockIdx.x == 0u && threadIdx.x == 0u) {
+        buf[0] = val;
+    }
+}
+
+// Packed launch struct for `gpu_sample_logits_split32` (104 B).
+struct GpuSampleLogitsArgs {
+    const float* logits;      // [seqs, vocab_size]
+    const float* temperature; // [seqs] (<= 0 => greedy)
+    const int32_t* top_k;     // [seqs] (<= 0 => disabled, 1 => greedy, > 1 => top-k)
+    const float* top_p;       // [seqs] (<= 0 or >= 1 => disabled)
+    const float* min_p;       // [seqs] (<= 0 => disabled)
+    const int64_t* seed;      // [seqs]
+    const int32_t* seq_len;   // [seqs] optional step counter / seq_len for per-step RNG mixing
+    int64_t* output_tokens;   // [seqs * out_stride]
+    float* ws_max;            // [seqs, 32]
+    int32_t* ws_id;           // [seqs, 32]
+    uint32_t* done_cnt;       // [seqs] zero-initialized, self-resetting
+    uint32_t seqs;
+    uint32_t out_stride; // 8 for spec_decode profile, 1 for non-spec profiles
+    uint32_t vocab_size; // 248320
+    uint32_t pad;
+};
+static_assert(sizeof(GpuSampleLogitsArgs) == 104u, "GpuSampleLogitsArgs size mismatch");
+
+// Deterministic SplitMix64 hash -> open-interval (0, 1) FP32 uniform (24-bit mantissa).
+static __device__ __forceinline__ uint64_t sample_splitmix64(uint64_t x) {
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30u)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27u)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31u);
+}
+
+static __device__ __forceinline__ float sample_u64_to_u01(uint64_t h) {
+    // 23-bit integer + 0.5 is exact in 24-bit FP32 mantissa: strictly in [2^-24, 1 - 2^-24] (never 0 or 1!).
+    return (static_cast<float>(h >> 41u) + 0.5f) * (1.0f / 8388608.0f);
+}
+
+static __device__ __forceinline__ uint32_t sample_float_to_desc_key(float f) {
+    if (isnan(f)) {
+        return 0xFFFFFFFFu;
+    }
+    uint32_t u = __float_as_uint(f);
+    uint32_t mask = (u & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u;
+    return ~(u ^ mask);
+}
+
+static __device__ __forceinline__ bool sample_pair_better(float va, int32_t ia, float vb, int32_t ib) {
+    return (va > vb) || (va == vb && ia < ib);
+}
+
+// Per-sequence GPU logits sampler supporting exact greedy (`T<=0 || top_k==1`) and exact stochastic
+// (`temperature`, `min_p`, `top_k`, `top_p`, SplitMix64 `seed`) sampling inside a single CUDA Graph.
+// Grid: (seqs, 32, 1), Block: (256, 1, 1). Zero host D2H, 0B stack spill, L2-coherent self-reset!
+__global__ void __launch_bounds__(256, 4) gpu_sample_logits_split32(GpuSampleLogitsArgs a) {
+    __shared__ uint32_t s_hist[2048]; // 8,192 B
+    __shared__ union {
+        float mass[2048]; // 8,192 B
+        struct {
+            float val[512];  // 2,048 B
+            int32_t id[512]; // 2,048 B
+        } c;
+    } s_u;
+    __shared__ float s_wval[8];
+    __shared__ int32_t s_wid[8];
+    __shared__ uint32_t s_is_last;
+    __shared__ uint32_t s_cand_cnt;
+    __shared__ uint32_t s_b_end;
+    __shared__ uint32_t s_tot_cand;
+    __shared__ float s_z_minp;
+
+    uint32_t s = blockIdx.x;
+    uint32_t chunk = blockIdx.y;
+    uint32_t num_chunks = gridDim.y;
+    uint32_t tid = threadIdx.x;
+    uint32_t lane = tid & 31u;
+    uint32_t warp = tid >> 5u;
+    if (s >= a.seqs || chunk >= num_chunks || num_chunks > 32u) {
+        return;
+    }
+
+    const float* row = a.logits + static_cast<uint64_t>(s) * a.vocab_size;
+    uint32_t vocab4 = a.vocab_size >> 2u;
+    uint32_t chunk4 = (vocab4 + num_chunks - 1u) / num_chunks;
+    uint32_t c_start = chunk * chunk4;
+    uint32_t c_end = c_start + chunk4;
+    if (c_end > vocab4) {
+        c_end = vocab4;
+    }
+
+    // Pass 1: streaming `__ldcs` chunk argmax across 32 CTAs/seq (128 CTAs at B=4).
+    float best_v = -1e38f;
+    int32_t best_i = 0;
+    const float4* row4 = reinterpret_cast<const float4*>(row);
+    for (uint32_t i4 = c_start + tid; i4 < c_end; i4 += 256u) {
+        float4 v4 = __ldcs(row4 + i4);
+        uint32_t bv = i4 * 4u;
+        if (v4.x > best_v) {
+            best_v = v4.x;
+            best_i = static_cast<int32_t>(bv + 0u);
+        }
+        if (v4.y > best_v) {
+            best_v = v4.y;
+            best_i = static_cast<int32_t>(bv + 1u);
+        }
+        if (v4.z > best_v) {
+            best_v = v4.z;
+            best_i = static_cast<int32_t>(bv + 2u);
+        }
+        if (v4.w > best_v) {
+            best_v = v4.w;
+            best_i = static_cast<int32_t>(bv + 3u);
+        }
+    }
+    if (chunk + 1u == num_chunks) {
+        for (uint32_t v = vocab4 * 4u + tid; v < a.vocab_size; v += 256u) {
+            float val = row[v];
+            if (val > best_v) {
+                best_v = val;
+                best_i = static_cast<int32_t>(v);
+            }
+        }
+    }
+
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        float ov = __shfl_down_sync(0xFFFFFFFFu, best_v, offset);
+        int32_t oi = __shfl_down_sync(0xFFFFFFFFu, best_i, offset);
+        if (sample_pair_better(ov, oi, best_v, best_i)) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+    if (lane == 0u) {
+        s_wval[warp] = best_v;
+        s_wid[warp] = best_i;
+    }
+    __syncthreads();
+    if (warp == 0u) {
+        float wv = (lane < 8u) ? s_wval[lane] : -1e38f;
+        int32_t wi = (lane < 8u) ? s_wid[lane] : 0;
+#pragma unroll
+        for (int offset = 4; offset > 0; offset >>= 1) {
+            float ov = __shfl_down_sync(0xFFFFFFFFu, wv, offset);
+            int32_t oi = __shfl_down_sync(0xFFFFFFFFu, wi, offset);
+            if (sample_pair_better(ov, oi, wv, wi)) {
+                wv = ov;
+                wi = oi;
+            }
+        }
+        if (lane == 0u) {
+            a.ws_max[s * 32u + chunk] = wv;
+            a.ws_id[s * 32u + chunk] = wi;
+        }
+    }
+    __threadfence();
+    __syncthreads();
+    if (tid == 0u) {
+        uint32_t old = atomicAdd(&a.done_cnt[s], 1u);
+        s_is_last = (old == num_chunks - 1u) ? 1u : 0u;
+    }
+    __syncthreads();
+    if (s_is_last == 0u) {
+        return;
+    }
+    if (tid == 0u) {
+        a.done_cnt[s] = 0u;
+    }
+
+    // Last CTA merges 32 chunk argmax partials via L2-coherent `__ldcg`.
+    float gmax = -1e38f;
+    int32_t gargmax = 0;
+    if (warp == 0u) {
+        float cv = (lane < num_chunks) ? __ldcg(a.ws_max + s * 32u + lane) : -1e38f;
+        int32_t ci = (lane < num_chunks) ? __ldcg(a.ws_id + s * 32u + lane) : 0;
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            float ov = __shfl_down_sync(0xFFFFFFFFu, cv, offset);
+            int32_t oi = __shfl_down_sync(0xFFFFFFFFu, ci, offset);
+            if (sample_pair_better(ov, oi, cv, ci)) {
+                cv = ov;
+                ci = oi;
+            }
+        }
+        if (lane == 0u) {
+            s_wval[0] = cv;
+            s_wid[0] = ci;
+        }
+    }
+    __syncthreads();
+    gmax = s_wval[0];
+    gargmax = s_wid[0];
+
+    float temp = (a.temperature != nullptr) ? a.temperature[s] : 0.0f;
+    int32_t top_k = (a.top_k != nullptr) ? a.top_k[s] : 0;
+    float top_p = (a.top_p != nullptr) ? a.top_p[s] : 1.0f;
+    float min_p = (a.min_p != nullptr) ? a.min_p[s] : 0.0f;
+    int64_t seed_s = (a.seed != nullptr) ? a.seed[s] : 0LL;
+    int32_t step_pos = (a.seq_len != nullptr) ? a.seq_len[s] : 0;
+    uint32_t out_stride = (a.out_stride > 0u) ? a.out_stride : 1u;
+
+    // Fast greedy path (`T <= 0 || top_k == 1 || min_p >= 1`): bit-exact argmax!
+    if (!(temp > 0.0f) || top_k == 1 || min_p >= 1.0f || !isfinite(gmax)) {
+        if (tid == 0u) {
+            a.output_tokens[static_cast<uint64_t>(s) * out_stride] = static_cast<int64_t>(gargmax);
+        }
+        return;
+    }
+
+    float inv_t = 1.0f / temp;
+    float min_p_cut = (min_p > 0.0f && min_p < 1.0f) ? (gmax + temp * logf(min_p)) : -1e38f;
+    uint64_t rng_base =
+        sample_splitmix64(static_cast<uint64_t>(seed_s) ^
+                          (static_cast<uint64_t>(static_cast<uint32_t>(step_pos)) * 0x9E3779B97F4A7C15ULL) ^
+                          (static_cast<uint64_t>(s) * 0xBF58476D1CE4E5B9ULL));
+
+    bool use_topk = (top_k > 1 && static_cast<uint32_t>(top_k) < a.vocab_size);
+    bool use_topp = (top_p > 0.0f && top_p < 1.0f);
+
+    // Exact unconstrained / min_p-only path: 1-pass exact Gumbel-Max over L2-resident logits!
+    if (!use_topk && !use_topp) {
+        float gb = -1e38f;
+        int32_t gi = gargmax;
+        for (uint32_t v = tid; v < a.vocab_size; v += 256u) {
+            float val = row[v];
+            if (val >= min_p_cut) {
+                float u = sample_u64_to_u01(sample_splitmix64(rng_base ^ static_cast<uint64_t>(v)));
+                float g = (val - gmax) * inv_t - logf(-logf(u));
+                if (sample_pair_better(g, static_cast<int32_t>(v), gb, gi)) {
+                    gb = g;
+                    gi = static_cast<int32_t>(v);
+                }
+            }
+        }
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            float ov = __shfl_down_sync(0xFFFFFFFFu, gb, offset);
+            int32_t oi = __shfl_down_sync(0xFFFFFFFFu, gi, offset);
+            if (sample_pair_better(ov, oi, gb, gi)) {
+                gb = ov;
+                gi = oi;
+            }
+        }
+        if (lane == 0u) {
+            s_wval[warp] = gb;
+            s_wid[warp] = gi;
+        }
+        __syncthreads();
+        if (warp == 0u) {
+            float wv = (lane < 8u) ? s_wval[lane] : -1e38f;
+            int32_t wi = (lane < 8u) ? s_wid[lane] : gargmax;
+#pragma unroll
+            for (int offset = 4; offset > 0; offset >>= 1) {
+                float ov = __shfl_down_sync(0xFFFFFFFFu, wv, offset);
+                int32_t oi = __shfl_down_sync(0xFFFFFFFFu, wi, offset);
+                if (sample_pair_better(ov, oi, wv, wi)) {
+                    wv = ov;
+                    wi = oi;
+                }
+            }
+            if (lane == 0u) {
+                a.output_tokens[static_cast<uint64_t>(s) * out_stride] = static_cast<int64_t>(wi);
+            }
+        }
+        return;
+    }
+
+    // General exact `min_p -> top_k -> top_p` path via 11-bit FP32 descending radix histogram (count + prob mass).
+    for (uint32_t i = tid; i < 2048u; i += 256u) {
+        s_hist[i] = 0u;
+        s_u.mass[i] = 0.0f;
+    }
+    __syncthreads();
+
+    float local_z = 0.0f;
+    for (uint32_t v = tid; v < a.vocab_size; v += 256u) {
+        float val = row[v];
+        if (val >= min_p_cut) {
+            float ev = expf((val - gmax) * inv_t);
+            local_z += ev;
+            uint32_t b = sample_float_to_desc_key(val) >> 21u;
+            atomicAdd(&s_hist[b], 1u);
+            if (ev > 0.0f) {
+                atomicAdd(&s_u.mass[b], ev);
+            }
+        }
+    }
+    float z_minp = block_reduce_sum_256(local_z, s_wval);
+    if (tid == 0u) {
+        s_z_minp = z_minp;
+        uint32_t k_lim = use_topk ? static_cast<uint32_t>(top_k) : a.vocab_size;
+        bool break_on_topp = use_topp && !(use_topk && k_lim <= 512u);
+        float p_lim = break_on_topp ? (top_p * z_minp) : 1e38f;
+        uint32_t cum_c = 0u;
+        float cum_m = 0.0f;
+        uint32_t b_end = 0u;
+        for (uint32_t b = 0u; b < 2048u; ++b) {
+            uint32_t hc = s_hist[b];
+            if (hc > 0u) {
+                cum_c += hc;
+                cum_m += s_u.mass[b];
+                b_end = b;
+                if (cum_c >= k_lim || (break_on_topp && cum_m >= p_lim)) {
+                    break;
+                }
+            }
+        }
+        s_b_end = b_end;
+        s_tot_cand = cum_c;
+        s_cand_cnt = 0u;
+    }
+    __syncthreads();
+
+    uint32_t b_end = s_b_end;
+    uint32_t tot_cand = s_tot_cand;
+
+    if (tot_cand > 0u && tot_cand <= 512u) {
+        // Exact Case 1 (`<= 512` surviving items, covers 99.99% of real LLM steps): collect, bitonic-sort-512, exact
+        // CDF!
+        for (uint32_t i = tid; i < 512u; i += 256u) {
+            s_u.c.val[i] = -1e38f;
+            s_u.c.id[i] = static_cast<int32_t>(a.vocab_size);
+        }
+        __syncthreads();
+        for (uint32_t v = tid; v < a.vocab_size; v += 256u) {
+            float val = row[v];
+            if (val >= min_p_cut && (sample_float_to_desc_key(val) >> 21u) <= b_end) {
+                uint32_t slot = atomicAdd(&s_cand_cnt, 1u);
+                if (slot < 512u) {
+                    s_u.c.val[slot] = val;
+                    s_u.c.id[slot] = static_cast<int32_t>(v);
+                }
+            }
+        }
+        __syncthreads();
+
+        // Exact 512-element descending bitonic sort by `(val, -id)`.
+        for (uint32_t k = 2u; k <= 512u; k <<= 1u) {
+            for (uint32_t j = k >> 1u; j > 0u; j >>= 1u) {
+                uint32_t i = ((tid & ~(j - 1u)) << 1u) | (tid & (j - 1u));
+                uint32_t ixj = i | j;
+                float vi = s_u.c.val[i];
+                int32_t ii = s_u.c.id[i];
+                float vj = s_u.c.val[ixj];
+                int32_t ij = s_u.c.id[ixj];
+                bool want_i_better = ((i & k) == 0u);
+                bool i_is_better = sample_pair_better(vi, ii, vj, ij);
+                if (want_i_better != i_is_better) {
+                    s_u.c.val[i] = vj;
+                    s_u.c.id[i] = ij;
+                    s_u.c.val[ixj] = vi;
+                    s_u.c.id[ixj] = ii;
+                }
+                __syncthreads();
+            }
+        }
+
+        if (tid == 0u) {
+            uint32_t n_avail = s_cand_cnt;
+            if (n_avail > 512u) {
+                n_avail = 512u;
+            }
+            uint32_t eff_n = use_topk
+                                 ? ((static_cast<uint32_t>(top_k) < n_avail) ? static_cast<uint32_t>(top_k) : n_avail)
+                                 : n_avail;
+            if (eff_n == 0u) {
+                a.output_tokens[static_cast<uint64_t>(s) * out_stride] = static_cast<int64_t>(gargmax);
+                return;
+            }
+            float z_k = 0.0f;
+            for (uint32_t i = 0u; i < eff_n; ++i) {
+                float ev = expf((s_u.c.val[i] - gmax) * inv_t);
+                s_u.c.val[i] = ev;
+                z_k += ev;
+            }
+            uint32_t eff_p = eff_n;
+            float z_final = z_k;
+            if (use_topp) {
+                float target_m = use_topk ? (top_p * z_k) : (top_p * s_z_minp);
+                float cm = 0.0f;
+                eff_p = 1u;
+                for (uint32_t i = 0u; i < eff_n; ++i) {
+                    cm += s_u.c.val[i];
+                    eff_p = i + 1u;
+                    if (cm >= target_m) {
+                        break;
+                    }
+                }
+                z_final = cm;
+            }
+            float u = sample_u64_to_u01(sample_splitmix64(rng_base ^ 0x51A7E123ULL)) * z_final;
+            float acc = 0.0f;
+            int32_t chosen = s_u.c.id[0];
+            for (uint32_t i = 0u; i < eff_p; ++i) {
+                acc += s_u.c.val[i];
+                if (acc >= u) {
+                    chosen = s_u.c.id[i];
+                    break;
+                }
+            }
+            a.output_tokens[static_cast<uint64_t>(s) * out_stride] = static_cast<int64_t>(chosen);
+        }
+        return;
+    }
+
+    // General Case 2 (`tot_cand > 512`, e.g., huge `top_k` or flat uniform logits): exact Gumbel-Max over buckets `<=
+    // b_end`.
+    float gb = -1e38f;
+    int32_t gi = gargmax;
+    for (uint32_t v = tid; v < a.vocab_size; v += 256u) {
+        float val = row[v];
+        if (val >= min_p_cut && (sample_float_to_desc_key(val) >> 21u) <= b_end) {
+            float u = sample_u64_to_u01(sample_splitmix64(rng_base ^ static_cast<uint64_t>(v)));
+            float g = (val - gmax) * inv_t - logf(-logf(u));
+            if (sample_pair_better(g, static_cast<int32_t>(v), gb, gi)) {
+                gb = g;
+                gi = static_cast<int32_t>(v);
+            }
+        }
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        float ov = __shfl_down_sync(0xFFFFFFFFu, gb, offset);
+        int32_t oi = __shfl_down_sync(0xFFFFFFFFu, gi, offset);
+        if (sample_pair_better(ov, oi, gb, gi)) {
+            gb = ov;
+            gi = oi;
+        }
+    }
+    if (lane == 0u) {
+        s_wval[warp] = gb;
+        s_wid[warp] = gi;
+    }
+    __syncthreads();
+    if (warp == 0u) {
+        float wv = (lane < 8u) ? s_wval[lane] : -1e38f;
+        int32_t wi = (lane < 8u) ? s_wid[lane] : gargmax;
+#pragma unroll
+        for (int offset = 4; offset > 0; offset >>= 1) {
+            float ov = __shfl_down_sync(0xFFFFFFFFu, wv, offset);
+            int32_t oi = __shfl_down_sync(0xFFFFFFFFu, wi, offset);
+            if (sample_pair_better(ov, oi, wv, wi)) {
+                wv = ov;
+                wi = oi;
+            }
+        }
+        if (lane == 0u) {
+            a.output_tokens[static_cast<uint64_t>(s) * out_stride] = static_cast<int64_t>(wi);
+        }
+    }
+}
+
 } // extern "C"

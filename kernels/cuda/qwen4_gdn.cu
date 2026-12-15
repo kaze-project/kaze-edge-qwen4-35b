@@ -707,7 +707,7 @@ __global__ void __launch_bounds__(512, 1) gdn_recurrence_f32(GdnRecurrenceArgs a
 // 4 V-cols/warp x 8 K-slices/V-col (`st[16]`/thread, 0-conflict LDS.128, 3-step butterfly SHFL, 128B coalesced
 // SSM state load/store, bit-exact chunk invariance across all chunk sizes).
 // Writes BF16 `core_attn_out[t, hv, v]` into `a.out_buf`; followed by `gdn_rmsnorm_gated` in-place.
-__global__ void __launch_bounds__(256, 1) gdn_recurrence_vsplit_f32(GdnRecurrenceArgs a) {
+__device__ __forceinline__ void gdn_recurrence_vsplit_f32_impl(GdnRecurrenceArgs a) {
     uint32_t hv = blockIdx.x;
     uint32_t v_blk = blockIdx.y;
     if (hv >= kGdnVHeads || v_blk >= 4u) {
@@ -970,6 +970,21 @@ __global__ void __launch_bounds__(256, 1) gdn_recurrence_vsplit_f32(GdnRecurrenc
             dst_row[i * kGdnHeadDim] = s_u.st_stage[k_row0 + i][lane];
         }
     }
+}
+
+__global__ void __launch_bounds__(256, 1) gdn_recurrence_vsplit_f32(GdnRecurrenceArgs a) {
+    gdn_recurrence_vsplit_f32_impl(a);
+}
+
+// Device-adaptive-K wrapper for `gdn_recurrence_vsplit_f32` (`spec_decode` single-graph adaptive draft shaping).
+__global__ void __launch_bounds__(256, 1) gdn_recurrence_vsplit_f32_ak(GdnRecurrenceArgs a, const int32_t* active_k) {
+    if (active_k != nullptr) {
+        int32_t ak = active_k[0];
+        if (ak >= 1 && static_cast<uint32_t>(ak) < a.tokens) {
+            a.tokens = static_cast<uint32_t>(ak);
+        }
+    }
+    gdn_recurrence_vsplit_f32_impl(a);
 }
 
 // In-place standard-`w` RMSNorm + `sigmoid(z)` gate on `gdn_out [tokens, 32, 128]`.

@@ -1049,6 +1049,44 @@ __global__ void qsa_qk_norm_rope_cache_k8v4(QsaPrepArgs a) {
     qsa_qk_norm_rope_cache_impl<kKvModeK8V4>(a);
 }
 
+// Device-adaptive-K wrappers for `qsa_qk_norm_rope_cache_*` (`spec_decode` single-graph adaptive draft shaping).
+__global__ void qsa_qk_norm_rope_cache_ak(QsaPrepArgs a, const int32_t* active_k) {
+    if (active_k != nullptr) {
+        int32_t ak = active_k[0];
+        if (ak >= 1 && static_cast<uint32_t>(ak) < a.tokens) {
+            a.tokens = static_cast<uint32_t>(ak);
+        }
+    }
+    qsa_qk_norm_rope_cache_impl<kKvModeBf16>(a);
+}
+__global__ void qsa_qk_norm_rope_cache_fp8_ak(QsaPrepArgs a, const int32_t* active_k) {
+    if (active_k != nullptr) {
+        int32_t ak = active_k[0];
+        if (ak >= 1 && static_cast<uint32_t>(ak) < a.tokens) {
+            a.tokens = static_cast<uint32_t>(ak);
+        }
+    }
+    qsa_qk_norm_rope_cache_impl<kKvModeFp8>(a);
+}
+__global__ void qsa_qk_norm_rope_cache_q8_ak(QsaPrepArgs a, const int32_t* active_k) {
+    if (active_k != nullptr) {
+        int32_t ak = active_k[0];
+        if (ak >= 1 && static_cast<uint32_t>(ak) < a.tokens) {
+            a.tokens = static_cast<uint32_t>(ak);
+        }
+    }
+    qsa_qk_norm_rope_cache_impl<kKvModeQ8>(a);
+}
+__global__ void qsa_qk_norm_rope_cache_k8v4_ak(QsaPrepArgs a, const int32_t* active_k) {
+    if (active_k != nullptr) {
+        int32_t ak = active_k[0];
+        if (ak >= 1 && static_cast<uint32_t>(ak) < a.tokens) {
+            a.tokens = static_cast<uint32_t>(ak);
+        }
+    }
+    qsa_qk_norm_rope_cache_impl<kKvModeK8V4>(a);
+}
+
 } // extern "C"
 
 template <bool FP8_IDX> __device__ __forceinline__ void qsa_indexer_update_k_impl(QsaIdxUpdateArgs a) {
@@ -2434,7 +2472,7 @@ __global__ void __launch_bounds__(128, 2) qsa_indexer_score_split(QsaIdxScoreArg
 // Stage 1 of split-SM QSA indexer (FP8 E4M3FN compressed keys + FP16 Q Tensor Core MMA).
 // Scans `330 MiB` at 1M context 100% in VRAM via double-buffered `cp.async.cg.16` + exact `cvt.rn.f16x2.e4m3x2`.
 // Grid: `(1, 128, 1)` for `tokens <= 8`, `(ceil_div(tokens, 8), 8, 1)` for `tokens >= 9`; Block: `(128, 1, 1)`.
-__global__ void __launch_bounds__(128, 3) qsa_indexer_score_split_fp8(QsaIdxScoreArgs a) {
+__device__ __forceinline__ void qsa_indexer_score_split_fp8_impl(QsaIdxScoreArgs a) {
     // 4 N-tiles x 8 rows (2 tokens x 4 Q heads) x 136 FP16 stride (0 bank conflicts): 8,704 B.
     alignas(16) __shared__ uint16_t s_q[4][8][136];
     // Per-warp double-buffered FP8 K tiles [4 warps][2 bufs][16 groups][144 B] (16B aligned, 0 conflicts): 18,432 B.
@@ -2737,6 +2775,20 @@ __global__ void __launch_bounds__(128, 3) qsa_indexer_score_split_fp8(QsaIdxScor
         __syncwarp();
         cur_buf = nxt_buf;
     }
+}
+
+__global__ void __launch_bounds__(128, 3) qsa_indexer_score_split_fp8(QsaIdxScoreArgs a) {
+    qsa_indexer_score_split_fp8_impl(a);
+}
+
+__global__ void __launch_bounds__(128, 3) qsa_indexer_score_split_fp8_ak(QsaIdxScoreArgs a, const int32_t* active_k) {
+    if (active_k != nullptr) {
+        int32_t ak = active_k[0];
+        if (ak >= 1 && static_cast<uint32_t>(ak) < a.tokens) {
+            a.tokens = static_cast<uint32_t>(ak);
+        }
+    }
+    qsa_indexer_score_split_fp8_impl(a);
 }
 
 // Long-context prefill fallback for FP8 E4M3FN compressed keys (when `tokens * row_stride > scores_ws`, i.e. > 64K
@@ -3347,7 +3399,7 @@ __global__ void __launch_bounds__(512, 2) qsa_indexer_radix_topk(QsaIdxScoreArgs
 // Scales active CTAs smoothly from 1 (<=8K ctx -> complete single-CTA fast path in p1!) up to 64 (512K..1M ctx).
 // 100% deterministic & bit-exact with `qsa_indexer_radix_topk`, L2-coherent (`atomicExch` + `__ldcg`), self-resetting.
 // Grid: `(tokens, 64, 1)`, Block: `(256, 1, 1)`.
-__global__ void __launch_bounds__(256, 4) qsa_indexer_radix_p1(QsaIdxScoreArgs a, uint32_t* __restrict__ radix_ws) {
+__device__ __forceinline__ void qsa_indexer_radix_p1_impl(QsaIdxScoreArgs a, uint32_t* __restrict__ radix_ws) {
     __shared__ uint32_t s_hist[2048];
     __shared__ int32_t s_dst[kQsaGroupBudget];
     __shared__ uint32_t s_warp_buf[8];
@@ -3530,9 +3582,24 @@ __global__ void __launch_bounds__(256, 4) qsa_indexer_radix_p1(QsaIdxScoreArgs a
     }
 }
 
+__global__ void __launch_bounds__(256, 4) qsa_indexer_radix_p1(QsaIdxScoreArgs a, uint32_t* __restrict__ radix_ws) {
+    qsa_indexer_radix_p1_impl(a, radix_ws);
+}
+
+__global__ void __launch_bounds__(256, 4)
+    qsa_indexer_radix_p1_ak(QsaIdxScoreArgs a, uint32_t* __restrict__ radix_ws, const int32_t* active_k) {
+    if (active_k != nullptr) {
+        int32_t ak = active_k[0];
+        if (ak >= 1 && static_cast<uint32_t>(ak) < a.tokens) {
+            a.tokens = static_cast<uint32_t>(ak);
+        }
+    }
+    qsa_indexer_radix_p1_impl(a, radix_ws);
+}
+
 // Adaptive multi-CTA Pass-2 filter + last-CTA finalize + register bitonic sort (for `tokens <= 8`, `> 8K` ctx).
 // Grid: `(tokens, 64, 1)`, Block: `(256, 1, 1)`.
-__global__ void __launch_bounds__(256, 4) qsa_indexer_radix_p2(QsaIdxScoreArgs a, uint32_t* __restrict__ radix_ws) {
+__device__ __forceinline__ void qsa_indexer_radix_p2_impl(QsaIdxScoreArgs a, uint32_t* __restrict__ radix_ws) {
     __shared__ uint32_t s_hist[2048];
     __shared__ int32_t s_dst[kQsaGroupBudget];
     __shared__ uint32_t s_warp_buf[8];
@@ -3906,6 +3973,21 @@ __global__ void __launch_bounds__(256, 4) qsa_indexer_radix_p2(QsaIdxScoreArgs a
 
     int32_t* dst = a.topk_groups + static_cast<uint64_t>(t) * kQsaGroupBudget;
     bitonic_sort_512_256(s_dst, dst, tid);
+}
+
+__global__ void __launch_bounds__(256, 4) qsa_indexer_radix_p2(QsaIdxScoreArgs a, uint32_t* __restrict__ radix_ws) {
+    qsa_indexer_radix_p2_impl(a, radix_ws);
+}
+
+__global__ void __launch_bounds__(256, 4)
+    qsa_indexer_radix_p2_ak(QsaIdxScoreArgs a, uint32_t* __restrict__ radix_ws, const int32_t* active_k) {
+    if (active_k != nullptr) {
+        int32_t ak = active_k[0];
+        if (ak >= 1 && static_cast<uint32_t>(ak) < a.tokens) {
+            a.tokens = static_cast<uint32_t>(ak);
+        }
+    }
+    qsa_indexer_radix_p2_impl(a, radix_ws);
 }
 
 // Online-softmax GQA sparse/dense causal attention + sigmoid output gating.
@@ -4817,9 +4899,46 @@ __global__ void __launch_bounds__(128, 2) qsa_sparse_gqa_attn_mma_k8v4(QsaAttnMm
     qsa_sparse_gqa_attn_mma_impl<kKvModeK8V4>(a);
 }
 
+__global__ void __launch_bounds__(128, 2) qsa_sparse_gqa_attn_mma_ak(QsaAttnMmaArgs a, const int32_t* active_k) {
+    if (active_k != nullptr) {
+        int32_t ak = active_k[0];
+        if (ak >= 1 && static_cast<uint32_t>(ak) < a.tokens) {
+            a.tokens = static_cast<uint32_t>(ak);
+        }
+    }
+    qsa_sparse_gqa_attn_mma_impl<kKvModeBf16>(a);
+}
+__global__ void __launch_bounds__(128, 2) qsa_sparse_gqa_attn_mma_fp8_ak(QsaAttnMmaArgs a, const int32_t* active_k) {
+    if (active_k != nullptr) {
+        int32_t ak = active_k[0];
+        if (ak >= 1 && static_cast<uint32_t>(ak) < a.tokens) {
+            a.tokens = static_cast<uint32_t>(ak);
+        }
+    }
+    qsa_sparse_gqa_attn_mma_impl<kKvModeFp8>(a);
+}
+__global__ void __launch_bounds__(128, 2) qsa_sparse_gqa_attn_mma_q8_ak(QsaAttnMmaArgs a, const int32_t* active_k) {
+    if (active_k != nullptr) {
+        int32_t ak = active_k[0];
+        if (ak >= 1 && static_cast<uint32_t>(ak) < a.tokens) {
+            a.tokens = static_cast<uint32_t>(ak);
+        }
+    }
+    qsa_sparse_gqa_attn_mma_impl<kKvModeQ8>(a);
+}
+__global__ void __launch_bounds__(128, 2) qsa_sparse_gqa_attn_mma_k8v4_ak(QsaAttnMmaArgs a, const int32_t* active_k) {
+    if (active_k != nullptr) {
+        int32_t ak = active_k[0];
+        if (ak >= 1 && static_cast<uint32_t>(ak) < a.tokens) {
+            a.tokens = static_cast<uint32_t>(ak);
+        }
+    }
+    qsa_sparse_gqa_attn_mma_impl<kKvModeK8V4>(a);
+}
+
 // Split-K online-softmax reduction + BF16 rounding + sigmoid output gating for `qsa_sparse_gqa_attn_mma`.
 // Grid: `(tokens, 16, 1)`, Block: `(256, 1, 1)` -> 1 thread per output dim `d = 0..255`.
-__global__ void qsa_sparse_gqa_reduce_gate(QsaReduceGateArgs a) {
+__device__ __forceinline__ void qsa_sparse_gqa_reduce_gate_impl(QsaReduceGateArgs a) {
     __shared__ float s_m[64];
     __shared__ float s_l[64];
     uint32_t t = blockIdx.x;
@@ -4858,6 +4977,20 @@ __global__ void qsa_sparse_gqa_reduce_gate(QsaReduceGateArgs a) {
     uint64_t out_off = (static_cast<uint64_t>(t) * kQsaQHeads + h) * kQsaHeadDim + d;
     float g_val = __bfloat162float(a.gate_in[out_off]);
     a.attn_out[out_off] = __float2bfloat16(attn_bf * sigmoid_dev(g_val));
+}
+
+__global__ void qsa_sparse_gqa_reduce_gate(QsaReduceGateArgs a) {
+    qsa_sparse_gqa_reduce_gate_impl(a);
+}
+
+__global__ void qsa_sparse_gqa_reduce_gate_ak(QsaReduceGateArgs a, const int32_t* active_k) {
+    if (active_k != nullptr) {
+        int32_t ak = active_k[0];
+        if (ak >= 1 && static_cast<uint32_t>(ak) < a.tokens) {
+            a.tokens = static_cast<uint32_t>(ak);
+        }
+    }
+    qsa_sparse_gqa_reduce_gate_impl(a);
 }
 
 } // extern "C"
