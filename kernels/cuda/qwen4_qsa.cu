@@ -272,22 +272,27 @@ __device__ __forceinline__ void cp_async_wait_1() {
 __device__ __forceinline__ void ldmatrix_x4_b16(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3,
                                                 const void* smem_ptr) {
     uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
-    asm("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];"
-        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
-        : "r"(smem_addr));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+                 : "r"(smem_addr)
+                 : "memory");
 }
 
 __device__ __forceinline__ void ldmatrix_x4_trans_b16(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3,
                                                       const void* smem_ptr) {
     uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
-    asm("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];"
-        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
-        : "r"(smem_addr));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+                 : "r"(smem_addr)
+                 : "memory");
 }
 
 __device__ __forceinline__ void ldmatrix_x2_b16(uint32_t& r0, uint32_t& r1, const void* smem_ptr) {
     uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
-    asm("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];" : "=r"(r0), "=r"(r1) : "r"(smem_addr));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];"
+                 : "=r"(r0), "=r"(r1)
+                 : "r"(smem_addr)
+                 : "memory");
 }
 
 __device__ __forceinline__ void mma_m16n8k16_bf16_acc(float& d0, float& d1, float& d2, float& d3, uint32_t a0,
@@ -637,11 +642,45 @@ __device__ __forceinline__ void group4_softmax_accum(float d0, float d1, float d
     acc_bf16x8(acc, v3, p3);
 }
 
+__device__ __forceinline__ bool qsa_page_table_is_populated(const uint32_t* page_table, uint32_t pt_stride,
+                                                            uint32_t seqs, uint32_t s, uint32_t seq_len_s) {
+    if (page_table == nullptr || pt_stride == 0u) {
+        return false;
+    }
+    uint32_t num_seqs = (seqs > 0u) ? seqs : 1u;
+    if (seq_len_s > kQsaPageTokens && pt_stride > 1u) {
+        uint64_t row = static_cast<uint64_t>(s) * pt_stride;
+        return page_table[row] != page_table[row + 1u];
+    }
+    if (num_seqs > 1u) {
+        for (uint32_t k = 0u; k < num_seqs; ++k) {
+            uint64_t row = static_cast<uint64_t>(k) * pt_stride;
+            if (page_table[row] != 0u || (pt_stride > 1u && page_table[row + 1u] != 0u)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    return true;
+}
+
+__device__ __forceinline__ uint64_t qsa_resolve_phys_page(bool pt_pop, const uint32_t* page_table, uint32_t pt_stride,
+                                                          uint32_t seqs, uint32_t s, int32_t sl, uint64_t lp) {
+    if (pt_pop) {
+        return static_cast<uint64_t>(page_table[static_cast<uint64_t>(s) * pt_stride + lp]);
+    }
+    if (seqs <= 1u) {
+        return lp;
+    }
+    uint32_t slot_idx = (sl > 0) ? static_cast<uint32_t>(sl - 1) : s;
+    return lp * static_cast<uint64_t>(seqs) + static_cast<uint64_t>(slot_idx % seqs);
+}
+
 } // namespace
 
 extern "C" {
 
-// Packed launch struct for `qsa_qk_norm_rope_cache` (120 B).
+// Packed launch struct for `qsa_qk_norm_rope_cache` (152 B).
 struct QsaPrepArgs {
     const __nv_bfloat16* q_and_gate; // [tokens, qg_stride] (default 8192 = 16*512)
     const __nv_bfloat16* k_in;       // [tokens, kv_stride] (default 512 = 2*256)
@@ -649,7 +688,7 @@ struct QsaPrepArgs {
     const __nv_bfloat16* q_norm_w;   // [256]
     const __nv_bfloat16* k_norm_w;   // [256]
     const int32_t* position;         // [tokens]
-    const int32_t* slot;             // [1]
+    const int32_t* slot;             // [seqs]
     void* kv_cache;                  // paged_tokens vram_vmm state base
     void* kv_host;                   // paged_tokens host_pinned backing base
     const uint64_t* kv_cap;          // [1] live kv_cache VRAM bytes (fill: state_capacity)
@@ -659,17 +698,22 @@ struct QsaPrepArgs {
     uint32_t num_qsa_layers;
     uint32_t tokens;
     uint32_t max_context;
-    uint32_t qg_stride; // 0 => 8192; 9856 => fused qsa_qkv_idx
-    uint32_t kv_stride; // 0 => 512; 9856 => fused qsa_qkv_idx
+    uint32_t qg_stride;          // 0 => 8192; 9856 => fused qsa_qkv_idx
+    uint32_t kv_stride;          // 0 => 512; 9856 => fused qsa_qkv_idx
+    const int32_t* token_to_seq; // optional [tokens]
+    const int32_t* seq_len;      // optional [seqs]
+    const uint32_t* page_table;  // optional [seqs, pt_stride]
+    uint32_t seqs;               // <= 1 => single-seq mode
+    uint32_t pt_stride;
 };
-static_assert(sizeof(QsaPrepArgs) == 120u, "QsaPrepArgs size mismatch");
+static_assert(sizeof(QsaPrepArgs) == 152u, "QsaPrepArgs size mismatch");
 
-// Packed launch struct for `qsa_indexer_update_k` / `qsa_indexer_update_k_fp8` (112 B).
+// Packed launch struct for `qsa_indexer_update_k` / `qsa_indexer_update_k_fp8` (144 B).
 struct QsaIdxUpdateArgs {
     const __nv_bfloat16* idx_qk;    // [tokens, idx_stride] (512 Q + 128 K at offset 0)
     const __nv_bfloat16* k_norm_w;  // [128]
     const int32_t* position;        // [tokens]
-    const int32_t* slot;            // [1]
+    const int32_t* slot;            // [seqs]
     uint8_t* rec_state;             // per_seq state base (for tail_k only)
     void* idx_cache;                // paged_tokens idx_cache vram_vmm base (BF16 or FP8)
     void* idx_host;                 // paged_tokens idx_host ram_pool base (BF16 or FP8)
@@ -682,16 +726,21 @@ struct QsaIdxUpdateArgs {
     uint32_t max_comp_groups;
     uint32_t tokens;
     uint32_t commit_state;
-    uint32_t idx_stride; // 0 => 640; 9856 => fused qsa_qkv_idx
+    uint32_t idx_stride;        // 0 => 640; 9856 => fused qsa_qkv_idx
+    const int32_t* cu_seqlens;  // optional [seqs + 1]
+    const int32_t* seq_len;     // optional [seqs]
+    const uint32_t* page_table; // optional [seqs, pt_stride]
+    uint32_t seqs;              // <= 1 => single-seq mode
+    uint32_t pt_stride;
 };
-static_assert(sizeof(QsaIdxUpdateArgs) == 112u, "QsaIdxUpdateArgs size mismatch");
+static_assert(sizeof(QsaIdxUpdateArgs) == 144u, "QsaIdxUpdateArgs size mismatch");
 
-// Packed launch struct for `qsa_indexer_score_*` (104 B).
+// Packed launch struct for `qsa_indexer_score_*` (136 B).
 struct QsaIdxScoreArgs {
     const __nv_bfloat16* idx_qk;   // [tokens, idx_stride]
     const __nv_bfloat16* q_norm_w; // [128]
     const int32_t* position;       // [tokens]
-    const int32_t* slot;           // [1]
+    const int32_t* slot;           // [seqs]
     const void* idx_cache;         // paged_tokens idx_cache vram_vmm base (BF16 or FP8)
     const void* idx_host;          // paged_tokens idx_host ram_pool base (BF16 or FP8)
     const uint64_t* idx_cap;       // [1] live idx_cache VRAM bytes (fill: state_capacity)
@@ -702,12 +751,17 @@ struct QsaIdxScoreArgs {
     uint32_t num_qsa_layers;
     uint32_t max_comp_groups;
     uint32_t tokens;
-    uint32_t idx_stride; // 0 => 640; 9856 => fused qsa_qkv_idx
-    uint32_t pad;
+    uint32_t idx_stride;         // 0 => 640; 9856 => fused qsa_qkv_idx
+    uint32_t seqs;               // <= 1 => single-seq mode
+    const int32_t* token_to_seq; // optional [tokens]
+    const int32_t* seq_len;      // optional [seqs]
+    const uint32_t* page_table;  // optional [seqs, pt_stride]
+    uint32_t pt_stride;
+    uint32_t pad2;
 };
-static_assert(sizeof(QsaIdxScoreArgs) == 104u, "QsaIdxScoreArgs size mismatch");
+static_assert(sizeof(QsaIdxScoreArgs) == 136u, "QsaIdxScoreArgs size mismatch");
 
-// Packed launch struct for `qsa_sparse_gqa_attn_and_gate` (96 B).
+// Packed launch struct for `qsa_sparse_gqa_attn_and_gate` (128 B).
 struct QsaAttnArgs {
     const __nv_bfloat16* q_in;    // [tokens, 16, 256]
     const __nv_bfloat16* gate_in; // [tokens, 16, 256]
@@ -715,7 +769,7 @@ struct QsaAttnArgs {
     const void* kv_host;          // paged_tokens kv_host ram_pool base
     const uint64_t* kv_cap;       // [1] live kv_cache VRAM bytes
     const int32_t* position;      // [tokens]
-    const int32_t* slot;          // [1]
+    const int32_t* slot;          // [seqs]
     const int32_t* topk_groups;   // [tokens, 512]
     const int32_t* topk_counts;   // [tokens]
     __nv_bfloat16* attn_out;      // [tokens, 16, 256]
@@ -723,10 +777,15 @@ struct QsaAttnArgs {
     uint32_t num_qsa_layers;
     uint32_t tokens;
     uint32_t max_context;
+    const int32_t* token_to_seq; // optional [tokens]
+    const int32_t* seq_len;      // optional [seqs]
+    const uint32_t* page_table;  // optional [seqs, pt_stride]
+    uint32_t seqs;               // <= 1 => single-seq mode
+    uint32_t pt_stride;
 };
-static_assert(sizeof(QsaAttnArgs) == 96u, "QsaAttnArgs size mismatch");
+static_assert(sizeof(QsaAttnArgs) == 128u, "QsaAttnArgs size mismatch");
 
-// Packed launch struct for `qsa_sparse_gqa_attn_mma` & `qsa_sparse_gqa_prefill_mma` (112 B).
+// Packed launch struct for `qsa_sparse_gqa_attn_mma` & `qsa_sparse_gqa_prefill_mma` (144 B).
 struct QsaAttnMmaArgs {
     const __nv_bfloat16* q_in;    // [tokens, 16, 256]
     const __nv_bfloat16* gate_in; // [tokens, 16, 256]
@@ -734,7 +793,7 @@ struct QsaAttnMmaArgs {
     const void* kv_host;          // paged_tokens kv_host ram_pool base
     const uint64_t* kv_cap;       // [1] live kv_cache VRAM bytes
     const int32_t* position;      // [tokens]
-    const int32_t* slot;          // [1]
+    const int32_t* slot;          // [seqs]
     const int32_t* topk_groups;   // [tokens, 512]
     const int32_t* topk_counts;   // [tokens]
     __nv_bfloat16* attn_out;      // [tokens, 16, 256]
@@ -744,8 +803,13 @@ struct QsaAttnMmaArgs {
     uint32_t num_qsa_layers;
     uint32_t tokens;
     uint32_t max_context;
+    const int32_t* token_to_seq; // optional [tokens]
+    const int32_t* seq_len;      // optional [seqs]
+    const uint32_t* page_table;  // optional [seqs, pt_stride]
+    uint32_t seqs;               // <= 1 => single-seq mode
+    uint32_t pt_stride;
 };
-static_assert(sizeof(QsaAttnMmaArgs) == 112u, "QsaAttnMmaArgs size mismatch");
+static_assert(sizeof(QsaAttnMmaArgs) == 144u, "QsaAttnMmaArgs size mismatch");
 
 // Packed launch struct for `qsa_sparse_gqa_reduce_gate` (40 B).
 struct QsaReduceGateArgs {
@@ -830,8 +894,19 @@ template <int KV_MODE> __device__ __forceinline__ void qsa_qk_norm_rope_cache_im
             out_k = (d < kQsaRopeHalf) ? (kn * c - smem[d + kQsaRopeHalf] * s) : (kn * c + smem[pair_idx] * s);
         }
 
-        if (a.slot[0] > 0) {
-            uint64_t page = static_cast<uint64_t>(p) >> 4u;
+        uint32_t num_seqs = (a.seqs > 0u) ? a.seqs : 1u;
+        uint32_t seq_idx =
+            (num_seqs > 1u) ? ((a.token_to_seq != nullptr) ? static_cast<uint32_t>(a.token_to_seq[t]) : t) : 0u;
+        if (seq_idx >= num_seqs) {
+            seq_idx = num_seqs - 1u;
+        }
+        int32_t sl = a.slot[seq_idx];
+        if (sl > 0) {
+            uint32_t seq_len_s =
+                (a.seq_len != nullptr) ? static_cast<uint32_t>(a.seq_len[seq_idx]) : static_cast<uint32_t>(p + 1);
+            bool pt_pop = qsa_page_table_is_populated(a.page_table, a.pt_stride, num_seqs, seq_idx, seq_len_s);
+            uint64_t page = qsa_resolve_phys_page(pt_pop, a.page_table, a.pt_stride, num_seqs, seq_idx, sl,
+                                                  static_cast<uint64_t>(p) >> 4u);
             uint64_t off = static_cast<uint64_t>(p) & 15u;
             if constexpr (KV_MODE == kKvModeBf16) {
                 constexpr uint64_t kVPageOffset = static_cast<uint64_t>(kQsaPageTokens) * kQsaKvHeads * kQsaHeadDim;
@@ -970,7 +1045,24 @@ template <bool FP8_IDX> __device__ __forceinline__ void qsa_indexer_update_k_imp
     __shared__ uint32_t s_contig_ok;
     uint32_t d = threadIdx.x;
     uint32_t stride = (a.idx_stride != 0u) ? a.idx_stride : 640u;
-    if (a.spec_qsa_idx_qk != nullptr) {
+    uint32_t num_seqs = (a.seqs > 0u) ? a.seqs : 1u;
+    uint32_t seq_idx = blockIdx.x;
+    if (seq_idx >= num_seqs) {
+        return;
+    }
+    uint32_t t_start = 0u;
+    uint32_t t_end = a.tokens;
+    if (num_seqs > 1u) {
+        t_start = (a.cu_seqlens != nullptr) ? static_cast<uint32_t>(a.cu_seqlens[seq_idx]) : seq_idx;
+        t_end = (a.cu_seqlens != nullptr) ? static_cast<uint32_t>(a.cu_seqlens[seq_idx + 1u]) : (seq_idx + 1u);
+        if (t_end > a.tokens) {
+            t_end = a.tokens;
+        }
+    }
+    if (t_start >= t_end) {
+        return;
+    }
+    if (seq_idx == 0u && a.spec_qsa_idx_qk != nullptr) {
         __nv_bfloat16* dst_l = a.spec_qsa_idx_qk + static_cast<uint64_t>(a.qsa_layer_idx) * 8u * 640u;
         uint32_t st_toks = (a.tokens < 8u) ? a.tokens : 8u;
         for (uint32_t st = 0u; st < st_toks; ++st) {
@@ -978,10 +1070,14 @@ template <bool FP8_IDX> __device__ __forceinline__ void qsa_indexer_update_k_imp
                 a.idx_qk[static_cast<uint64_t>(st) * stride + 512u + d];
         }
     }
-    int32_t sl = a.slot[0];
+    int32_t sl = a.slot[seq_idx];
     if (sl <= 0) {
         return;
     }
+
+    uint32_t seq_len_s = (a.seq_len != nullptr) ? static_cast<uint32_t>(a.seq_len[seq_idx])
+                                                : static_cast<uint32_t>(a.position[t_end - 1u] + 1);
+    bool pt_pop = qsa_page_table_is_populated(a.page_table, a.pt_stride, num_seqs, seq_idx, seq_len_s);
 
     uint8_t* slot_base = a.rec_state + static_cast<uint64_t>(sl) * a.rec_slot_stride;
     __nv_bfloat16* tail_k = reinterpret_cast<__nv_bfloat16*>(slot_base + a.off_idx_tail_k) +
@@ -996,7 +1092,8 @@ template <bool FP8_IDX> __device__ __forceinline__ void qsa_indexer_update_k_imp
     uint64_t fp8_layer_off = static_cast<uint64_t>(a.qsa_layer_idx) * kIdxFp8LayerPageBytes;
 
     auto idx_group_dst = [&](uint32_t g) -> __nv_bfloat16* {
-        uint64_t page = static_cast<uint64_t>(g) >> 2u;
+        uint64_t page = qsa_resolve_phys_page(pt_pop, a.page_table, a.pt_stride, num_seqs, seq_idx, sl,
+                                              static_cast<uint64_t>(g) >> 2u);
         uint64_t sub_g = static_cast<uint64_t>(g) & 3u;
         __nv_bfloat16* base =
             (page < live_idx_pages)
@@ -1006,7 +1103,8 @@ template <bool FP8_IDX> __device__ __forceinline__ void qsa_indexer_update_k_imp
     };
 
     auto idx_fp8_layer_dst = [&](uint32_t g) -> uint8_t* {
-        uint64_t page = static_cast<uint64_t>(g) >> 2u;
+        uint64_t page = qsa_resolve_phys_page(pt_pop, a.page_table, a.pt_stride, num_seqs, seq_idx, sl,
+                                              static_cast<uint64_t>(g) >> 2u);
         uint8_t* base = (page < live_idx_pages)
                             ? (reinterpret_cast<uint8_t*>(a.idx_cache) + page * fp8_page_bytes)
                             : (reinterpret_cast<uint8_t*>(a.idx_host) + (page - live_idx_pages) * fp8_page_bytes);
@@ -1014,7 +1112,7 @@ template <bool FP8_IDX> __device__ __forceinline__ void qsa_indexer_update_k_imp
     };
 
     float k_norm_w = 1.0f + __bfloat162float(a.k_norm_w[d]);
-    int32_t pos0 = a.position[0];
+    int32_t pos0 = a.position[t_start];
     float t0 = (pos0 > 0) ? __bfloat162float(tail_k[0u * kQsaIdxDim + d]) : 0.0f;
     float t1 = (pos0 > 0) ? __bfloat162float(tail_k[1u * kQsaIdxDim + d]) : 0.0f;
     float t2 = (pos0 > 0) ? __bfloat162float(tail_k[2u * kQsaIdxDim + d]) : 0.0f;
@@ -1077,8 +1175,8 @@ template <bool FP8_IDX> __device__ __forceinline__ void qsa_indexer_update_k_imp
     };
 
     // Process any leading tokens before a 4-aligned non-negative position.
-    uint32_t t = 0u;
-    while (t < a.tokens) {
+    uint32_t t = t_start;
+    while (t < t_end) {
         int32_t p = a.position[t];
         if (p >= 0 && (static_cast<uint32_t>(p) & 3u) == 0u) {
             break;
@@ -1088,7 +1186,7 @@ template <bool FP8_IDX> __device__ __forceinline__ void qsa_indexer_update_k_imp
     }
 
     // Fast path: 4 warps process 4 full 4-token groups in parallel (zero intra-group barriers).
-    uint32_t rem_toks = a.tokens - t;
+    uint32_t rem_toks = t_end - t;
     uint32_t n_fast_grps = rem_toks >> 2u;
     if (n_fast_grps > 0u) {
         int32_t p_base = a.position[t];
@@ -1194,7 +1292,7 @@ template <bool FP8_IDX> __device__ __forceinline__ void qsa_indexer_update_k_imp
         }
     }
 
-    for (; t < a.tokens; ++t) {
+    for (; t < t_end; ++t) {
         process_scalar_token(t);
     }
 
@@ -1545,7 +1643,13 @@ __global__ void __launch_bounds__(256, 2) qsa_indexer_score_topk(QsaIdxScoreArgs
     }
 
     int32_t p = a.position[t];
-    int32_t sl = a.slot[0];
+    uint32_t num_seqs = (a.seqs > 0u) ? a.seqs : 1u;
+    uint32_t seq_idx =
+        (num_seqs > 1u) ? ((a.token_to_seq != nullptr) ? static_cast<uint32_t>(a.token_to_seq[t]) : t) : 0u;
+    if (seq_idx >= num_seqs) {
+        seq_idx = num_seqs - 1u;
+    }
+    int32_t sl = a.slot[seq_idx];
     uint32_t complete_groups = (p >= 0) ? (static_cast<uint32_t>(p + 1) >> 2u) : 0u;
     if (complete_groups > a.max_comp_groups) {
         complete_groups = a.max_comp_groups;
@@ -1557,6 +1661,9 @@ __global__ void __launch_bounds__(256, 2) qsa_indexer_score_topk(QsaIdxScoreArgs
         }
         return;
     }
+    uint32_t seq_len_s =
+        (a.seq_len != nullptr) ? static_cast<uint32_t>(a.seq_len[seq_idx]) : static_cast<uint32_t>(p + 1);
+    bool pt_pop = qsa_page_table_is_populated(a.page_table, a.pt_stride, num_seqs, seq_idx, seq_len_s);
 
     uint32_t warp_id = tid >> 5u;
     uint32_t lane = tid & 31u;
@@ -1657,7 +1764,8 @@ __global__ void __launch_bounds__(256, 2) qsa_indexer_score_topk(QsaIdxScoreArgs
                                           static_cast<uint64_t>(a.qsa_layer_idx) * kIdxGroupsPerPage * kQsaIdxDim;
 
     auto idx_group_src = [&](uint32_t g) -> const __nv_bfloat16* {
-        uint64_t page = static_cast<uint64_t>(g) >> 2u;
+        uint64_t page = qsa_resolve_phys_page(pt_pop, a.page_table, a.pt_stride, num_seqs, seq_idx, sl,
+                                              static_cast<uint64_t>(g) >> 2u);
         uint64_t sub_g = static_cast<uint64_t>(g) & 3u;
         const __nv_bfloat16* base = (page < live_idx_pages)
                                         ? (idx_vram_layer + page * idx_page_stride)
@@ -1762,6 +1870,9 @@ __global__ void __launch_bounds__(256, 1) qsa_indexer_score_topk_chunked(QsaIdxS
     uint32_t warp_id = tid >> 5u; // 0..7
     uint32_t lane = tid & 31u;    // 0..31
     int32_t sl = a.slot[0];
+    uint32_t seq_len_0 = (a.seq_len != nullptr) ? static_cast<uint32_t>(a.seq_len[0])
+                                                : static_cast<uint32_t>(a.position[a.tokens - 1u] + 1);
+    bool pt_pop = qsa_page_table_is_populated(a.page_table, a.pt_stride, 1u, 0u, seq_len_0);
     uint32_t max_p = a.max_comp_groups * kQsaCompressRatio - 1u;
     float* sc_row = a.scores_ws + static_cast<uint64_t>(blockIdx.x) * row_stride;
 
@@ -1860,7 +1971,8 @@ __global__ void __launch_bounds__(256, 1) qsa_indexer_score_topk_chunked(QsaIdxS
                 uint32_t r = rb + cp_r0;
                 uint32_t g = g_tile + r;
                 if (g < complete_groups) {
-                    uint64_t page = static_cast<uint64_t>(g) >> 2u;
+                    uint64_t page = qsa_resolve_phys_page(pt_pop, a.page_table, a.pt_stride, 1u, 0u, sl,
+                                                          static_cast<uint64_t>(g) >> 2u);
                     uint64_t sub_g = static_cast<uint64_t>(g) & 3u;
                     if (page < live_idx_pages) {
                         const __nv_bfloat16* src =
@@ -1933,9 +2045,26 @@ __global__ void __launch_bounds__(128, 2) qsa_indexer_score_split(QsaIdxScoreArg
     __shared__ uint32_t s_cg[8];
     __shared__ int32_t s_pos[8];
 
-    int32_t sl = a.slot[0];
-    uint32_t t_base = blockIdx.x * 8u;
-    if (sl <= 0 || t_base >= a.tokens) {
+    uint32_t num_seqs = (a.seqs > 0u) ? a.seqs : 1u;
+    uint32_t seq_idx = 0u;
+    uint32_t t_base = 0u;
+    uint32_t n_tok_blk = 0u;
+    if (num_seqs > 1u) {
+        seq_idx = blockIdx.x;
+        if (seq_idx >= num_seqs) {
+            return;
+        }
+        t_base = seq_idx;
+        n_tok_blk = (t_base < a.tokens) ? 1u : 0u;
+    } else {
+        t_base = blockIdx.x * 8u;
+        n_tok_blk = (t_base < a.tokens) ? (a.tokens - t_base) : 0u;
+        if (n_tok_blk > 8u) {
+            n_tok_blk = 8u;
+        }
+    }
+    int32_t sl = a.slot[seq_idx];
+    if (sl <= 0 || n_tok_blk == 0u) {
         return;
     }
 
@@ -1949,10 +2078,6 @@ __global__ void __launch_bounds__(128, 2) qsa_indexer_score_split(QsaIdxScoreArg
     uint32_t tid = threadIdx.x;
     uint32_t warp = tid >> 5u; // 0..3
     uint32_t lane = tid & 31u; // 0..31
-    uint32_t n_tok_blk = a.tokens - t_base;
-    if (n_tok_blk > 8u) {
-        n_tok_blk = 8u;
-    }
 
     if (tid < 8u) {
         uint32_t cg = 0u;
@@ -1980,6 +2105,9 @@ __global__ void __launch_bounds__(128, 2) qsa_indexer_score_split(QsaIdxScoreArg
     if (max_cg == 0u) {
         return;
     }
+    uint32_t seq_len_s =
+        (a.seq_len != nullptr) ? static_cast<uint32_t>(a.seq_len[seq_idx]) : (max_cg * kQsaCompressRatio);
+    bool pt_pop = qsa_page_table_is_populated(a.page_table, a.pt_stride, num_seqs, seq_idx, seq_len_s);
 
     // Normalize + partial-RoPE all active tokens' 4 Q heads into `s_q[nt][0..7][0..127]` across 4 warps.
     // Compute `(c, s)` ONCE per token (not 4x per head) and reuse across all 4 Q heads in registers!
@@ -2079,37 +2207,44 @@ __global__ void __launch_bounds__(128, 2) qsa_indexer_score_split(QsaIdxScoreArg
 
     auto issue_k_tile = [&](uint32_t ti, uint32_t buf) {
         uint32_t g_base = ti << 4u;
-        uint64_t page0 = static_cast<uint64_t>(g_base) >> 2u;
-        if (g_base + 16u <= max_cg && page0 + 4ULL <= live_idx_pages) {
+        uint64_t lp0 = static_cast<uint64_t>(g_base) >> 2u;
+        if (g_base + 16u <= max_cg) {
+            uint64_t p0 = qsa_resolve_phys_page(pt_pop, a.page_table, a.pt_stride, num_seqs, seq_idx, sl, lp0 + 0ULL);
+            uint64_t p1 = qsa_resolve_phys_page(pt_pop, a.page_table, a.pt_stride, num_seqs, seq_idx, sl, lp0 + 1ULL);
+            uint64_t p2 = qsa_resolve_phys_page(pt_pop, a.page_table, a.pt_stride, num_seqs, seq_idx, sl, lp0 + 2ULL);
+            uint64_t p3 = qsa_resolve_phys_page(pt_pop, a.page_table, a.pt_stride, num_seqs, seq_idx, sl, lp0 + 3ULL);
+            if (p0 < live_idx_pages && p1 < live_idx_pages && p2 < live_idx_pages && p3 < live_idx_pages) {
 #pragma unroll
-            for (uint32_t rb = 0u; rb < 16u; rb += 2u) {
-                uint32_t r = rb + cp_r0;
-                uint64_t page = page0 + (r >> 2u);
-                uint64_t sub_g = r & 3u;
-                const __nv_bfloat16* src = idx_vram_layer + page * idx_page_stride + sub_g * kQsaIdxDim + cp_col;
-                cp_async_cg_16(&s_k[warp][buf][r][cp_col], src);
-            }
-        } else {
-            uint4 z = {0u, 0u, 0u, 0u};
-#pragma unroll
-            for (uint32_t rb = 0u; rb < 16u; rb += 2u) {
-                uint32_t r = rb + cp_r0;
-                uint32_t g = g_base + r;
-                if (g < max_cg) {
-                    uint64_t page = static_cast<uint64_t>(g) >> 2u;
-                    uint64_t sub_g = static_cast<uint64_t>(g) & 3u;
-                    if (page < live_idx_pages) {
-                        const __nv_bfloat16* src =
-                            idx_vram_layer + page * idx_page_stride + sub_g * kQsaIdxDim + cp_col;
-                        cp_async_cg_16(&s_k[warp][buf][r][cp_col], src);
-                    } else {
-                        const __nv_bfloat16* src =
-                            idx_host_layer + (page - live_idx_pages) * idx_page_stride + sub_g * kQsaIdxDim + cp_col;
-                        *reinterpret_cast<uint4*>(&s_k[warp][buf][r][cp_col]) = *reinterpret_cast<const uint4*>(src);
-                    }
-                } else {
-                    *reinterpret_cast<uint4*>(&s_k[warp][buf][r][cp_col]) = z;
+                for (uint32_t rb = 0u; rb < 16u; rb += 2u) {
+                    uint32_t r = rb + cp_r0;
+                    uint64_t page = (rb < 4u) ? p0 : ((rb < 8u) ? p1 : ((rb < 12u) ? p2 : p3));
+                    uint64_t sub_g = r & 3u;
+                    const __nv_bfloat16* src = idx_vram_layer + page * idx_page_stride + sub_g * kQsaIdxDim + cp_col;
+                    cp_async_cg_16(&s_k[warp][buf][r][cp_col], src);
                 }
+                cp_async_commit();
+                return;
+            }
+        }
+        uint4 z = {0u, 0u, 0u, 0u};
+#pragma unroll
+        for (uint32_t rb = 0u; rb < 16u; rb += 2u) {
+            uint32_t r = rb + cp_r0;
+            uint32_t g = g_base + r;
+            if (g < max_cg) {
+                uint64_t page = qsa_resolve_phys_page(pt_pop, a.page_table, a.pt_stride, num_seqs, seq_idx, sl,
+                                                      static_cast<uint64_t>(g) >> 2u);
+                uint64_t sub_g = static_cast<uint64_t>(g) & 3u;
+                if (page < live_idx_pages) {
+                    const __nv_bfloat16* src = idx_vram_layer + page * idx_page_stride + sub_g * kQsaIdxDim + cp_col;
+                    cp_async_cg_16(&s_k[warp][buf][r][cp_col], src);
+                } else {
+                    const __nv_bfloat16* src =
+                        idx_host_layer + (page - live_idx_pages) * idx_page_stride + sub_g * kQsaIdxDim + cp_col;
+                    *reinterpret_cast<uint4*>(&s_k[warp][buf][r][cp_col]) = *reinterpret_cast<const uint4*>(src);
+                }
+            } else {
+                *reinterpret_cast<uint4*>(&s_k[warp][buf][r][cp_col]) = z;
             }
         }
         cp_async_commit();
@@ -2199,9 +2334,26 @@ __global__ void __launch_bounds__(128, 3) qsa_indexer_score_split_fp8(QsaIdxScor
     __shared__ uint32_t s_cg[8];
     __shared__ int32_t s_pos[8];
 
-    int32_t sl = a.slot[0];
-    uint32_t t_base = blockIdx.x * 8u;
-    if (sl <= 0 || t_base >= a.tokens) {
+    uint32_t num_seqs = (a.seqs > 0u) ? a.seqs : 1u;
+    uint32_t seq_idx = 0u;
+    uint32_t t_base = 0u;
+    uint32_t n_tok_blk = 0u;
+    if (num_seqs > 1u) {
+        seq_idx = blockIdx.x;
+        if (seq_idx >= num_seqs) {
+            return;
+        }
+        t_base = seq_idx;
+        n_tok_blk = (t_base < a.tokens) ? 1u : 0u;
+    } else {
+        t_base = blockIdx.x * 8u;
+        n_tok_blk = (t_base < a.tokens) ? (a.tokens - t_base) : 0u;
+        if (n_tok_blk > 8u) {
+            n_tok_blk = 8u;
+        }
+    }
+    int32_t sl = a.slot[seq_idx];
+    if (sl <= 0 || n_tok_blk == 0u) {
         return;
     }
 
@@ -2215,10 +2367,6 @@ __global__ void __launch_bounds__(128, 3) qsa_indexer_score_split_fp8(QsaIdxScor
     uint32_t tid = threadIdx.x;
     uint32_t warp = tid >> 5u; // 0..3
     uint32_t lane = tid & 31u; // 0..31
-    uint32_t n_tok_blk = a.tokens - t_base;
-    if (n_tok_blk > 8u) {
-        n_tok_blk = 8u;
-    }
 
     if (tid < 8u) {
         uint32_t cg = 0u;
@@ -2246,6 +2394,9 @@ __global__ void __launch_bounds__(128, 3) qsa_indexer_score_split_fp8(QsaIdxScor
     if (max_cg == 0u) {
         return;
     }
+    uint32_t seq_len_s =
+        (a.seq_len != nullptr) ? static_cast<uint32_t>(a.seq_len[seq_idx]) : (max_cg * kQsaCompressRatio);
+    bool pt_pop = qsa_page_table_is_populated(a.page_table, a.pt_stride, num_seqs, seq_idx, seq_len_s);
 
     uint32_t n_nt = (n_tok_blk + 1u) >> 1u;
     uint32_t max_p = a.max_comp_groups * kQsaCompressRatio - 1u;
@@ -2337,53 +2488,63 @@ __global__ void __launch_bounds__(128, 3) qsa_indexer_score_split_fp8(QsaIdxScor
 
     auto issue_k_tile = [&](uint32_t ti, uint32_t buf) {
         uint32_t g_base = ti << 4u;
-        uint64_t page0 = static_cast<uint64_t>(g_base) >> 2u;
-        if (g_base + 16u <= max_cg && page0 + 4ULL <= live_idx_pages) {
+        uint64_t lp0 = static_cast<uint64_t>(g_base) >> 2u;
+        if (g_base + 16u <= max_cg) {
+            uint64_t p0 = qsa_resolve_phys_page(pt_pop, a.page_table, a.pt_stride, num_seqs, seq_idx, sl, lp0 + 0ULL);
+            uint64_t p1 = qsa_resolve_phys_page(pt_pop, a.page_table, a.pt_stride, num_seqs, seq_idx, sl, lp0 + 1ULL);
+            uint64_t p2 = qsa_resolve_phys_page(pt_pop, a.page_table, a.pt_stride, num_seqs, seq_idx, sl, lp0 + 2ULL);
+            uint64_t p3 = qsa_resolve_phys_page(pt_pop, a.page_table, a.pt_stride, num_seqs, seq_idx, sl, lp0 + 3ULL);
+            if (p0 < live_idx_pages && p1 < live_idx_pages && p2 < live_idx_pages && p3 < live_idx_pages) {
 #pragma unroll
-            for (uint32_t rb = 0u; rb < 16u; rb += 4u) {
-                uint32_t r = rb + cp_r0;
-                uint64_t page = page0 + (r >> 2u);
-                uint64_t sub_g = r & 3u;
-                const uint8_t* src = idx_vram_layer + page * fp8_page_bytes + sub_g * kQsaIdxDim + cp_col;
-                cp_async_cg_16(&s_k[warp][buf][r][cp_col], src);
+                for (uint32_t rb = 0u; rb < 16u; rb += 4u) {
+                    uint32_t r = rb + cp_r0;
+                    uint64_t page = (rb == 0u) ? p0 : ((rb == 4u) ? p1 : ((rb == 8u) ? p2 : p3));
+                    uint64_t sub_g = r & 3u;
+                    const uint8_t* src = idx_vram_layer + page * fp8_page_bytes + sub_g * kQsaIdxDim + cp_col;
+                    cp_async_cg_16(&s_k[warp][buf][r][cp_col], src);
+                }
+                if (lane < 4u) {
+                    uint64_t sc_page = (lane == 0u) ? p0 : ((lane == 1u) ? p1 : ((lane == 2u) ? p2 : p3));
+                    const uint8_t* sc_src = idx_vram_layer + sc_page * fp8_page_bytes + kIdxFp8DataPageBytes;
+                    cp_async_cg_16(&s_sc[warp][buf][lane * 4u], sc_src);
+                }
+                cp_async_commit();
+                return;
             }
-            if (lane < 4u) {
-                const uint8_t* sc_src = idx_vram_layer + (page0 + lane) * fp8_page_bytes + kIdxFp8DataPageBytes;
-                cp_async_cg_16(&s_sc[warp][buf][lane * 4u], sc_src);
-            }
-        } else {
-            uint4 z = {0u, 0u, 0u, 0u};
+        }
+        uint4 z = {0u, 0u, 0u, 0u};
 #pragma unroll
-            for (uint32_t rb = 0u; rb < 16u; rb += 4u) {
-                uint32_t r = rb + cp_r0;
-                uint32_t g = g_base + r;
-                if (g < max_cg) {
-                    uint64_t page = static_cast<uint64_t>(g) >> 2u;
-                    uint64_t sub_g = static_cast<uint64_t>(g) & 3u;
-                    if (page < live_idx_pages) {
-                        const uint8_t* src = idx_vram_layer + page * fp8_page_bytes + sub_g * kQsaIdxDim + cp_col;
-                        cp_async_cg_16(&s_k[warp][buf][r][cp_col], src);
-                    } else {
-                        const uint8_t* src =
-                            idx_host_layer + (page - live_idx_pages) * fp8_page_bytes + sub_g * kQsaIdxDim + cp_col;
-                        *reinterpret_cast<uint4*>(&s_k[warp][buf][r][cp_col]) = *reinterpret_cast<const uint4*>(src);
-                    }
+        for (uint32_t rb = 0u; rb < 16u; rb += 4u) {
+            uint32_t r = rb + cp_r0;
+            uint32_t g = g_base + r;
+            if (g < max_cg) {
+                uint64_t page = qsa_resolve_phys_page(pt_pop, a.page_table, a.pt_stride, num_seqs, seq_idx, sl,
+                                                      static_cast<uint64_t>(g) >> 2u);
+                uint64_t sub_g = static_cast<uint64_t>(g) & 3u;
+                if (page < live_idx_pages) {
+                    const uint8_t* src = idx_vram_layer + page * fp8_page_bytes + sub_g * kQsaIdxDim + cp_col;
+                    cp_async_cg_16(&s_k[warp][buf][r][cp_col], src);
                 } else {
-                    *reinterpret_cast<uint4*>(&s_k[warp][buf][r][cp_col]) = z;
+                    const uint8_t* src =
+                        idx_host_layer + (page - live_idx_pages) * fp8_page_bytes + sub_g * kQsaIdxDim + cp_col;
+                    *reinterpret_cast<uint4*>(&s_k[warp][buf][r][cp_col]) = *reinterpret_cast<const uint4*>(src);
                 }
+            } else {
+                *reinterpret_cast<uint4*>(&s_k[warp][buf][r][cp_col]) = z;
             }
-            if (lane < 16u) {
-                uint32_t g = g_base + lane;
-                if (g < max_cg) {
-                    uint64_t page = static_cast<uint64_t>(g) >> 2u;
-                    uint64_t sub_g = static_cast<uint64_t>(g) & 3u;
-                    const uint8_t* pbase = (page < live_idx_pages)
-                                               ? (idx_vram_layer + page * fp8_page_bytes)
-                                               : (idx_host_layer + (page - live_idx_pages) * fp8_page_bytes);
-                    s_sc[warp][buf][lane] = reinterpret_cast<const float*>(pbase + kIdxFp8DataPageBytes)[sub_g];
-                } else {
-                    s_sc[warp][buf][lane] = 0.0f;
-                }
+        }
+        if (lane < 16u) {
+            uint32_t g = g_base + lane;
+            if (g < max_cg) {
+                uint64_t page = qsa_resolve_phys_page(pt_pop, a.page_table, a.pt_stride, num_seqs, seq_idx, sl,
+                                                      static_cast<uint64_t>(g) >> 2u);
+                uint64_t sub_g = static_cast<uint64_t>(g) & 3u;
+                const uint8_t* pbase = (page < live_idx_pages)
+                                           ? (idx_vram_layer + page * fp8_page_bytes)
+                                           : (idx_host_layer + (page - live_idx_pages) * fp8_page_bytes);
+                s_sc[warp][buf][lane] = reinterpret_cast<const float*>(pbase + kIdxFp8DataPageBytes)[sub_g];
+            } else {
+                s_sc[warp][buf][lane] = 0.0f;
             }
         }
         cp_async_commit();
@@ -2514,6 +2675,9 @@ __global__ void __launch_bounds__(256, 2) qsa_indexer_score_topk_chunked_fp8(Qsa
     uint32_t warp_id = tid >> 5u; // 0..7
     uint32_t lane = tid & 31u;    // 0..31
     int32_t sl = a.slot[0];
+    uint32_t seq_len_0 = (a.seq_len != nullptr) ? static_cast<uint32_t>(a.seq_len[0])
+                                                : static_cast<uint32_t>(a.position[a.tokens - 1u] + 1);
+    bool pt_pop = qsa_page_table_is_populated(a.page_table, a.pt_stride, 1u, 0u, seq_len_0);
     uint32_t max_p = a.max_comp_groups * kQsaCompressRatio - 1u;
     float* sc_row = a.scores_ws + static_cast<uint64_t>(blockIdx.x) * row_stride;
 
@@ -2606,7 +2770,8 @@ __global__ void __launch_bounds__(256, 2) qsa_indexer_score_topk_chunked_fp8(Qsa
                 uint32_t r = rb + cp_r0;
                 uint32_t g = g_tile + r;
                 if (g < complete_groups) {
-                    uint64_t page = static_cast<uint64_t>(g) >> 2u;
+                    uint64_t page = qsa_resolve_phys_page(pt_pop, a.page_table, a.pt_stride, 1u, 0u, sl,
+                                                          static_cast<uint64_t>(g) >> 2u);
                     uint64_t sub_g = static_cast<uint64_t>(g) & 3u;
                     if (page < live_idx_pages) {
                         const uint8_t* src = idx_vram_layer + page * fp8_page_bytes + sub_g * kQsaIdxDim + cp_col;
@@ -2624,7 +2789,8 @@ __global__ void __launch_bounds__(256, 2) qsa_indexer_score_topk_chunked_fp8(Qsa
             if (lane < 16u) {
                 uint32_t g = g_tile + lane;
                 if (g < complete_groups) {
-                    uint64_t page = static_cast<uint64_t>(g) >> 2u;
+                    uint64_t page = qsa_resolve_phys_page(pt_pop, a.page_table, a.pt_stride, 1u, 0u, sl,
+                                                          static_cast<uint64_t>(g) >> 2u);
                     uint64_t sub_g = static_cast<uint64_t>(g) & 3u;
                     const uint8_t* pbase = (page < live_idx_pages)
                                                ? (idx_vram_layer + page * fp8_page_bytes)
@@ -2716,7 +2882,13 @@ __global__ void __launch_bounds__(512, 2) qsa_indexer_radix_topk(QsaIdxScoreArgs
     }
 
     int32_t p = a.position[t];
-    int32_t sl = a.slot[0];
+    uint32_t num_seqs = (a.seqs > 0u) ? a.seqs : 1u;
+    uint32_t seq_idx =
+        (num_seqs > 1u) ? ((a.token_to_seq != nullptr) ? static_cast<uint32_t>(a.token_to_seq[t]) : t) : 0u;
+    if (seq_idx >= num_seqs) {
+        seq_idx = num_seqs - 1u;
+    }
+    int32_t sl = a.slot[seq_idx];
     uint32_t complete_groups = (p >= 0) ? (static_cast<uint32_t>(p + 1) >> 2u) : 0u;
     if (complete_groups > a.max_comp_groups) {
         complete_groups = a.max_comp_groups;
@@ -3139,7 +3311,17 @@ __global__ void __launch_bounds__(256, 3) qsa_sparse_gqa_attn_and_gate(QsaAttnAr
         __syncthreads();
     }
 
-    if (a.slot[0] > 0) {
+    uint32_t num_seqs = (a.seqs > 0u) ? a.seqs : 1u;
+    uint32_t seq_idx =
+        (num_seqs > 1u) ? ((a.token_to_seq != nullptr) ? static_cast<uint32_t>(a.token_to_seq[t]) : t) : 0u;
+    if (seq_idx >= num_seqs) {
+        seq_idx = num_seqs - 1u;
+    }
+    int32_t sl = a.slot[seq_idx];
+    if (sl > 0) {
+        uint32_t seq_len_s =
+            (a.seq_len != nullptr) ? static_cast<uint32_t>(a.seq_len[seq_idx]) : static_cast<uint32_t>(q_pos + 1);
+        bool pt_pop = qsa_page_table_is_populated(a.page_table, a.pt_stride, num_seqs, seq_idx, seq_len_s);
         constexpr uint64_t kTokStride = static_cast<uint64_t>(kQsaKvHeads) * kQsaHeadDim;     // 512 BF16s = 1 KiB
         constexpr uint64_t kVPageOffset = static_cast<uint64_t>(kQsaPageTokens) * kTokStride; // 8192 BF16s = 16 KiB
         uint32_t lane_off = lane * 8u;
@@ -3153,7 +3335,8 @@ __global__ void __launch_bounds__(256, 3) qsa_sparse_gqa_attn_and_gate(QsaAttnAr
         uint64_t page_bytes = page_stride * sizeof(__nv_bfloat16);
         uint64_t live_vram_pages = (a.kv_cap != nullptr) ? (a.kv_cap[0] / page_bytes) : 0xFFFFFFFFFFFFFFFFULL;
 
-        auto page_k_base = [&](uint64_t page) -> const __nv_bfloat16* {
+        auto page_k_base = [&](uint64_t lp) -> const __nv_bfloat16* {
+            uint64_t page = qsa_resolve_phys_page(pt_pop, a.page_table, a.pt_stride, num_seqs, seq_idx, sl, lp);
             return (page < live_vram_pages) ? (kv_vram_base + page * page_stride)
                                             : (kv_host_base + (page - live_vram_pages) * page_stride);
         };
@@ -3408,7 +3591,17 @@ template <int KV_MODE> __device__ __forceinline__ void qsa_sparse_gqa_attn_mma_i
     float m_o = -1e30f;
     float l_o = 0.0f;
 
-    if (a.slot[0] > 0) {
+    uint32_t num_seqs = (a.seqs > 0u) ? a.seqs : 1u;
+    uint32_t seq_idx =
+        (num_seqs > 1u) ? ((a.token_to_seq != nullptr) ? static_cast<uint32_t>(a.token_to_seq[t]) : t) : 0u;
+    if (seq_idx >= num_seqs) {
+        seq_idx = num_seqs - 1u;
+    }
+    int32_t sl = a.slot[seq_idx];
+    if (sl > 0) {
+        uint32_t seq_len_s =
+            (a.seq_len != nullptr) ? static_cast<uint32_t>(a.seq_len[seq_idx]) : static_cast<uint32_t>(q_pos + 1);
+        bool pt_pop = qsa_page_table_is_populated(a.page_table, a.pt_stride, num_seqs, seq_idx, seq_len_s);
         constexpr uint64_t kTokStride = static_cast<uint64_t>(kQsaKvHeads) * kQsaHeadDim;     // 512 BF16 = 1 KiB
         constexpr uint64_t kVPageOffset = static_cast<uint64_t>(kQsaPageTokens) * kTokStride; // 8192 BF16 = 16 KiB
         constexpr float kScale = 0.0625f;                                                     // 1 / sqrt(256)
@@ -3426,7 +3619,8 @@ template <int KV_MODE> __device__ __forceinline__ void qsa_sparse_gqa_attn_mma_i
         uint64_t live_vram_pages = (a.kv_cap != nullptr) ? (a.kv_cap[0] / page_bytes) : 0xFFFFFFFFFFFFFFFFULL;
 
         auto group_k_ptr = [&](uint32_t g, bool& is_vram) -> const __nv_bfloat16* {
-            uint64_t page = static_cast<uint64_t>(g >> 2u);
+            uint64_t page = qsa_resolve_phys_page(pt_pop, a.page_table, a.pt_stride, num_seqs, seq_idx, sl,
+                                                  static_cast<uint64_t>(g >> 2u));
             is_vram = (page < live_vram_pages);
             if constexpr (!kIsQuantKv) {
                 const __nv_bfloat16* pbase = is_vram ? (kv_vram_base + page * page_stride)
@@ -3497,7 +3691,8 @@ template <int KV_MODE> __device__ __forceinline__ void qsa_sparse_gqa_attn_mma_i
                         }
                     }
                 } else {
-                    uint64_t page = static_cast<uint64_t>(tail_start) >> 4u;
+                    uint64_t page = qsa_resolve_phys_page(pt_pop, a.page_table, a.pt_stride, num_seqs, seq_idx, sl,
+                                                          static_cast<uint64_t>(tail_start) >> 4u);
                     uint64_t off = static_cast<uint64_t>(tail_start) & 15u;
                     bool is_vram = (page < live_vram_pages);
                     if constexpr (!kIsQuantKv) {
@@ -4117,7 +4312,11 @@ template <int KV_MODE> __device__ __forceinline__ void qsa_sparse_gqa_prefill_mm
     float m_o = -1e30f;
     float l_o = 0.0f;
 
-    if (a.slot[0] > 0) {
+    int32_t sl = a.slot[0];
+    if (sl > 0) {
+        uint32_t seq_len_0 = (a.seq_len != nullptr) ? static_cast<uint32_t>(a.seq_len[0])
+                                                    : static_cast<uint32_t>(a.position[a.tokens - 1u] + 1);
+        bool pt_pop = qsa_page_table_is_populated(a.page_table, a.pt_stride, 1u, 0u, seq_len_0);
         constexpr uint64_t kTokStride = static_cast<uint64_t>(kQsaKvHeads) * kQsaHeadDim;     // 512 BF16 = 1 KiB
         constexpr uint64_t kVPageOffset = static_cast<uint64_t>(kQsaPageTokens) * kTokStride; // 8192 BF16 = 16 KiB
         constexpr float kScale = 0.0625f;                                                     // 1 / sqrt(256)
@@ -4135,7 +4334,8 @@ template <int KV_MODE> __device__ __forceinline__ void qsa_sparse_gqa_prefill_mm
         uint64_t live_vram_pages = (a.kv_cap != nullptr) ? (a.kv_cap[0] / page_bytes) : 0xFFFFFFFFFFFFFFFFULL;
 
         auto group_k_ptr = [&](uint32_t g, bool& is_vram) -> const __nv_bfloat16* {
-            uint64_t page = static_cast<uint64_t>(g >> 2u);
+            uint64_t page =
+                qsa_resolve_phys_page(pt_pop, a.page_table, a.pt_stride, 1u, 0u, sl, static_cast<uint64_t>(g >> 2u));
             is_vram = (page < live_vram_pages);
             if constexpr (!kIsQuantKv) {
                 const __nv_bfloat16* pbase = is_vram ? (kv_vram_base + page * page_stride)
@@ -4481,7 +4681,8 @@ template <int KV_MODE> __device__ __forceinline__ void qsa_sparse_gqa_prefill_mm
                 uint32_t tc = s_tail_c[warp];
                 if (tc > 0u) {
                     uint32_t ts = s_tail_s[warp];
-                    uint64_t page = static_cast<uint64_t>(ts) >> 4u;
+                    uint64_t page = qsa_resolve_phys_page(pt_pop, a.page_table, a.pt_stride, 1u, 0u, sl,
+                                                          static_cast<uint64_t>(ts) >> 4u);
                     uint64_t off = static_cast<uint64_t>(ts) & 15u;
                     bool is_vram = (page < live_vram_pages);
                     if constexpr (!kIsQuantKv) {

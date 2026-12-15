@@ -413,13 +413,13 @@ struct DflashAttnGqa8Args {
 };
 static_assert(sizeof(DflashAttnGqa8Args) == 104u, "DflashAttnGqa8Args size mismatch");
 
-// Packed launch struct for `dflash_ctx_kv_store` (88 B).
+// Packed launch struct for `dflash_ctx_kv_store` (104 B).
 struct DflashCtxKvArgs {
     const __nv_bfloat16* k_in;     // [max_rows, kv_stride] (default 256 = 2*128)
     const __nv_bfloat16* v_in;     // [max_rows, kv_stride] (default 256 = 2*128)
     const __nv_bfloat16* k_norm_w; // [128]
     const int32_t* position;       // [max_rows]
-    const int32_t* slot;           // [1]
+    const int32_t* slot;           // [seqs]
     const int32_t* limit_ptr;      // optional [1] device count (`accepted_count`); nullptr => use `static_tokens`
     uint8_t* rec_state;            // per_seq state base
     uint64_t rec_slot_stride;
@@ -427,9 +427,12 @@ struct DflashCtxKvArgs {
     uint32_t draft_layer;
     uint32_t static_tokens;
     uint32_t max_context;
-    uint32_t kv_stride; // 0 => 256; 512 => fused df_ctx_kv
+    uint32_t kv_stride;          // 0 => 256; 512 => fused df_ctx_kv
+    const int32_t* token_to_seq; // optional [max_rows]
+    uint32_t seqs;               // <= 1 => single-seq mode
+    uint32_t pad;
 };
-static_assert(sizeof(DflashCtxKvArgs) == 88u, "DflashCtxKvArgs size mismatch");
+static_assert(sizeof(DflashCtxKvArgs) == 104u, "DflashCtxKvArgs size mismatch");
 
 // Packed launch struct for `dflash_selector_walk` (64 B).
 struct DflashSelectArgs {
@@ -505,7 +508,7 @@ struct DflashCommitGdnSsmArgs {
 };
 static_assert(sizeof(DflashCommitGdnSsmArgs) == 96u, "DflashCommitGdnSsmArgs size mismatch");
 
-// Packed launch struct for `dflash_commit_qsa_idx_all` / `dflash_commit_qsa_idx_all_fp8` (96 B).
+// Packed launch struct for `dflash_commit_qsa_idx_all` / `dflash_commit_qsa_idx_all_fp8` (120 B).
 struct DflashCommitQsaArgs {
     const __nv_bfloat16* idx_qk_all; // [num_qsa_layers, 8, 640]
     const __nv_bfloat16* k_norm_all; // [num_qsa_layers, 128]
@@ -520,8 +523,12 @@ struct DflashCommitQsaArgs {
     uint64_t off_qsa_tail;
     uint32_t num_qsa_layers;
     uint32_t max_comp_groups;
+    const int32_t* seq_len;     // optional [seqs]
+    const uint32_t* page_table; // optional [seqs, pt_stride]
+    uint32_t pt_stride;
+    uint32_t pad;
 };
-static_assert(sizeof(DflashCommitQsaArgs) == 96u, "DflashCommitQsaArgs size mismatch");
+static_assert(sizeof(DflashCommitQsaArgs) == 120u, "DflashCommitQsaArgs size mismatch");
 
 // Embed 8-token draft block: row 0 = anchor `input_tokens[0]`, rows 1..7 = `mask_token_id` (248077).
 // Grid: (64, 1, 1), Block: (256, 1, 1).
@@ -1268,10 +1275,6 @@ __global__ void dflash_ctx_kv_store(DflashCtxKvArgs a) {
     uint32_t kh = blockIdx.y;
     uint32_t d = threadIdx.x;
 
-    int32_t sl = a.slot[0];
-    if (sl <= 0 || kh >= kDflashKvHeads) {
-        return;
-    }
     uint32_t lim = a.static_tokens;
     if (a.limit_ptr != nullptr) {
         int32_t nacc = a.limit_ptr[0];
@@ -1283,7 +1286,18 @@ __global__ void dflash_ctx_kv_store(DflashCtxKvArgs a) {
         }
         lim = static_cast<uint32_t>(nacc);
     }
-    if (t >= lim) {
+    if (t >= lim || kh >= kDflashKvHeads) {
+        return;
+    }
+
+    uint32_t num_seqs = (a.seqs > 0u) ? a.seqs : 1u;
+    uint32_t seq_idx =
+        (num_seqs > 1u) ? ((a.token_to_seq != nullptr) ? static_cast<uint32_t>(a.token_to_seq[t]) : t) : 0u;
+    if (seq_idx >= num_seqs) {
+        seq_idx = num_seqs - 1u;
+    }
+    int32_t sl = a.slot[seq_idx];
+    if (sl <= 0) {
         return;
     }
 
@@ -2115,6 +2129,10 @@ template <bool FP8_IDX> __device__ __forceinline__ void dflash_commit_qsa_idx_al
     uint64_t fp8_layer_off = static_cast<uint64_t>(ql) * kIdxFp8LayerPageBytes;
 
     int32_t pos0 = a.position[0];
+    uint32_t seq_len_0 =
+        (a.seq_len != nullptr) ? static_cast<uint32_t>(a.seq_len[0]) : static_cast<uint32_t>(pos0 + nacc);
+    bool pt_pop = (a.page_table != nullptr && a.pt_stride > 0u) &&
+                  ((seq_len_0 <= kQsaPageTokens) || (a.pt_stride > 1u && a.page_table[0] != a.page_table[1]));
     float t0 = (pos0 > 0) ? __bfloat162float(tail_k[0u * kQsaIdxDim + d]) : 0.0f;
     float t1 = (pos0 > 0) ? __bfloat162float(tail_k[1u * kQsaIdxDim + d]) : 0.0f;
     float t2 = (pos0 > 0) ? __bfloat162float(tail_k[2u * kQsaIdxDim + d]) : 0.0f;
@@ -2161,7 +2179,8 @@ template <bool FP8_IDX> __device__ __forceinline__ void dflash_commit_qsa_idx_al
                     float s = s_sin[pair_idx];
                     out_k = (d < kQsaRopeHalf) ? (kn * c - smem[d + kQsaRopeHalf] * s) : (kn * c + smem[pair_idx] * s);
                 }
-                uint64_t page = static_cast<uint64_t>(g) >> 2u;
+                uint64_t lp = static_cast<uint64_t>(g) >> 2u;
+                uint64_t page = pt_pop ? static_cast<uint64_t>(a.page_table[lp]) : lp;
                 uint64_t sub_g = static_cast<uint64_t>(g) & 3u;
                 if constexpr (!FP8_IDX) {
                     __nv_bfloat16* idx_base =

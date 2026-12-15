@@ -107,14 +107,18 @@ __device__ __forceinline__ void cp_async_wait_2() {
 __device__ __forceinline__ void ldmatrix_x4_b16(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3,
                                                 const void* smem_ptr) {
     uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
-    asm("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];"
-        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
-        : "r"(smem_addr));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+                 : "r"(smem_addr)
+                 : "memory");
 }
 
 __device__ __forceinline__ void ldmatrix_x2_b16(uint32_t& r0, uint32_t& r1, const void* smem_ptr) {
     uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
-    asm("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];" : "=r"(r0), "=r"(r1) : "r"(smem_addr));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];"
+                 : "=r"(r0), "=r"(r1)
+                 : "r"(smem_addr)
+                 : "memory");
 }
 
 __device__ __forceinline__ void mma_m16n8k16_bf16_acc(float& d0, float& d1, float& d2, float& d3, uint32_t a0,
@@ -647,11 +651,11 @@ struct HcMixArgs {
 };
 static_assert(sizeof(HcMixArgs) == 56u, "HcMixArgs size mismatch");
 
-// Packed launch struct for `ple_prepare_nvme_req` (104 B).
+// Packed launch struct for `ple_prepare_nvme_req` (120 B).
 struct PlePrepareArgs {
     const int64_t* token_ids;       // [tokens]
     const int32_t* position;        // [tokens]
-    const int32_t* slot;            // [1]
+    const int32_t* slot;            // [seqs]
     uint8_t* rec_state;             // per_seq state base
     const int64_t* multipliers;     // [3]
     const int64_t* head_vocab_size; // [16]
@@ -663,8 +667,11 @@ struct PlePrepareArgs {
     uint64_t off_ple_ngram;         // byte offset inside rec_state slot
     uint32_t tokens;
     uint32_t commit_state;
+    const int32_t* token_to_seq; // optional [tokens] (nullptr => seq 0 when seqs <= 1, else t)
+    uint32_t seqs;               // <= 1 => single-seq mode
+    uint32_t pad;
 };
-static_assert(sizeof(PlePrepareArgs) == 104u, "PlePrepareArgs size mismatch");
+static_assert(sizeof(PlePrepareArgs) == 120u, "PlePrepareArgs size mismatch");
 
 // Packed launch struct for `ple_gate_norm` (80 B).
 struct PleGateNormArgs {
@@ -682,22 +689,24 @@ struct PleGateNormArgs {
 };
 static_assert(sizeof(PleGateNormArgs) == 80u, "PleGateNormArgs size mismatch");
 
-// Packed launch struct for `ple_dilated_conv_add` (88 B).
+// Packed launch struct for `ple_dilated_conv_add` (96 B).
 struct PleConvArgs {
     const __nv_bfloat16* ple_gv;      // [tokens, 8192]
     const __nv_bfloat16* ple_gv_norm; // [tokens, 8192]
     const __nv_bfloat16* conv_w;      // [8192, 4]
     const int32_t* position;          // [tokens]
-    const int32_t* slot;              // [1]
+    const int32_t* slot;              // [seqs]
     uint8_t* rec_state;               // per_seq state base
     __nv_bfloat16* h_streams;         // [tokens, 8192] in-place += ple_out
     uint64_t rec_slot_stride;
     uint64_t off_ple_conv;
     uint32_t tokens;
     uint32_t commit_state;
-    uint64_t pad;
+    const int32_t* cu_seqlens; // optional [seqs + 1]
+    uint32_t seqs;             // <= 1 => single-seq mode
+    uint32_t pad;
 };
-static_assert(sizeof(PleConvArgs) == 88u, "PleConvArgs size mismatch");
+static_assert(sizeof(PleConvArgs) == 96u, "PleConvArgs size mismatch");
 
 // Precompute [max_pos, rope_dim/2] FP32 cos and sin tables once during `init`.
 __global__ void init_rope_table(float* cos_tab, float* sin_tab, uint32_t max_pos, uint32_t rope_dim, float theta) {
@@ -1008,51 +1017,129 @@ __global__ void ple_prepare_nvme_req(PlePrepareArgs a) {
         vocab_s[tid] = a.head_vocab_size[tid];
         off_s[tid] = a.head_offsets[tid];
     }
-    if (tid == 0u) {
-        int32_t sl = a.slot[0];
-        int32_t pos0 = a.position[0];
-        if (sl <= 0 || pos0 == 0) {
-            hist[0] = QWEN4_EOS_TOKEN_ID;
-            hist[1] = QWEN4_EOS_TOKEN_ID;
-        } else {
-            const int64_t* prev = reinterpret_cast<const int64_t*>(
-                a.rec_state + static_cast<uint64_t>(sl) * a.rec_slot_stride + a.off_ple_ngram);
-            hist[0] = prev[0];
-            hist[1] = prev[1];
-        }
-    }
-    for (uint32_t i = tid; i < a.tokens; i += 256u) {
-        hist[2u + i] = a.token_ids[i];
-    }
-    __syncthreads();
-
     uint32_t total_rows = a.tokens * 16u;
-    for (uint32_t idx = tid; idx < total_rows; idx += 256u) {
-        uint32_t t = idx >> 4u;
-        uint32_t h = idx & 15u;
-        int64_t s0 = hist[2u + t];
-        int64_t p1 = hist[1u + t];
-        int64_t p2 = hist[0u + t];
-        int64_t s1 = (p1 == QWEN4_EOS_TOKEN_ID) ? QWEN4_EOS_TOKEN_ID : p1;
-        int64_t s2 = (p1 == QWEN4_EOS_TOKEN_ID || p2 == QWEN4_EOS_TOKEN_ID) ? QWEN4_EOS_TOKEN_ID : p2;
 
-        uint64_t mixed = static_cast<uint64_t>(s0 * m_s[0]) ^ static_cast<uint64_t>(s1 * m_s[1]);
-        if (h >= 8u) {
-            mixed ^= static_cast<uint64_t>(s2 * m_s[2]);
+    if (a.seqs <= 1u) {
+        if (tid == 0u) {
+            int32_t sl = a.slot[0];
+            int32_t pos0 = a.position[0];
+            if (sl <= 0 || pos0 == 0) {
+                hist[0] = QWEN4_EOS_TOKEN_ID;
+                hist[1] = QWEN4_EOS_TOKEN_ID;
+            } else {
+                const int64_t* prev = reinterpret_cast<const int64_t*>(
+                    a.rec_state + static_cast<uint64_t>(sl) * a.rec_slot_stride + a.off_ple_ngram);
+                hist[0] = prev[0];
+                hist[1] = prev[1];
+            }
         }
-        int64_t row_id = static_cast<int64_t>(mixed % static_cast<uint64_t>(vocab_s[h])) + off_s[h];
-        a.mb_ple_req[1u + idx] = static_cast<uint64_t>(row_id) * 128ULL;
+        for (uint32_t i = tid; i < a.tokens; i += 256u) {
+            hist[2u + i] = a.token_ids[i];
+        }
+        __syncthreads();
+
+        for (uint32_t idx = tid; idx < total_rows; idx += 256u) {
+            uint32_t t = idx >> 4u;
+            uint32_t h = idx & 15u;
+            int64_t s0 = hist[2u + t];
+            int64_t p1 = hist[1u + t];
+            int64_t p2 = hist[0u + t];
+            int64_t s1 = (p1 == QWEN4_EOS_TOKEN_ID) ? QWEN4_EOS_TOKEN_ID : p1;
+            int64_t s2 = (p1 == QWEN4_EOS_TOKEN_ID || p2 == QWEN4_EOS_TOKEN_ID) ? QWEN4_EOS_TOKEN_ID : p2;
+
+            uint64_t mixed = static_cast<uint64_t>(s0 * m_s[0]) ^ static_cast<uint64_t>(s1 * m_s[1]);
+            if (h >= 8u) {
+                mixed ^= static_cast<uint64_t>(s2 * m_s[2]);
+            }
+            int64_t row_id = static_cast<int64_t>(mixed % static_cast<uint64_t>(vocab_s[h])) + off_s[h];
+            a.mb_ple_req[1u + idx] = static_cast<uint64_t>(row_id) * 128ULL;
+        }
+        __syncthreads();
+
+        if (tid == 0u) {
+            int32_t sl = a.slot[0];
+            if (sl > 0 && a.commit_state != 0u && a.tokens > 0u) {
+                int64_t* prev = reinterpret_cast<int64_t*>(a.rec_state + static_cast<uint64_t>(sl) * a.rec_slot_stride +
+                                                           a.off_ple_ngram);
+                prev[0] = hist[a.tokens];
+                prev[1] = hist[a.tokens + 1u];
+            }
+        }
+    } else {
+        // Multi-sequence batched decode / ragged path: each token resolves its own sequence `s = token_to_seq[t]`.
+        __syncthreads();
+        auto seq_of = [&](uint32_t t) -> uint32_t {
+            uint32_t s = (a.token_to_seq != nullptr) ? static_cast<uint32_t>(a.token_to_seq[t]) : t;
+            return (s < a.seqs) ? s : (a.seqs - 1u);
+        };
+        for (uint32_t idx = tid; idx < total_rows; idx += 256u) {
+            uint32_t t = idx >> 4u;
+            uint32_t h = idx & 15u;
+            uint32_t s = seq_of(t);
+            int32_t sl = a.slot[s];
+            int32_t pos = a.position[t];
+            int64_t s0 = a.token_ids[t];
+            int64_t p1 = QWEN4_EOS_TOKEN_ID;
+            int64_t p2 = QWEN4_EOS_TOKEN_ID;
+            if (pos > 0) {
+                bool prev1_in_batch = (t > 0u && seq_of(t - 1u) == s);
+                bool prev2_in_batch = (prev1_in_batch && t > 1u && seq_of(t - 2u) == s);
+                const int64_t* prev =
+                    (sl > 0) ? reinterpret_cast<const int64_t*>(
+                                   a.rec_state + static_cast<uint64_t>(sl) * a.rec_slot_stride + a.off_ple_ngram)
+                             : nullptr;
+                if (prev1_in_batch) {
+                    p1 = a.token_ids[t - 1u];
+                    if (pos > 1) {
+                        p2 = prev2_in_batch ? a.token_ids[t - 2u] : ((prev != nullptr) ? prev[1] : QWEN4_EOS_TOKEN_ID);
+                    }
+                } else if (prev != nullptr) {
+                    p2 = prev[0];
+                    p1 = prev[1];
+                }
+            }
+            int64_t s1 = (p1 == QWEN4_EOS_TOKEN_ID) ? QWEN4_EOS_TOKEN_ID : p1;
+            int64_t s2 = (p1 == QWEN4_EOS_TOKEN_ID || p2 == QWEN4_EOS_TOKEN_ID) ? QWEN4_EOS_TOKEN_ID : p2;
+
+            uint64_t mixed = static_cast<uint64_t>(s0 * m_s[0]) ^ static_cast<uint64_t>(s1 * m_s[1]);
+            if (h >= 8u) {
+                mixed ^= static_cast<uint64_t>(s2 * m_s[2]);
+            }
+            int64_t row_id = static_cast<int64_t>(mixed % static_cast<uint64_t>(vocab_s[h])) + off_s[h];
+            a.mb_ple_req[1u + idx] = static_cast<uint64_t>(row_id) * 128ULL;
+        }
+        __syncthreads();
+
+        if (a.commit_state != 0u && tid < a.seqs) {
+            uint32_t s = tid;
+            int32_t sl = a.slot[s];
+            if (sl > 0) {
+                int64_t* prev = reinterpret_cast<int64_t*>(a.rec_state + static_cast<uint64_t>(sl) * a.rec_slot_stride +
+                                                           a.off_ple_ngram);
+                int64_t cur_p2 = prev[0];
+                int64_t cur_p1 = prev[1];
+                bool touched = false;
+                for (uint32_t t = 0u; t < a.tokens; ++t) {
+                    if (seq_of(t) == s) {
+                        if (a.position[t] == 0) {
+                            cur_p2 = QWEN4_EOS_TOKEN_ID;
+                            cur_p1 = QWEN4_EOS_TOKEN_ID;
+                        }
+                        cur_p2 = cur_p1;
+                        cur_p1 = a.token_ids[t];
+                        touched = true;
+                    }
+                }
+                if (touched) {
+                    prev[0] = cur_p2;
+                    prev[1] = cur_p1;
+                }
+            }
+        }
+        __syncthreads();
     }
-    __syncthreads();
 
     if (tid == 0u) {
-        int32_t sl = a.slot[0];
-        if (sl > 0 && a.commit_state != 0u && a.tokens > 0u) {
-            int64_t* prev = reinterpret_cast<int64_t*>(a.rec_state + static_cast<uint64_t>(sl) * a.rec_slot_stride +
-                                                       a.off_ple_ngram);
-            prev[0] = hist[a.tokens];
-            prev[1] = hist[a.tokens + 1u];
-        }
         // Header: lower 32 bits = count (tokens * 16), upper 32 bits = row_bytes (128).
         a.mb_ple_req[0] = (128ULL << 32) | static_cast<uint64_t>(total_rows);
         *reinterpret_cast<volatile uint64_t*>(a.mb_ple_done) = 0ULL;
@@ -1195,15 +1282,30 @@ __global__ void ple_gate_norm(PleGateNormArgs a) {
 }
 
 // PLE dilated causal depthwise conv1d (kernel_size=4, dilation=3, state_len=9) + SiLU + add into h_streams.
-// Grid: (32, 1, 1), Block: (256, 1, 1) -> 1 thread per channel in 0..8191.
+// Grid: (32, seqs, 1), Block: (256, 1, 1) -> 1 thread per channel in 0..8191 per sequence.
 __global__ void ple_dilated_conv_add(PleConvArgs a) {
     uint32_t ch = blockIdx.x * blockDim.x + threadIdx.x;
-    if (ch >= QWEN4_HC_HIDDEN) {
+    uint32_t num_seqs = (a.seqs > 0u) ? a.seqs : 1u;
+    uint32_t s = blockIdx.y;
+    if (ch >= QWEN4_HC_HIDDEN || s >= num_seqs) {
         return;
     }
 
-    int32_t sl = a.slot[0];
-    int32_t pos0 = a.position[0];
+    uint32_t t_start = 0u;
+    uint32_t t_end = a.tokens;
+    if (num_seqs > 1u) {
+        t_start = (a.cu_seqlens != nullptr) ? static_cast<uint32_t>(a.cu_seqlens[s]) : s;
+        t_end = (a.cu_seqlens != nullptr) ? static_cast<uint32_t>(a.cu_seqlens[s + 1u]) : (s + 1u);
+        if (t_end > a.tokens) {
+            t_end = a.tokens;
+        }
+    }
+    if (t_start >= t_end) {
+        return;
+    }
+
+    int32_t sl = a.slot[s];
+    int32_t pos0 = a.position[t_start];
     __nv_bfloat16* st = (sl > 0) ? reinterpret_cast<__nv_bfloat16*>(
                                        a.rec_state + static_cast<uint64_t>(sl) * a.rec_slot_stride + a.off_ple_conv)
                                  : nullptr;
@@ -1223,7 +1325,7 @@ __global__ void ple_dilated_conv_add(PleConvArgs a) {
     float w2 = w23.x; // tap -3
     float w3 = w23.y; // tap 0
 
-    for (uint32_t t = 0u; t < a.tokens; ++t) {
+    for (uint32_t t = t_start; t < t_end; ++t) {
         uint64_t idx = static_cast<uint64_t>(t) * QWEN4_HC_HIDDEN + ch;
         float x_cur = __bfloat162float(a.ple_gv_norm[idx]);
         float conv = w0 * ring[0] + w1 * ring[3] + w2 * ring[6] + w3 * x_cur;

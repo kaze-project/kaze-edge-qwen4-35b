@@ -283,7 +283,45 @@ def test_qwen4_cpu_moe(kernels_dir: Path | None = None) -> None:
 # ---------------------------------------------------------------------------
 
 
+_PACK_MIN_SIZES: dict[str, int] = {
+    "ple_prepare_nvme_req": 120,
+    "ple_dilated_conv_add": 96,
+    "gdn_conv1d_silu": 128,
+    "gdn_conv1d_silu_prefill": 128,
+    "gdn_conv1d_commit_state": 128,
+    "gdn_recurrence_f32": 144,
+    "gdn_recurrence_vsplit_f32": 144,
+    "qsa_qk_norm_rope_cache": 152,
+    "qsa_qk_norm_rope_cache_fp8": 152,
+    "qsa_qk_norm_rope_cache_q8": 152,
+    "qsa_qk_norm_rope_cache_k8v4": 152,
+    "qsa_indexer_update_k": 144,
+    "qsa_indexer_update_k_fp8": 144,
+    "qsa_indexer_score_topk": 136,
+    "qsa_indexer_score_topk_chunked": 136,
+    "qsa_indexer_score_topk_chunked_fp8": 136,
+    "qsa_indexer_score_split": 136,
+    "qsa_indexer_score_split_fp8": 136,
+    "qsa_indexer_radix_topk": 136,
+    "qsa_sparse_gqa_attn_and_gate": 128,
+    "qsa_sparse_gqa_attn_mma": 144,
+    "qsa_sparse_gqa_attn_mma_fp8": 144,
+    "qsa_sparse_gqa_attn_mma_q8": 144,
+    "qsa_sparse_gqa_attn_mma_k8v4": 144,
+    "qsa_sparse_gqa_prefill_mma": 144,
+    "qsa_sparse_gqa_prefill_mma_fp8": 144,
+    "qsa_sparse_gqa_prefill_mma_q8": 144,
+    "qsa_sparse_gqa_prefill_mma_k8v4": 144,
+    "dflash_ctx_kv_store": 104,
+    "dflash_commit_qsa_idx_all": 120,
+    "dflash_commit_qsa_idx_all_fp8": 120,
+}
+
+
 def launch_pack(cu: CudaDriver, mod: str, entry: str, grid: tuple[int, int, int], block: tuple[int, int, int], pack: bytes) -> None:
+    min_sz = _PACK_MIN_SIZES.get(entry, len(pack))
+    if len(pack) < min_sz:
+        pack = pack + bytes(min_sz - len(pack))
     arg = (ctypes.c_ubyte * len(pack)).from_buffer_copy(pack)
     cu.launch(mod, entry, grid, block, [arg])
 

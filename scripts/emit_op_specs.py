@@ -248,8 +248,8 @@ def build_base_ops(num_layers: int, num_gdn: int, num_qsa: int, frac_q16: int) -
             "op_class": "elementwise_rw",
             "dtype": "bf16",
             "is_fusable_glue": False,
-            "vram_bytes_read": f"tokens * {HC_HIDDEN} * 6 + 9 * {HC_HIDDEN} * 2 + 4 * {HC_HIDDEN} * 2",
-            "vram_bytes_write": f"tokens * {HC_HIDDEN} * 2 + 9 * {HC_HIDDEN} * 2",
+            "vram_bytes_read": f"tokens * {HC_HIDDEN} * 6 + seqs * 9 * {HC_HIDDEN} * 2 + 4 * {HC_HIDDEN} * 2",
+            "vram_bytes_write": f"tokens * {HC_HIDDEN} * 2 + seqs * 9 * {HC_HIDDEN} * 2",
             "flops": f"tokens * {HC_HIDDEN} * 10",
             "pcie_bytes": 0,
             "cpu_dram_bytes": 0,
@@ -367,9 +367,22 @@ def build_base_ops(num_layers: int, num_gdn: int, num_qsa: int, frac_q16: int) -
             "op_class": "elementwise_rw",
             "dtype": "bf16",
             "is_fusable_glue": False,
-            "vram_bytes_read": f"tokens * 8192 * 2 + 3 * 8192 * 2 + 4 * 8192 * 2",
-            "vram_bytes_write": f"tokens * 8192 * 2 + 3 * 8192 * 2",
+            "vram_bytes_read": "tokens * 8192 * 2 + seqs * 3 * 8192 * 2 + 4 * 8192 * 2",
+            "vram_bytes_write": "tokens * 8192 * 2 + seqs * 3 * 8192 * 2",
             "flops": "tokens * 8192 * 10",
+            "pcie_bytes": 0,
+            "cpu_dram_bytes": 0,
+            "cpu_flops": 0,
+            "nvme_bytes": 0,
+        },
+        "gdn_recurrence_decode_f32": {
+            "engine": "gpu",
+            "op_class": "attention",
+            "dtype": "fp32",
+            "is_fusable_glue": False,
+            "vram_bytes_read": "seqs * 32 * 128 * 128 * 4 + tokens * (8192 + 4096 + 64) * 2",
+            "vram_bytes_write": "seqs * 32 * 128 * 128 * 4 + tokens * 4096 * 2",
+            "flops": "tokens * 32 * 128 * 128 * 6",
             "pcie_bytes": 0,
             "cpu_dram_bytes": 0,
             "cpu_flops": 0,
@@ -380,8 +393,8 @@ def build_base_ops(num_layers: int, num_gdn: int, num_qsa: int, frac_q16: int) -
             "op_class": "attention",
             "dtype": "fp32",
             "is_fusable_glue": False,
-            "vram_bytes_read": "32 * 128 * 128 * 4 + tokens * (8192 + 4096 + 64) * 2",
-            "vram_bytes_write": "32 * 128 * 128 * 4 + tokens * 4096 * 2",
+            "vram_bytes_read": "seqs * 32 * 128 * 128 * 4 + tokens * (8192 + 4096 + 64) * 2",
+            "vram_bytes_write": "seqs * 32 * 128 * 128 * 4 + tokens * 4096 * 2",
             "flops": "tokens * 32 * 128 * 128 * 6",
             "pcie_bytes": 0,
             "cpu_dram_bytes": 0,
@@ -420,8 +433,8 @@ def build_base_ops(num_layers: int, num_gdn: int, num_qsa: int, frac_q16: int) -
             "op_class": "elementwise_rw",
             "dtype": "bf16",
             "is_fusable_glue": True,
-            "vram_bytes_read": "tokens * 128 * 2 + 4 * 128 * 2 + 256",
-            "vram_bytes_write": "(tokens // 4 + 1) * 128 * 2 + 4 * 128 * 2",
+            "vram_bytes_read": "tokens * 128 * 2 + seqs * 4 * 128 * 2 + 256",
+            "vram_bytes_write": "(tokens // 4 + seqs) * 128 * 2 + seqs * 4 * 128 * 2",
             "flops": "tokens * 128 * 4",
             "pcie_bytes": 0,
             "cpu_dram_bytes": 0,
@@ -433,7 +446,7 @@ def build_base_ops(num_layers: int, num_gdn: int, num_qsa: int, frac_q16: int) -
             "op_class": "attention",
             "dtype": "bf16",
             "is_fusable_glue": False,
-            "vram_bytes_read": "tokens * 512 * 2 + (context // 4) * 128 * 2",
+            "vram_bytes_read": "tokens * 512 * 2 + seqs * (context // 4) * 132",
             "vram_bytes_write": "tokens * 512 * 4",
             "flops": "2 * tokens * 4 * (context // 4) * 128",
             "pcie_bytes": 0,
@@ -446,7 +459,20 @@ def build_base_ops(num_layers: int, num_gdn: int, num_qsa: int, frac_q16: int) -
             "op_class": "attention",
             "dtype": "bf16",
             "is_fusable_glue": False,
-            "vram_bytes_read": "tokens * 8192 * 2 + min(context, 2051) * 2 * 2 * 256 * 2",
+            "vram_bytes_read": "tokens * 8192 * 2 + seqs * min(context, 2051) * 1088",
+            "vram_bytes_write": "tokens * 4096 * 2",
+            "flops": "4 * tokens * 16 * min(context, 2051) * 256",
+            "pcie_bytes": 0,
+            "cpu_dram_bytes": 0,
+            "cpu_flops": 0,
+            "nvme_bytes": 0,
+        },
+        "qsa_sparse_gqa_attn_and_gate_prefill": {
+            "engine": "gpu",
+            "op_class": "attention",
+            "dtype": "bf16",
+            "is_fusable_glue": False,
+            "vram_bytes_read": "tokens * 8192 * 2 + seqs * min(context, 2051) * 1088",
             "vram_bytes_write": "tokens * 4096 * 2",
             "flops": "4 * tokens * 16 * min(context, 2051) * 256",
             "pcie_bytes": 0,
@@ -649,11 +675,11 @@ def compute_scenario_totals(
     gpu_exec_exp = uniq_exp * (1.0 - miss_frac * cpu_frac)
 
     # Dense VRAM reads per step:
-    # - embed + lm_head (last row only for prefill/decode):
+    # - embed + lm_head (last row per seq for prefill/decode):
     lm_w_b = int(VOCAB * HIDDEN * 1.03125) if w8_lm_head else (VOCAB * HIDDEN * 2)
     vram_r = tokens * HIDDEN * 2 + lm_w_b
-    vram_w = tokens * HC_HIDDEN * 2 + VOCAB * 4
-    flops = 2 * 1 * VOCAB * HIDDEN
+    vram_w = tokens * HC_HIDDEN * 2 + seqs * VOCAB * 4
+    flops = 2 * seqs * VOCAB * HIDDEN
 
     # HyperConnections: 2 * num_layers + 1 final mixer
     n_hc = 2 * num_layers + 1
@@ -667,7 +693,7 @@ def compute_scenario_totals(
     # Weights: qkv(8192x2048) + z(4096x2048) + a(32x2048) + b(32x2048) + out(2048x4096)
     gdn_w_elems = (8192 + 4096 + 64) * HIDDEN + HIDDEN * 4096
     gdn_w = int(gdn_w_elems * 1.03125) if w8_gdn else (gdn_w_elems * 2)
-    gdn_state = 32 * 128 * 128 * 4
+    gdn_state = seqs * 32 * 128 * 128 * 4
     vram_r += num_gdn * (gdn_w + gdn_state + tokens * (HIDDEN + 8192 + 4096) * 2)
     vram_w += num_gdn * (gdn_state + tokens * (8192 + 4096 + HIDDEN) * 2)
     flops += num_gdn * (
@@ -681,7 +707,7 @@ def compute_scenario_totals(
     qsa_w = int(qsa_w_elems * 1.03125) if w8_qsa else (qsa_w_elems * 2)
     eff_ctx = min(context, 2051)
     idx_grp_bytes = 132 if idx_fp8 else 256
-    kv_r = eff_ctx * kv_bytes_per_tok_layer + (context // 4) * idx_grp_bytes
+    kv_r = seqs * (eff_ctx * kv_bytes_per_tok_layer + (context // 4) * idx_grp_bytes)
     vram_r += num_qsa * (qsa_w + kv_r + tokens * (HIDDEN + 8192) * 2)
     vram_w += num_qsa * (tokens * (4096 + 4096 + 512 + 512 + HIDDEN) * 2)
     flops += num_qsa * (
@@ -709,8 +735,8 @@ def compute_scenario_totals(
     nvme_b = 0
     if include_ple:
         ple_w = (8192 * HIDDEN + HIDDEN * HIDDEN) * 2
-        vram_r += ple_w + 9 * HC_HIDDEN * 2 + tokens * HC_HIDDEN * 4
-        vram_w += 9 * HC_HIDDEN * 2 + tokens * HC_HIDDEN * 4
+        vram_r += ple_w + seqs * 9 * HC_HIDDEN * 2 + tokens * HC_HIDDEN * 4
+        vram_w += seqs * 9 * HC_HIDDEN * 2 + tokens * HC_HIDDEN * 4
         flops += 2 * tokens * (8192 * HIDDEN + HIDDEN * HIDDEN)
         if ple_in_ram:
             nvme_b = 0

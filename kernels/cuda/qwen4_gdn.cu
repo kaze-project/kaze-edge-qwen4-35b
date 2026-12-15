@@ -70,12 +70,12 @@ constexpr uint32_t kGdnWyStride = 10432u;    // 10432 * 4B = 41,728 B (256B alig
 
 extern "C" {
 
-// Packed launch struct for `gdn_conv1d_silu` (112 B).
+// Packed launch struct for `gdn_conv1d_silu` (128 B).
 struct GdnConvArgs {
     const __nv_bfloat16* qkv_in;      // [tokens, in_stride] (qkv at +0, z at +8192, a at +12288, b at +12320)
     const __nv_bfloat16* conv_w;      // [8192, 4]
     const int32_t* position;          // [tokens]
-    const int32_t* slot;              // [1]
+    const int32_t* slot;              // [seqs]
     uint8_t* rec_state;               // per_seq state base
     __nv_bfloat16* qkv_out;           // [tokens, 8192]
     __nv_bfloat16* spec_gdn_qkv;      // optional [num_gdn, 8, 8192] (nullptr when not staging)
@@ -87,11 +87,14 @@ struct GdnConvArgs {
     uint32_t gdn_layer_idx;
     uint32_t tokens;
     uint32_t commit_state;
-    uint32_t in_stride; // 0 => 8192; 12352 => fused gdn_in_all
+    uint32_t in_stride;        // 0 => 8192; 12352 => fused gdn_in_all
+    const int32_t* cu_seqlens; // optional [seqs + 1]
+    uint32_t seqs;             // <= 1 => single-seq mode
+    uint32_t pad;
 };
-static_assert(sizeof(GdnConvArgs) == 112u, "GdnConvArgs size mismatch");
+static_assert(sizeof(GdnConvArgs) == 128u, "GdnConvArgs size mismatch");
 
-// Packed launch struct for `gdn_recurrence_f32` (128 B).
+// Packed launch struct for `gdn_recurrence_f32` (144 B).
 struct GdnRecurrenceArgs {
     const __nv_bfloat16* qkv_conv; // [tokens, 8192] (Q:2048, K:2048, V:4096)
     const __nv_bfloat16* z_in;     // [tokens, z_stride]
@@ -101,7 +104,7 @@ struct GdnRecurrenceArgs {
     const __nv_bfloat16* dt_bias;  // [32]
     const __nv_bfloat16* norm_w;   // [128] (standard `w` RMSNormGated with sigmoid gate!)
     const int32_t* position;       // [tokens]
-    const int32_t* slot;           // [1]
+    const int32_t* slot;           // [seqs]
     uint8_t* rec_state;            // per_seq state base
     __nv_bfloat16* out_buf;        // [tokens, 4096]
     uint64_t rec_slot_stride;
@@ -109,23 +112,39 @@ struct GdnRecurrenceArgs {
     uint32_t gdn_layer_idx;
     uint32_t tokens;
     uint32_t commit_state;
-    uint32_t z_stride;  // 0 => 4096; 12352 => fused gdn_in_all
-    uint32_t ab_stride; // 0 => 32; 12352 => fused gdn_in_all
-    uint32_t pad2;
+    uint32_t z_stride;         // 0 => 4096; 12352 => fused gdn_in_all
+    uint32_t ab_stride;        // 0 => 32; 12352 => fused gdn_in_all
+    uint32_t seqs;             // <= 1 => single-seq mode
+    const int32_t* cu_seqlens; // optional [seqs + 1]
+    uint64_t pad3;
 };
-static_assert(sizeof(GdnRecurrenceArgs) == 128u, "GdnRecurrenceArgs size mismatch");
+static_assert(sizeof(GdnRecurrenceArgs) == 144u, "GdnRecurrenceArgs size mismatch");
 
 // Causal depthwise conv1d (kernel_size=4, state_len=3) + SiLU on [tokens, 8192] (+ optional spec staging).
-// Grid: (32, 1, 1), Block: (256, 1, 1) -> 1 thread per channel in 0..8191.
+// Grid: (32, seqs, 1), Block: (256, 1, 1) -> 1 thread per channel in 0..8191 per sequence.
 __global__ void gdn_conv1d_silu(GdnConvArgs a) {
     uint32_t ch = blockIdx.x * blockDim.x + threadIdx.x;
-    if (ch >= kGdnConvDim) {
+    uint32_t num_seqs = (a.seqs > 0u) ? a.seqs : 1u;
+    uint32_t s = blockIdx.y;
+    if (ch >= kGdnConvDim || s >= num_seqs) {
+        return;
+    }
+    uint32_t t_start = 0u;
+    uint32_t t_end = a.tokens;
+    if (num_seqs > 1u) {
+        t_start = (a.cu_seqlens != nullptr) ? static_cast<uint32_t>(a.cu_seqlens[s]) : s;
+        t_end = (a.cu_seqlens != nullptr) ? static_cast<uint32_t>(a.cu_seqlens[s + 1u]) : (s + 1u);
+        if (t_end > a.tokens) {
+            t_end = a.tokens;
+        }
+    }
+    if (t_start >= t_end) {
         return;
     }
     uint32_t stride = (a.in_stride != 0u) ? a.in_stride : kGdnConvDim;
 
-    int32_t sl = a.slot[0];
-    int32_t pos0 = a.position[0];
+    int32_t sl = a.slot[s];
+    int32_t pos0 = a.position[t_start];
     __nv_bfloat16* st = (sl > 0) ? (reinterpret_cast<__nv_bfloat16*>(
                                         a.rec_state + static_cast<uint64_t>(sl) * a.rec_slot_stride + a.off_gdn_conv) +
                                     static_cast<uint64_t>(a.gdn_layer_idx) * kGdnConvElemsPerLayer)
@@ -144,8 +163,8 @@ __global__ void gdn_conv1d_silu(GdnConvArgs a) {
     float w2 = w23.x; // tap -1
     float w3 = w23.y; // tap 0
 
-    uint32_t t = 0u;
-    for (; t + 7u < a.tokens; t += 8u) {
+    uint32_t t = t_start;
+    for (; t + 7u < t_end; t += 8u) {
         uint64_t in0 = static_cast<uint64_t>(t) * stride + ch;
         uint64_t idx0 = static_cast<uint64_t>(t) * kGdnConvDim + ch;
         __nv_bfloat16 raw0 = a.qkv_in[in0 + 0u * static_cast<uint64_t>(stride)];
@@ -228,7 +247,7 @@ __global__ void gdn_conv1d_silu(GdnConvArgs a) {
         h1 = x6;
         h2 = x7;
     }
-    for (; t < a.tokens; ++t) {
+    for (; t < t_end; ++t) {
         uint64_t in_idx = static_cast<uint64_t>(t) * stride + ch;
         uint64_t idx = static_cast<uint64_t>(t) * kGdnConvDim + ch;
         __nv_bfloat16 raw = a.qkv_in[in_idx];
@@ -384,7 +403,21 @@ __global__ void gdn_conv1d_commit_state(GdnConvArgs a) {
 // the kv_mem and state-update loops (1 block/SM -> up to 128 regs/thread without occupancy loss).
 __global__ void __launch_bounds__(512, 1) gdn_recurrence_f32(GdnRecurrenceArgs a) {
     uint32_t hv = blockIdx.x;
-    if (hv >= kGdnVHeads) {
+    uint32_t num_seqs = (a.seqs > 0u) ? a.seqs : 1u;
+    uint32_t s = blockIdx.y;
+    if (hv >= kGdnVHeads || s >= num_seqs) {
+        return;
+    }
+    uint32_t t_start = 0u;
+    uint32_t t_end = a.tokens;
+    if (num_seqs > 1u) {
+        t_start = (a.cu_seqlens != nullptr) ? static_cast<uint32_t>(a.cu_seqlens[s]) : s;
+        t_end = (a.cu_seqlens != nullptr) ? static_cast<uint32_t>(a.cu_seqlens[s + 1u]) : (s + 1u);
+        if (t_end > a.tokens) {
+            t_end = a.tokens;
+        }
+    }
+    if (t_start >= t_end) {
         return;
     }
     uint32_t hk = hv >> 1u; // 16 K/Q heads -> 32 V heads (repeat_interleave 2)
@@ -411,8 +444,8 @@ __global__ void __launch_bounds__(512, 1) gdn_recurrence_f32(GdnRecurrenceArgs a
     float neg_exp_a_log = -expf(__bfloat162float(a.a_log[hv]));
     float dt_b = __bfloat162float(a.dt_bias[hv]);
 
-    int32_t sl = a.slot[0];
-    int32_t pos0 = a.position[0];
+    int32_t sl = a.slot[s];
+    int32_t pos0 = a.position[t_start];
     float* state_head =
         (sl > 0)
             ? (reinterpret_cast<float*>(a.rec_state + static_cast<uint64_t>(sl) * a.rec_slot_stride + a.off_gdn_ssm) +
@@ -438,8 +471,8 @@ __global__ void __launch_bounds__(512, 1) gdn_recurrence_f32(GdnRecurrenceArgs a
     uint32_t z_stride = (a.z_stride != 0u) ? a.z_stride : 4096u;
     uint32_t ab_stride = (a.ab_stride != 0u) ? a.ab_stride : kGdnVHeads;
 
-    for (uint32_t t0 = 0u; t0 < a.tokens; t0 += kGdnRecBatch) {
-        uint32_t bn = a.tokens - t0;
+    for (uint32_t t0 = t_start; t0 < t_end; t0 += kGdnRecBatch) {
+        uint32_t bn = t_end - t0;
         if (bn > kGdnRecBatch) {
             bn = kGdnRecBatch;
         }
