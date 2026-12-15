@@ -1441,26 +1441,45 @@ def build_step_calls(
             )
 
         # Shared expert on Lane 1 runs in parallel with CPU worker + PCIe expert fetch!
-        add_dense_gemm(
-            f"l{layer}.moe.shared_gate_up",
-            "x_mixed",
-            f"w.l{layer}.moe.sh_gate_up",
-            "sh_gate_up",
-            tok_arg,
-            "MOE_SH_GATE_UP",
-            "HIDDEN",
-            fp8_shared,
-            lane=1,
-            after=[plan_idx],
-        )
-        calls.append(
-            {
-                "label": f"l{layer}.moe.shared_silu",
-                "op": "silu_mul_bf16_interleaved",
-                "lane": 1,
-                "args": [{"buf": "sh_gate_up"}, {"buf": "sh_inter"}, tok_arg],
-            }
-        )
+        if not is_prefill and fp8_shared and use_q8:
+            calls.append(
+                {
+                    "label": f"l{layer}.moe.shared_gate_up_silu",
+                    "op": "gemm_q8_m8_sh_gate_up_silu",
+                    "lane": 1,
+                    "after": [plan_idx],
+                    "args": [
+                        {"buf": "x_mixed"},
+                        {"buf": f"w.l{layer}.moe.sh_gate_up"},
+                        {"buf": f"w.l{layer}.moe.sh_gate_up.scale"},
+                        {"buf": "sh_inter"},
+                        tok_arg,
+                        {"constant": "MOE_INTER"},
+                        {"constant": "HIDDEN"},
+                    ],
+                }
+            )
+        else:
+            add_dense_gemm(
+                f"l{layer}.moe.shared_gate_up",
+                "x_mixed",
+                f"w.l{layer}.moe.sh_gate_up",
+                "sh_gate_up",
+                tok_arg,
+                "MOE_SH_GATE_UP",
+                "HIDDEN",
+                fp8_shared,
+                lane=1,
+                after=[plan_idx],
+            )
+            calls.append(
+                {
+                    "label": f"l{layer}.moe.shared_silu",
+                    "op": "silu_mul_bf16_interleaved",
+                    "lane": 1,
+                    "args": [{"buf": "sh_gate_up"}, {"buf": "sh_inter"}, tok_arg],
+                }
+            )
         sh_done_idx = len(calls)
         add_dense_gemm(
             f"l{layer}.moe.shared_down",
@@ -2736,7 +2755,7 @@ def generate_qwen4_manifest(
         ("h_streams", "bf16", ["MAX_TOKENS", "HC_HIDDEN"]),
         ("h_normed", "bf16", ["MAX_TOKENS", "HC_HIDDEN"]),
         ("hc_low", "bf16", ["MAX_TOKENS", "HC_LOWRANK"]),
-        ("hc_splitk_part", "f32", [33, 512]),
+        ("hc_splitk_part", "f32", [17, 2048]),
         ("hc_up", "bf16", ["MAX_TOKENS", "HC_HIDDEN"]),
         ("x_mixed", "bf16", ["MAX_TOKENS", "HIDDEN"]),
         ("inj_w", "f32", ["MAX_TOKENS", "HC_COUNT"]),
@@ -3489,7 +3508,7 @@ def generate_qwen4_manifest(
                             {
                                 "module": "qwen4_core",
                                 "entry": entry,
-                                "grid": [{"ceil_div": [n_const, 8]}, 1, 1],
+                                "grid": [{"ceil_div": [n_const, 16]}, 1, 1],
                                 "block": [256, 1, 1],
                             }
                         ]
@@ -3567,8 +3586,32 @@ def generate_qwen4_manifest(
         q8_m8_f32_consts: list[str] = []
         q8_pf_consts: list[str] = []
         if fp8_shared:
-            q8_m8_consts.extend(["MOE_SH_GATE_UP", "HIDDEN"])
+            q8_m8_consts.append("HIDDEN")
             q8_pf_consts.extend(["MOE_SH_GATE_UP", "HIDDEN"])
+            mb.add_op(
+                "gemm_q8_m8_sh_gate_up_silu",
+                {
+                    "params": [
+                        "in buffer<bf16>@vram",
+                        "in buffer<i8>@vram",
+                        "in buffer<f32>@vram",
+                        "out buffer<bf16>@vram",
+                        "u32",
+                        "u32",
+                        "u32",
+                    ],
+                    "impl": {
+                        "launches": [
+                            {
+                                "module": "qwen4_core",
+                                "entry": "gemm_bf16_q8b128_m8_silu_mul",
+                                "grid": [{"ceil_div": ["MOE_INTER", 16]}, 1, 1],
+                                "block": [256, 1, 1],
+                            }
+                        ]
+                    },
+                },
+            )
         if fp8_gdn:
             q8_m8_consts.append("GDN_IN_ALL")
             q8_pf_consts.extend(["GDN_IN_ALL", "HIDDEN"])
@@ -3602,7 +3645,7 @@ def generate_qwen4_manifest(
                                 "module": "qwen4_core",
                                 "entry": "out_proj_hc_combine_q8b128",
                                 "grid": [256, 1, 1],
-                                "block": [256, 1, 1],
+                                "block": [512, 1, 1],
                             }
                         ]
                     },
@@ -3677,8 +3720,8 @@ def generate_qwen4_manifest(
                         "module": "qwen4_core",
                         "entry": "hc_down_silu_inj_mma_sk8",
                         "params": ["bytes<64>"],
-                        "grid": [33, 8, 1],
-                        "block": [128, 1, 1],
+                        "grid": [17, 16, 1],
+                        "block": [512, 1, 1],
                         "args": [
                             {
                                 "pack": {
@@ -3719,8 +3762,8 @@ def generate_qwen4_manifest(
                         "module": "qwen4_core",
                         "entry": "hc_down_silu_inj_mma_sk8",
                         "params": ["bytes<64>"],
-                        "grid": [32, 8, 1],
-                        "block": [128, 1, 1],
+                        "grid": [16, 16, 1],
+                        "block": [512, 1, 1],
                         "args": [
                             {
                                 "pack": {
@@ -3760,7 +3803,7 @@ def generate_qwen4_manifest(
                         "module": "qwen4_core",
                         "entry": "hc_up_mix_mma_g256",
                         "grid": [256, 1, 1],
-                        "block": [128, 1, 1],
+                        "block": [512, 1, 1],
                     }
                 ]
             },

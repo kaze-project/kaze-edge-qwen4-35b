@@ -1744,7 +1744,7 @@ def test_gpu_fused_gemm_and_moe_ops(cu: CudaDriver, kernels_dir: Path, rng: np.r
     d_wu = cu.alloc(HC_HIDDEN * HC_LOWRANK * 2)
     d_hclow = cu.alloc(tokens * HC_LOWRANK * 2)
     d_injw = cu.alloc(tokens * HC_COUNT * 4)
-    d_spart = cu.alloc(33 * 512 * 4)
+    d_spart = cu.alloc(17 * 2048 * 4)
     d_mixed = cu.alloc(tokens * HIDDEN * 2)
     cu.copy_htod(d_xhn, f32_to_bf16_u16(x_hn).tobytes())
     cu.copy_htod(d_wd, f32_to_bf16_u16(w_down).tobytes())
@@ -1752,7 +1752,7 @@ def test_gpu_fused_gemm_and_moe_ops(cu: CudaDriver, kernels_dir: Path, rng: np.r
     cu.copy_htod(d_wu, f32_to_bf16_u16(w_up).tobytes())
 
     launch_pack(
-        cu, "qwen4_core", "hc_down_silu_inj_mma_sk8", (33, 8, 1), (128, 1, 1),
+        cu, "qwen4_core", "hc_down_silu_inj_mma_sk8", (17, 16, 1), (512, 1, 1),
         struct.pack("<QQQQQQQII", d_xhn, d_wd, d_wi, d_hclow, d_injw, d_spart, d_cnt, tokens, 1),
     )
     cu.synchronize()
@@ -1767,7 +1767,7 @@ def test_gpu_fused_gemm_and_moe_ops(cu: CudaDriver, kernels_dir: Path, rng: np.r
 
     # has_inject=0 & M=3 bit-exact check
     launch_pack(
-        cu, "qwen4_core", "hc_down_silu_inj_mma_sk8", (32, 8, 1), (128, 1, 1),
+        cu, "qwen4_core", "hc_down_silu_inj_mma_sk8", (16, 16, 1), (512, 1, 1),
         struct.pack("<QQQQQQQII", d_xhn, d_wd, 0, d_hclow, 0, d_spart, d_cnt, 3, 0),
     )
     cu.synchronize()
@@ -1777,7 +1777,7 @@ def test_gpu_fused_gemm_and_moe_ops(cu: CudaDriver, kernels_dir: Path, rng: np.r
     # Restore full 8 rows in d_hclow and test hc_up_mix_mma_g256
     cu.copy_htod(d_hclow, f32_to_bf16_u16(got_low8).tobytes())
     cu.launch(
-        "qwen4_core", "hc_up_mix_mma_g256", (256, 1, 1), (128, 1, 1),
+        "qwen4_core", "hc_up_mix_mma_g256", (256, 1, 1), (512, 1, 1),
         [ctypes.c_uint64(d_hclow), ctypes.c_uint64(d_wu), ctypes.c_uint64(d_xhn), ctypes.c_uint64(d_mixed), ctypes.c_uint32(tokens)],
     )
     cu.synchronize()
@@ -2323,11 +2323,11 @@ def test_gpu_q8b128_derive_and_gemm_ops(cu: CudaDriver, rng: np.random.Generator
             d_of32 = cu.alloc(m_tok * n_g * 4)
             cu.copy_htod(d_xm, f32_to_bf16_u16(x_m).tobytes())
             cu.launch(
-                "qwen4_core", "gemm_bf16_q8b128_m8_tn", ((n_g + 7) // 8, 1, 1), (256, 1, 1),
+                "qwen4_core", "gemm_bf16_q8b128_m8_tn", ((n_g + 15) // 16, 1, 1), (256, 1, 1),
                 [ctypes.c_uint64(d_xm), ctypes.c_uint64(d_wq8), ctypes.c_uint64(d_wsc), ctypes.c_uint64(d_obf), ctypes.c_uint32(m_tok), ctypes.c_uint32(n_g), ctypes.c_uint32(k_g)],
             )
             cu.launch(
-                "qwen4_core", "gemm_bf16_q8b128_m8_tn_f32", ((n_g + 7) // 8, 1, 1), (256, 1, 1),
+                "qwen4_core", "gemm_bf16_q8b128_m8_tn_f32", ((n_g + 15) // 16, 1, 1), (256, 1, 1),
                 [ctypes.c_uint64(d_xm), ctypes.c_uint64(d_wq8), ctypes.c_uint64(d_wsc), ctypes.c_uint64(d_of32), ctypes.c_uint32(m_tok), ctypes.c_uint32(n_g), ctypes.c_uint32(k_g)],
             )
             cu.synchronize()
@@ -2336,6 +2336,36 @@ def test_gpu_q8b128_derive_and_gemm_ops(cu: CudaDriver, rng: np.random.Generator
             got_f32 = np.frombuffer(cu.copy_dtoh(d_of32, m_tok * n_g * 4), dtype=np.float32).reshape(m_tok, n_g)
             assert float(np.max(np.abs(got_f32 - ref_f32))) < 2e-4, f"gemm_bf16_q8b128_m8_tn_f32 ({n_g},{k_g}) M={m_tok}"
             assert float(np.max(np.abs(got_bf - round_bf16(ref_f32)))) < 2e-2, f"gemm_bf16_q8b128_m8_tn ({n_g},{k_g}) M={m_tok}"
+
+    # 2b. gemm_bf16_q8b128_m8_silu_mul (shared MoE gate_up + silu*up fusion, inter=512, K=2048, M=1,4,8)
+    inter_sh, k_sh = 512, 2048
+    w_sh_bf = round_bf16(rng.normal(0.0, 0.2, size=(2 * inter_sh, k_sh)).astype(np.float32))
+    d_wsh_bf = cu.alloc(w_sh_bf.size * 2)
+    d_wsh_q8 = cu.alloc(w_sh_bf.size)
+    d_wsh_sc = cu.alloc(2 * inter_sh * (k_sh // 128) * 4)
+    cu.copy_htod(d_wsh_bf, f32_to_bf16_u16(w_sh_bf).tobytes())
+    cu.launch(
+        "qwen4_core", "derive_bf16_to_q8b128", (1024, 1, 1), (256, 1, 1),
+        [ctypes.c_uint64(d_wsh_bf), ctypes.c_uint64(d_wsh_q8), ctypes.c_uint64(d_wsh_sc), ctypes.c_uint32(2 * inter_sh), ctypes.c_uint32(k_sh)],
+    )
+    cu.synchronize()
+    wsh_i8 = np.frombuffer(cu.copy_dtoh(d_wsh_q8, w_sh_bf.size), dtype=np.int8).reshape(2 * inter_sh, k_sh // 128, 128)
+    wsh_sc = np.frombuffer(cu.copy_dtoh(d_wsh_sc, 2 * inter_sh * (k_sh // 128) * 4), dtype=np.float32).reshape(k_sh // 128, 2 * inter_sh).T
+    wsh_deq = (wsh_i8.astype(np.float64) * wsh_sc[:, :, None].astype(np.float64)).reshape(2 * inter_sh, k_sh)
+    for m_tok in (1, 4, 8):
+        x_sh = round_bf16(rng.normal(0.0, 0.4, size=(m_tok, k_sh)).astype(np.float32))
+        d_xsh = cu.alloc(x_sh.size * 2)
+        d_osh = cu.alloc(m_tok * inter_sh * 2)
+        cu.copy_htod(d_xsh, f32_to_bf16_u16(x_sh).tobytes())
+        cu.launch(
+            "qwen4_core", "gemm_bf16_q8b128_m8_silu_mul", (inter_sh // 16, 1, 1), (256, 1, 1),
+            [ctypes.c_uint64(d_xsh), ctypes.c_uint64(d_wsh_q8), ctypes.c_uint64(d_wsh_sc), ctypes.c_uint64(d_osh), ctypes.c_uint32(m_tok), ctypes.c_uint32(inter_sh), ctypes.c_uint32(k_sh)],
+        )
+        cu.synchronize()
+        got_sh = bf16_u16_to_f32(np.frombuffer(cu.copy_dtoh(d_osh, m_tok * inter_sh * 2), dtype=np.uint16)).reshape(m_tok, inter_sh)
+        ref_gu = round_bf16((x_sh.astype(np.float64) @ wsh_deq.T).astype(np.float32))
+        ref_sh = round_bf16((silu(ref_gu[:, :inter_sh].astype(np.float64)) * ref_gu[:, inter_sh:].astype(np.float64)).astype(np.float32))
+        assert float(np.max(np.abs(got_sh - ref_sh))) < 2e-2, f"gemm_bf16_q8b128_m8_silu_mul M={m_tok}"
 
     # 3. out_proj_hc_combine_q8b128 (M=8, [2048, 4096])
     m_op = 8
@@ -2358,7 +2388,7 @@ def test_gpu_q8b128_derive_and_gemm_ops(cu: CudaDriver, rng: np.random.Generator
         [ctypes.c_uint64(d_wop_bf), ctypes.c_uint64(d_wop_q8), ctypes.c_uint64(d_wop_sc), ctypes.c_uint32(HIDDEN), ctypes.c_uint32(4096)],
     )
     cu.launch(
-        "qwen4_core", "out_proj_hc_combine_q8b128", (256, 1, 1), (256, 1, 1),
+        "qwen4_core", "out_proj_hc_combine_q8b128", (256, 1, 1), (512, 1, 1),
         [ctypes.c_uint64(d_xop), ctypes.c_uint64(d_wop_q8), ctypes.c_uint64(d_wop_sc), ctypes.c_uint64(d_hs), ctypes.c_uint64(d_inj), ctypes.c_uint32(m_op)],
     )
     cu.synchronize()
