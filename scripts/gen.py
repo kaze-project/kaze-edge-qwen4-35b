@@ -5198,8 +5198,9 @@ def generate_qwen4_manifest(
                         "module": "qwen4_moe",
                         "entry": "moe_gpu_nvfp4_gate_up",
                         "params": ["bytes<56>"],
-                        "grid": [128, 1, 1],
+                        "grid": [256, 1, 1],
                         "block": [256, 1, 1],
+                        "when": {"var": "tokens", "max": 2},
                         "args": [
                             {
                                 "pack": {
@@ -5217,7 +5218,32 @@ def generate_qwen4_manifest(
                                 }
                             }
                         ],
-                    }
+                    },
+                    {
+                        "module": "qwen4_moe",
+                        "entry": "moe_gpu_nvfp4_gate_up",
+                        "params": ["bytes<56>"],
+                        "grid": [128, 1, 1],
+                        "block": [256, 1, 1],
+                        "when": {"var": "tokens", "min": 3},
+                        "args": [
+                            {
+                                "pack": {
+                                    "size": 56,
+                                    "fields": [
+                                        {"at": 0, "param": 0},
+                                        {"at": 8, "param": 1},
+                                        {"at": 16, "param": 2},
+                                        {"at": 24, "param": 3},
+                                        {"at": 32, "param": 4},
+                                        {"at": 40, "param": 5},
+                                        {"at": 44, "u32": 0},
+                                        {"at": 48, "u64": 0},
+                                    ],
+                                }
+                            }
+                        ],
+                    },
                 ]
             },
         },
@@ -5237,10 +5263,11 @@ def generate_qwen4_manifest(
                 "launches": [
                     {
                         "module": "qwen4_moe",
-                        "entry": "moe_gpu_nvfp4_down",
+                        "entry": "moe_gpu_nvfp4_down_m2",
                         "params": ["bytes<56>"],
-                        "grid": [128, 1, 1],
+                        "grid": [256, 1, 1],
                         "block": [256, 1, 1],
+                        "when": {"var": "tokens", "max": 2},
                         "args": [
                             {
                                 "pack": {
@@ -5258,7 +5285,32 @@ def generate_qwen4_manifest(
                                 }
                             }
                         ],
-                    }
+                    },
+                    {
+                        "module": "qwen4_moe",
+                        "entry": "moe_gpu_nvfp4_down",
+                        "params": ["bytes<56>"],
+                        "grid": [128, 1, 1],
+                        "block": [256, 1, 1],
+                        "when": {"var": "tokens", "min": 3},
+                        "args": [
+                            {
+                                "pack": {
+                                    "size": 56,
+                                    "fields": [
+                                        {"at": 0, "param": 0},
+                                        {"at": 8, "param": 1},
+                                        {"at": 16, "param": 2},
+                                        {"at": 24, "param": 3},
+                                        {"at": 32, "param": 4},
+                                        {"at": 40, "param": 5},
+                                        {"at": 44, "u32": 0},
+                                        {"at": 48, "u64": 0},
+                                    ],
+                                }
+                            }
+                        ],
+                    },
                 ]
             },
         },
