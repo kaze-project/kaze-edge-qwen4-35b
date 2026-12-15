@@ -137,6 +137,14 @@ __device__ __forceinline__ void mma_m16n8k16_bf16_zero(float& d0, float& d1, flo
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "f"(0.0f), "f"(0.0f), "f"(0.0f), "f"(0.0f));
 }
 
+__device__ __forceinline__ void mma_m16n8k16_bf16_acc(float& d0, float& d1, float& d2, float& d3, uint32_t a0,
+                                                      uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
 __device__ __forceinline__ float silu_dev(float x) {
     return x / (1.0f + expf(-x));
 }
@@ -597,15 +605,13 @@ __device__ __forceinline__ void moe_split_tiles(uint32_t cnt, uint32_t& n_p2, ui
     }
 }
 
-// Prefill tile split: cnt <= 8 stays on bit-exact Path 1 GEMV (preserving 40L L1 prefill_chunk_invariance 8 vs 4+4);
-// cnt >= 9 uses high-occupancy BM=32 BF16 Tensor Core MMA so experts with 9..32 tokens unpack weights ONCE.
+// Prefill tile split: route ALL cnt >= 1 through unified high-occupancy BM=32 BF16 Tensor Core MMA so
+// single-chunk vs multi-chunk prefill (`39` vs `19+19+1`, `16` vs `8+8`, etc.) executes identical K-order
+// and BF16 weight rounding across every expert count (zero Path 1/Path 2 router tie flips).
 __device__ __forceinline__ void moe_split_tiles_prefill(uint32_t cnt, uint32_t& n_p2, uint32_t& n_p1) {
     if (cnt == 0u) {
         n_p2 = 0u;
         n_p1 = 0u;
-    } else if (cnt <= 8u) {
-        n_p2 = 0u;
-        n_p1 = (cnt + 3u) >> 2u;
     } else {
         n_p2 = (cnt + 31u) >> 5u;
         n_p1 = 0u;
@@ -2553,6 +2559,81 @@ __global__ void __launch_bounds__(128, 2)
     if (tid < tokens) {
         out[static_cast<uint64_t>(tid) * QWEN4_NUM_EXPERTS + row] =
             (s_red[tid][0] + s_red[tid][1]) + (s_red[tid][2] + s_red[tid][3]);
+    }
+}
+
+// Deterministic chunk-invariant prefill MoE router GEMM: [tokens, 2048] @ [256, 2048]^T -> [tokens, 256] FP32.
+// Every token row executes the exact same m16n8k16 BF16 Tensor Core K-loop independent of `tokens`, eliminating
+// cuBLASLt heuristic K-order drift across prefill chunk boundaries (`39` vs `19+19+1`, `16` vs `8+8`, etc.).
+// Grid: (ceil_div(tokens, 16), 4, 1), Block: (256, 1, 1).
+__global__ void __launch_bounds__(256, 2)
+    moe_router_gemm_prefill_f32(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w,
+                                float* __restrict__ out, uint32_t tokens) {
+    alignas(16) __shared__ uint32_t s_a[16][36]; // 16 rows x 64 bf16 (32 u32 + 4 pad = 16B aligned, 0-conflict)
+    alignas(16) __shared__ uint32_t s_b[64][36]; // 64 rows x 64 bf16 (32 u32 + 4 pad)
+
+    uint32_t m0 = blockIdx.x * 16u;
+    uint32_t n0 = blockIdx.y * 64u;
+    if (m0 >= tokens || n0 >= QWEN4_NUM_EXPERTS) {
+        return;
+    }
+
+    uint32_t tid = threadIdx.x;
+    uint32_t warp = tid >> 5u;
+    uint32_t lane = tid & 31u;
+    uint32_t group_id = lane >> 2u;
+    uint32_t tid_in_grp = lane & 3u;
+
+    float d0 = 0.0f;
+    float d1 = 0.0f;
+    float d2 = 0.0f;
+    float d3 = 0.0f;
+
+    uint32_t a_r = tid >> 3u;        // 0..15 (for tid < 128)
+    uint32_t a_c4 = (tid & 7u) * 4u; // 0, 4, ..., 28 u32
+    uint32_t b_r0 = tid >> 3u;       // 0..31
+    uint32_t b_c4 = (tid & 7u) * 4u;
+
+    for (uint32_t kb = 0u; kb < QWEN4_HIDDEN_SIZE; kb += 64u) {
+        if (tid < 128u) {
+            uint32_t gm = m0 + a_r;
+            uint4 zv = {0u, 0u, 0u, 0u};
+            if (gm < tokens) {
+                zv =
+                    *reinterpret_cast<const uint4*>(x + static_cast<uint64_t>(gm) * QWEN4_HIDDEN_SIZE + kb + a_c4 * 2u);
+            }
+            *reinterpret_cast<uint4*>(&s_a[a_r][a_c4]) = zv;
+        }
+        *reinterpret_cast<uint4*>(&s_b[b_r0][b_c4]) =
+            *reinterpret_cast<const uint4*>(w + static_cast<uint64_t>(n0 + b_r0) * QWEN4_HIDDEN_SIZE + kb + b_c4 * 2u);
+        *reinterpret_cast<uint4*>(&s_b[b_r0 + 32u][b_c4]) = *reinterpret_cast<const uint4*>(
+            w + static_cast<uint64_t>(n0 + b_r0 + 32u) * QWEN4_HIDDEN_SIZE + kb + b_c4 * 2u);
+        __syncthreads();
+
+        uint32_t wn_base = warp * 8u;
+#pragma unroll
+        for (uint32_t k2 = 0u; k2 < 32u; k2 += 8u) {
+            uint32_t a0 = s_a[group_id][k2 + tid_in_grp];
+            uint32_t a1 = s_a[group_id + 8u][k2 + tid_in_grp];
+            uint32_t a2 = s_a[group_id][k2 + tid_in_grp + 4u];
+            uint32_t a3 = s_a[group_id + 8u][k2 + tid_in_grp + 4u];
+            uint32_t b0 = s_b[wn_base + group_id][k2 + tid_in_grp];
+            uint32_t b1 = s_b[wn_base + group_id][k2 + tid_in_grp + 4u];
+            mma_m16n8k16_bf16_acc(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+        }
+        __syncthreads();
+    }
+
+    uint32_t out_c = n0 + warp * 8u + 2u * tid_in_grp;
+    uint32_t r0 = m0 + group_id;
+    uint32_t r1 = r0 + 8u;
+    if (r0 < tokens) {
+        out[static_cast<uint64_t>(r0) * QWEN4_NUM_EXPERTS + out_c] = d0;
+        out[static_cast<uint64_t>(r0) * QWEN4_NUM_EXPERTS + out_c + 1u] = d1;
+    }
+    if (r1 < tokens) {
+        out[static_cast<uint64_t>(r1) * QWEN4_NUM_EXPERTS + out_c] = d2;
+        out[static_cast<uint64_t>(r1) * QWEN4_NUM_EXPERTS + out_c + 1u] = d3;
     }
 }
 

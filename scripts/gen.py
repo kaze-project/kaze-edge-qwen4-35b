@@ -1205,7 +1205,7 @@ def build_step_calls(
             calls.append(
                 {
                     "label": f"l{layer}.qsa.sparse_attn",
-                    "op": "qsa_sparse_gqa_attn_and_gate",
+                    "op": "qsa_sparse_gqa_attn_and_gate_prefill" if is_prefill else "qsa_sparse_gqa_attn_and_gate",
                     "lane": 0,
                     "args": [
                         {"buf": "qsa_q"},
@@ -1341,16 +1341,25 @@ def build_step_calls(
             calls.append(
                 {
                     "label": f"l{layer}.moe.router_gemm",
-                    "op": gemm_f32_op,
+                    "op": "moe_router_gemm_prefill_f32" if is_prefill else gemm_f32_op,
                     "lane": 0,
-                    "args": [
-                        {"buf": "x_mixed"},
-                        {"buf": f"w.l{layer}.moe.router"},
-                        {"buf": "router_logits"},
-                        tok_arg,
-                        {"constant": "NUM_EXPERTS"},
-                        {"constant": "HIDDEN"},
-                    ],
+                    "args": (
+                        [
+                            {"buf": "x_mixed"},
+                            {"buf": f"w.l{layer}.moe.router"},
+                            {"buf": "router_logits"},
+                            tok_arg,
+                        ]
+                        if is_prefill
+                        else [
+                            {"buf": "x_mixed"},
+                            {"buf": f"w.l{layer}.moe.router"},
+                            {"buf": "router_logits"},
+                            tok_arg,
+                            {"constant": "NUM_EXPERTS"},
+                            {"constant": "HIDDEN"},
+                        ]
+                    ),
                 }
             )
             calls.append(
@@ -2068,6 +2077,7 @@ def generate_qwen4_manifest(
     build_index: dict[str, Any],
     num_layers_override: int | None = None,
     max_context_override: int | None = None,
+    max_seqs_override: int | None = None,
     max_tokens_override: int | None = None,
     kv_dtype_override: str | None = None,
     idx_dtype_override: str | None = None,
@@ -2141,13 +2151,18 @@ def generate_qwen4_manifest(
     use_target_q8 = bool(target_fp8_groups) and (target_w8_dtype == "q8b128")
     use_target_fp8 = bool(target_fp8_groups) and (target_w8_dtype == "fp8_e4m3")
 
+    max_seqs = int(max_seqs_override or profile_cfg.get("max_seqs", 4))
+    if max_seqs < 1 or max_seqs > 16:
+        raise SystemExit(f"max_seqs must be in [1, 16] (got {max_seqs}).")
     max_tokens = int(max_tokens_override or profile_cfg.get("max_tokens", 1024))
     max_context = int(max_context_override or profile_cfg.get("max_context", 1048576))
     if max_context < 4096 or (max_context % QSA_PAGE_TOKENS) != 0:
         raise SystemExit(f"max_context must be >= 4096 and a multiple of {QSA_PAGE_TOKENS} (got {max_context}).")
     max_comp_groups = max_context // QSA_COMPRESS_RATIO
     max_pages = max_context // QSA_PAGE_TOKENS
-    default_kv_pages = min(2560, max_pages)
+    kv_min_pages = min(256, max_pages)
+    kv_max_vram_pages = min(16384, max_pages)
+    default_kv_pages = max(kv_min_pages, min(2560, kv_max_vram_pages))
     max_assign = max_tokens * TOP_K
 
     num_gdn = sum(1 for l in range(num_layers) if l % 4 != 3)
@@ -2291,8 +2306,8 @@ def generate_qwen4_manifest(
             "dtype": "u64",
             "role": "kv_resident_pages",
             "default": default_kv_pages,
-            "min": 16,
-            "max": max_pages,
+            "min": kv_min_pages,
+            "max": kv_max_vram_pages,
         },
     )
     mb.add_calib(
@@ -2365,7 +2380,9 @@ def generate_qwen4_manifest(
             "backing_arena": "ram_pool",
             "bytes_per_token": kv_bytes_per_token,
             "page_tokens": QSA_PAGE_TOKENS,
+            "min_pages": kv_min_pages,
             "initial_pages": {"calib": "KV_INIT"},
+            "max_pages": kv_max_vram_pages,
             "backing_pages": {"calib": "KV_BACK"},
         },
     )
@@ -2377,7 +2394,9 @@ def generate_qwen4_manifest(
             "backing_arena": "ram_pool",
             "bytes_per_token": idx_bytes_per_token,
             "page_tokens": QSA_PAGE_TOKENS,
+            "min_pages": max_pages if use_fp8_idx else kv_min_pages,
             "initial_pages": max_pages if use_fp8_idx else {"calib": "KV_INIT"},
+            "max_pages": max_pages if use_fp8_idx else kv_max_vram_pages,
             "backing_pages": 16 if use_fp8_idx else {"calib": "KV_BACK"},
         },
     )
@@ -2387,6 +2406,8 @@ def generate_qwen4_manifest(
             "kind": "per_seq",
             "arena": "vram_vmm",
             "bytes_per_seq": rec["REC_SLOT_STRIDE"],
+            "initial_seqs": 1,
+            "max_seqs": max_seqs,
         },
     )
     mb.add_state(
@@ -3064,36 +3085,26 @@ def generate_qwen4_manifest(
             "impl": {
                 "launches": [
                     {
-                        "entry": "extern:cublaslt_bf16_tn",
-                        "args": [
-                            {"param": 0},
-                            {"param": 1},
-                            {"param": 2},
-                            {"expr": prefill_m_expr},
-                            {"param": 4},
-                            {"param": 5},
-                        ],
+                        "module": "qwen4_core",
+                        "entry": "gemm_bf16_tn_prefill_mma",
+                        "grid": [256, 1, 1],
+                        "block": [256, 1, 1],
                     }
                 ]
             },
         },
     )
     mb.add_op(
-        "gemm_bf16_tn_f32_prefill",
+        "moe_router_gemm_prefill_f32",
         {
-            "params": ["in buffer<bf16>@vram", "in buffer<bf16>@vram", "out buffer<f32>@vram", "u32", "u32", "u32"],
+            "params": ["in buffer<bf16>@vram", "in buffer<bf16>@vram", "out buffer<f32>@vram", "u32"],
             "impl": {
                 "launches": [
                     {
-                        "entry": "extern:cublaslt_bf16_tn_f32",
-                        "args": [
-                            {"param": 0},
-                            {"param": 1},
-                            {"param": 2},
-                            {"expr": prefill_m_expr},
-                            {"param": 4},
-                            {"param": 5},
-                        ],
+                        "module": "qwen4_moe",
+                        "entry": "moe_router_gemm_prefill_f32",
+                        "grid": [{"ceil_div": ["tokens", 16]}, 4, 1],
+                        "block": [256, 1, 1],
                     }
                 ]
             },
@@ -4240,20 +4251,11 @@ def generate_qwen4_manifest(
                 "launches": [
                     {
                         "module": "qwen4_gdn",
-                        "entry": "gdn_recurrence_f32",
-                        "params": ["bytes<128>"],
-                        "grid": [GDN_V_HEADS, 1, 1],
-                        "block": [512, 1, 1],
-                        "when": {"var": "tokens", "max": 1},
-                        "args": [gdn_rec_pack],
-                    },
-                    {
-                        "module": "qwen4_gdn",
                         "entry": "gdn_recurrence_vsplit_f32",
                         "params": ["bytes<128>"],
                         "grid": [GDN_V_HEADS, 4, 1],
                         "block": [256, 1, 1],
-                        "when": {"var": "tokens", "min": 2, "max": 16},
+                        "when": {"var": "tokens", "max": 63},
                         "args": [gdn_rec_pack],
                     },
                     {
@@ -4262,7 +4264,7 @@ def generate_qwen4_manifest(
                         "params": ["bytes<112>"],
                         "grid": [GDN_V_HEADS, {"ceil_div": ["tokens", 64]}, 1],
                         "block": [256, 1, 1],
-                        "when": {"var": "tokens", "min": 17},
+                        "when": {"var": "tokens", "min": 64},
                         "args": [gdn_wy_pack],
                     },
                     {
@@ -4271,7 +4273,7 @@ def generate_qwen4_manifest(
                         "params": ["bytes<112>"],
                         "grid": [GDN_V_HEADS, 4, 1],
                         "block": [256, 1, 1],
-                        "when": {"var": "tokens", "min": 17},
+                        "when": {"var": "tokens", "min": 64},
                         "args": [gdn_wy_pack],
                     },
                     {
@@ -4286,7 +4288,6 @@ def generate_qwen4_manifest(
                         ],
                         "grid": ["tokens", GDN_V_HEADS, 1],
                         "block": [32, 1, 1],
-                        "when": {"var": "tokens", "min": 2},
                         "args": [{"param": 10}, {"param": 1}, {"param": 6}, {"param": 12}, {"constant": "GDN_IN_ALL"}],
                     },
                 ]
@@ -4672,6 +4673,60 @@ def generate_qwen4_manifest(
                         "when": {"var": "tokens", "min": 9},
                         "args": [qsa_mma_pack],
                     },
+                ]
+            },
+        },
+    )
+    qsa_prefill_pack = {
+        "pack": {
+            "size": 112,
+            "fields": [
+                {"at": 0, "param": 0},
+                {"at": 8, "param": 1},
+                {"at": 16, "param": 2},
+                {"at": 24, "param": 3},
+                {"at": 32, "param": 4},
+                {"at": 40, "param": 5},
+                {"at": 48, "param": 6},
+                {"at": 56, "param": 7},
+                {"at": 64, "param": 8},
+                {"at": 72, "param": 9},
+                {"at": 80, "u64": 0},
+                {"at": 88, "u64": 0},
+                {"at": 96, "param": 10},
+                {"at": 100, "constant": "NUM_QSA_LAYERS"},
+                {"at": 104, "param": 11},
+                {"at": 108, "constant": "MAX_CONTEXT"},
+            ],
+        }
+    }
+    mb.add_op(
+        "qsa_sparse_gqa_attn_and_gate_prefill",
+        {
+            "params": [
+                "in buffer<bf16>@vram",
+                "in buffer<bf16>@vram",
+                "in state@vram_vmm",
+                "in state@ram_pool",
+                "in buffer<u64>@vram",
+                "in buffer<i32>@vram",
+                "in buffer<i32>@vram",
+                "in buffer<i32>@vram",
+                "in buffer<i32>@vram",
+                "out buffer<bf16>@vram",
+                "u32",
+                "u32",
+            ],
+            "impl": {
+                "launches": [
+                    {
+                        "module": "qwen4_qsa",
+                        "entry": qsa_prefill_entry,
+                        "params": ["bytes<112>"],
+                        "grid": [{"ceil_div": ["tokens", 4]}, QSA_KV_HEADS, 1],
+                        "block": [128, 1, 1],
+                        "args": [qsa_prefill_pack],
+                    }
                 ]
             },
         },
@@ -6081,6 +6136,7 @@ def main() -> None:
     ap.add_argument("--draft-checkpoint", type=Path, default=None, help="Optional DFlash2 draft checkpoint directory")
     ap.add_argument("--kew-cache", type=Path, default=None, help="Optional packed .kew cache directory")
     ap.add_argument("--num-layers", type=int, default=None, help="Override layer count from profile")
+    ap.add_argument("--max-seqs", type=int, default=None, help="Override max_seqs concurrency (default from profile)")
     ap.add_argument("--max-context", type=int, default=None, help="Override max_context (multiple of 16, default from profile)")
     ap.add_argument("--max-tokens", type=int, default=None, help="Override max_tokens chunk size (default from profile)")
     ap.add_argument(
@@ -6175,6 +6231,7 @@ def main() -> None:
         profile_cfg=profile_cfg,
         build_index=build_index,
         num_layers_override=args.num_layers,
+        max_seqs_override=args.max_seqs,
         max_context_override=args.max_context,
         max_tokens_override=args.max_tokens,
         kv_dtype_override=args.kv_dtype,

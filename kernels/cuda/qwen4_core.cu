@@ -2286,4 +2286,122 @@ __global__ void __launch_bounds__(256, 1)
     }
 }
 
+// Deterministic chunk-invariant prefill BF16 Tensor Core GEMM: C[M, N] = A[M, K] @ B[N, K]^T (BF16 out).
+// Every token row executes the exact same m16n8k16 K-loop independent of `M`, eliminating cuBLASLt heuristic drift
+// across prefill chunk boundaries (`39` vs `19+19+1`). Requires `N % 64 == 0` and `K % 64 == 0`.
+// Grid: (256, 1, 1) persistent over BM=32 x BN=64 tiles, Block: (256, 1, 1) (2x4 warps, double-buffered cp.async).
+__global__ void __launch_bounds__(256, 2)
+    gemm_bf16_tn_prefill_mma(const __nv_bfloat16* __restrict__ a_mat, const __nv_bfloat16* __restrict__ b_mat,
+                             __nv_bfloat16* __restrict__ c_mat, uint32_t m_rows, uint32_t n_rows, uint32_t k_dim) {
+    if (m_rows == 0u || n_rows == 0u || k_dim == 0u) {
+        return;
+    }
+    alignas(16) __shared__ union {
+        struct {
+            uint32_t a[2][32][36]; // 9,216 B (32 rows x 64 bf16, 16B aligned, 0-conflict)
+            uint32_t b[2][64][36]; // 18,432 B (64 rows x 64 bf16, 16B aligned, 0-conflict)
+        } st;
+        uint32_t ep[32][36]; // 4,608 B (32 rows x 64 bf16 epilogue)
+    } s_u;
+
+    uint32_t tid = threadIdx.x;
+    uint32_t warp = tid >> 5u;
+    uint32_t lane = tid & 31u;
+    uint32_t wm = warp >> 2u; // 0..1 (16 rows/warp)
+    uint32_t wn = warp & 3u;  // 0..3 (16 cols/warp = 2 x 8)
+    uint32_t grp_id = lane >> 2u;
+    uint32_t tid_g = lane & 3u;
+
+    uint32_t m_tiles = (m_rows + 31u) >> 5u;
+    uint32_t n_tiles = n_rows >> 6u;
+    uint32_t total_tiles = m_tiles * n_tiles;
+    uint32_t num_k = k_dim >> 6u;
+
+    uint32_t ld_r = tid >> 3u;        // 0..31
+    uint32_t ld_c4 = (tid & 7u) * 4u; // 0, 4, ..., 28 u32 (= 0, 8, ..., 56 bf16)
+
+    for (uint32_t tile = blockIdx.x; tile < total_tiles; tile += gridDim.x) {
+        uint32_t mt = tile / n_tiles;
+        uint32_t nt = tile - mt * n_tiles;
+        uint32_t m_base = mt * 32u;
+        uint32_t n_base = nt * 64u;
+        uint32_t gm_ld = m_base + ld_r;
+        uint32_t gn_ld0 = n_base + ld_r;
+        uint32_t gn_ld1 = gn_ld0 + 32u;
+
+        // Preload stage 0.
+        if (gm_ld < m_rows) {
+            cp_async_cg_16(&s_u.st.a[0][ld_r][ld_c4], a_mat + static_cast<uint64_t>(gm_ld) * k_dim + ld_c4 * 2u);
+        } else {
+            uint4 z = make_uint4(0u, 0u, 0u, 0u);
+            *reinterpret_cast<uint4*>(&s_u.st.a[0][ld_r][ld_c4]) = z;
+            *reinterpret_cast<uint4*>(&s_u.st.a[1][ld_r][ld_c4]) = z;
+        }
+        cp_async_cg_16(&s_u.st.b[0][ld_r][ld_c4], b_mat + static_cast<uint64_t>(gn_ld0) * k_dim + ld_c4 * 2u);
+        cp_async_cg_16(&s_u.st.b[0][ld_r + 32u][ld_c4], b_mat + static_cast<uint64_t>(gn_ld1) * k_dim + ld_c4 * 2u);
+        cp_async_commit();
+        cp_async_wait_all();
+        __syncthreads();
+
+        float d00 = 0.0f, d01 = 0.0f, d02 = 0.0f, d03 = 0.0f;
+        float d10 = 0.0f, d11 = 0.0f, d12 = 0.0f, d13 = 0.0f;
+
+        uint32_t stage = 0u;
+        for (uint32_t kt = 0u; kt < num_k; ++kt) {
+            uint32_t next_s = stage ^ 1u;
+            if (kt + 1u < num_k) {
+                uint32_t kb_n = (kt + 1u) * 64u;
+                if (gm_ld < m_rows) {
+                    cp_async_cg_16(&s_u.st.a[next_s][ld_r][ld_c4],
+                                   a_mat + static_cast<uint64_t>(gm_ld) * k_dim + kb_n + ld_c4 * 2u);
+                }
+                cp_async_cg_16(&s_u.st.b[next_s][ld_r][ld_c4],
+                               b_mat + static_cast<uint64_t>(gn_ld0) * k_dim + kb_n + ld_c4 * 2u);
+                cp_async_cg_16(&s_u.st.b[next_s][ld_r + 32u][ld_c4],
+                               b_mat + static_cast<uint64_t>(gn_ld1) * k_dim + kb_n + ld_c4 * 2u);
+                cp_async_commit();
+            }
+
+            uint32_t mr0 = wm * 16u + grp_id;
+            uint32_t mr1 = mr0 + 8u;
+            uint32_t nr0 = wn * 16u + grp_id;
+            uint32_t nr1 = nr0 + 8u;
+#pragma unroll
+            for (uint32_t k2 = 0u; k2 < 32u; k2 += 8u) {
+                uint32_t a0 = s_u.st.a[stage][mr0][k2 + tid_g];
+                uint32_t a1 = s_u.st.a[stage][mr1][k2 + tid_g];
+                uint32_t a2 = s_u.st.a[stage][mr0][k2 + tid_g + 4u];
+                uint32_t a3 = s_u.st.a[stage][mr1][k2 + tid_g + 4u];
+                uint32_t b00 = s_u.st.b[stage][nr0][k2 + tid_g];
+                uint32_t b01 = s_u.st.b[stage][nr0][k2 + tid_g + 4u];
+                uint32_t b10 = s_u.st.b[stage][nr1][k2 + tid_g];
+                uint32_t b11 = s_u.st.b[stage][nr1][k2 + tid_g + 4u];
+                mma_m16n8k16_bf16_acc(d00, d01, d02, d03, a0, a1, a2, a3, b00, b01);
+                mma_m16n8k16_bf16_acc(d10, d11, d12, d13, a0, a1, a2, a3, b10, b11);
+            }
+
+            if (kt + 1u < num_k) {
+                cp_async_wait_all();
+            }
+            __syncthreads();
+            stage = next_s;
+        }
+
+        uint32_t er0 = wm * 16u + grp_id;
+        uint32_t er1 = er0 + 8u;
+        uint32_t ec0 = wn * 8u + tid_g;
+        s_u.ep[er0][ec0] = f32x2_to_bf16x2_u32(d00, d01);
+        s_u.ep[er1][ec0] = f32x2_to_bf16x2_u32(d02, d03);
+        s_u.ep[er0][ec0 + 4u] = f32x2_to_bf16x2_u32(d10, d11);
+        s_u.ep[er1][ec0 + 4u] = f32x2_to_bf16x2_u32(d12, d13);
+        __syncthreads();
+
+        if (gm_ld < m_rows) {
+            uint4 v = *reinterpret_cast<const uint4*>(&s_u.ep[ld_r][ld_c4]);
+            *reinterpret_cast<uint4*>(c_mat + static_cast<uint64_t>(gm_ld) * n_rows + n_base + ld_c4 * 2u) = v;
+        }
+        __syncthreads();
+    }
+}
+
 } // extern "C"

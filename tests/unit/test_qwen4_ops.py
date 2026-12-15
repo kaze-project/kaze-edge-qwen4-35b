@@ -2061,10 +2061,7 @@ def test_gpu_moe_prefill_bm32(cu: CudaDriver, rng: np.random.Generator) -> None:
 
     got_pf = np.frombuffer(cu.copy_dtoh(d_gsl_pf, tokens * TOP_K * HIDDEN * 4), dtype=np.float32).reshape(tokens, TOP_K, HIDDEN)
     got_ref = np.frombuffer(cu.copy_dtoh(d_gsl_ref, tokens * TOP_K * HIDDEN * 4), dtype=np.float32).reshape(tokens, TOP_K, HIDDEN)
-    # Check cnt <= 8 experts (k=4 for t<8 -> e4 cnt=8; k=5 for t<3 -> e5 cnt=3) are BIT-EXACT!
-    assert np.array_equal(got_pf[:8, 4], got_ref[:8, 4]), "prefill Path 1 (cnt=8) must be bit-exact with decode Path 1!"
-    assert np.array_equal(got_pf[:3, 5], got_ref[:3, 5]), "prefill Path 1 (cnt=3) must be bit-exact with decode Path 1!"
-    # Check full FP64 NumPy math parity across all 40 tokens x 8 slots!
+    # Check full FP64 NumPy math parity across all 40 tokens x 8 slots (unified BM=32 MMA for all cnt >= 1)!
     max_err_np = 0.0
     for t in range(tokens):
         xv = x_in[t].astype(np.float64)
@@ -2077,8 +2074,24 @@ def test_gpu_moe_prefill_bm32(cu: CudaDriver, rng: np.random.Generator) -> None:
             max_err_np = max(max_err_np, float(np.max(np.abs(got_pf[t, k] - ref_v))))
     max_diff_pf_ref = float(np.max(np.abs(got_pf - got_ref)))
     assert max_err_np < 2e-2, f"moe_gpu_nvfp4_prefill vs NumPy FP64 mismatch: {max_err_np}"
-    assert max_diff_pf_ref < 5e-3, f"moe_gpu_nvfp4_prefill vs decode MMA mismatch: {max_diff_pf_ref}"
-    print(f"L0 GPU prefill BM=32 MoE (cnt 3..40, 32-slice scatter): PASS (vs_fp64={max_err_np:.3e}, vs_bm16={max_diff_pf_ref:.3e}, cnt<=8 bit-exact)")
+    assert max_diff_pf_ref < 1.5e-2, f"moe_gpu_nvfp4_prefill vs decode MMA mismatch: {max_diff_pf_ref}"
+
+    # Verify deterministic chunk-invariant moe_router_gemm_prefill_f32 (tokens=40 == tokens=19 == tokens=8 bit-exact!)
+    w_rt = round_bf16(rng.normal(0.0, 0.05, size=(NUM_EXPERTS, HIDDEN)).astype(np.float32))
+    d_wrt = cu.alloc(w_rt.size * 2)
+    d_ro40 = cu.alloc(tokens * NUM_EXPERTS * 4)
+    d_ro19 = cu.alloc(19 * NUM_EXPERTS * 4)
+    cu.copy_htod(d_wrt, f32_to_bf16_u16(w_rt).tobytes())
+    cu.launch("qwen4_moe", "moe_router_gemm_prefill_f32", ((tokens + 15) // 16, 4, 1), (256, 1, 1), [ctypes.c_uint64(d_x), ctypes.c_uint64(d_wrt), ctypes.c_uint64(d_ro40), ctypes.c_uint32(tokens)])
+    cu.launch("qwen4_moe", "moe_router_gemm_prefill_f32", ((19 + 15) // 16, 4, 1), (256, 1, 1), [ctypes.c_uint64(d_x), ctypes.c_uint64(d_wrt), ctypes.c_uint64(d_ro19), ctypes.c_uint32(19)])
+    cu.synchronize()
+    ro40 = np.frombuffer(cu.copy_dtoh(d_ro40, tokens * NUM_EXPERTS * 4), dtype=np.float32).reshape(tokens, NUM_EXPERTS)
+    ro19 = np.frombuffer(cu.copy_dtoh(d_ro19, 19 * NUM_EXPERTS * 4), dtype=np.float32).reshape(19, NUM_EXPERTS)
+    assert np.array_equal(ro40[:19], ro19), "moe_router_gemm_prefill_f32 must be bit-exact across chunk sizes!"
+    ref_ro = (x_in.astype(np.float64) @ w_rt.astype(np.float64).T).astype(np.float32)
+    err_ro = float(np.max(np.abs(ro40 - ref_ro)))
+    assert err_ro < 1e-3, f"moe_router_gemm_prefill_f32 math error: {err_ro}"
+    print(f"L0 GPU prefill BM=32 MoE + router MMA (cnt 3..40, chunk bit-exact): PASS (vs_fp64={max_err_np:.3e}, router_err={err_ro:.3e})")
 
 
 def test_gpu_fp8_derive_and_gemm_ops(cu: CudaDriver, rng: np.random.Generator) -> None:
@@ -2388,6 +2401,51 @@ def test_gpu_q8b128_derive_and_gemm_ops(cu: CudaDriver, rng: np.random.Generator
     print(f"L0 GPU Q8_0 b128 derive/quant/W8A16 GEMM/out_proj_hc/INT8 MMA 64&128: PASS (mma_err={mma_err:.3e}, cos={mma_cos:.6f}, 128==64==chunk bit-exact)")
 
 
+def test_gpu_bf16_prefill_mma(cu: CudaDriver, rng: np.random.Generator) -> None:
+    """Verify deterministic chunk-invariant BF16 MMA prefill GEMM (`gemm_bf16_tn_prefill_mma`)."""
+    m_full, k_dim = 39, 2048
+    for n_dim in (64, 256):
+        a_f = round_bf16((rng.standard_normal((m_full, k_dim)) * 0.25).astype(np.float32))
+        b_f = round_bf16((rng.standard_normal((n_dim, k_dim)) * 0.25).astype(np.float32))
+        a_bytes = f32_to_bf16_u16(a_f).tobytes()
+        b_bytes = f32_to_bf16_u16(b_f).tobytes()
+        d_a = cu.alloc(len(a_bytes))
+        d_b = cu.alloc(len(b_bytes))
+        cu.copy_htod(d_a, a_bytes)
+        cu.copy_htod(d_b, b_bytes)
+        d_out_full = cu.alloc(m_full * n_dim * 2)
+        grid_full = (min(128, ((m_full + 31) // 32) * ((n_dim + 63) // 64)), 1, 1)
+        cu.launch(
+            "qwen4_core",
+            "gemm_bf16_tn_prefill_mma",
+            grid_full,
+            (256, 1, 1),
+            [ctypes.c_uint64(d_a), ctypes.c_uint64(d_b), ctypes.c_uint64(d_out_full), ctypes.c_uint32(m_full), ctypes.c_uint32(n_dim), ctypes.c_uint32(k_dim)],
+        )
+        cu.synchronize()
+        got_full_u16 = np.frombuffer(cu.copy_dtoh(d_out_full, m_full * n_dim * 2), dtype=np.uint16).reshape(m_full, n_dim)
+        got_full = bf16_u16_to_f32(got_full_u16)
+        ref = round_bf16((a_f.astype(np.float64) @ b_f.astype(np.float64).T).astype(np.float32))
+        rel = float(np.linalg.norm(got_full - ref) / (np.linalg.norm(ref) + 1e-12))
+        assert rel < 1e-3, f"gemm_bf16_tn_prefill_mma N={n_dim} rel={rel}"
+
+        # Bit-exact chunk invariance across M=19 and M=1 slices
+        for m_sub in (19, 1):
+            d_sub = cu.alloc(m_sub * n_dim * 2)
+            grid_sub = (min(128, ((m_sub + 31) // 32) * ((n_dim + 63) // 64)), 1, 1)
+            cu.launch(
+                "qwen4_core",
+                "gemm_bf16_tn_prefill_mma",
+                grid_sub,
+                (256, 1, 1),
+                [ctypes.c_uint64(d_a), ctypes.c_uint64(d_b), ctypes.c_uint64(d_sub), ctypes.c_uint32(m_sub), ctypes.c_uint32(n_dim), ctypes.c_uint32(k_dim)],
+            )
+            cu.synchronize()
+            got_sub_u16 = np.frombuffer(cu.copy_dtoh(d_sub, m_sub * n_dim * 2), dtype=np.uint16).reshape(m_sub, n_dim)
+            assert np.array_equal(got_sub_u16, got_full_u16[:m_sub]), f"gemm_bf16_tn_prefill_mma chunk drift M={m_sub} N={n_dim}"
+    print("L0 GPU gemm_bf16_tn_prefill_mma: PASS (N=64,256 FP64 accurate + M=39/19/1 bit-exact)")
+
+
 def test_all_gpu_cubins(kernels_dir: Path | None = None, gpu: int = 0) -> None:
     kdir = discover_kernels_dir(kernels_dir)
     rng = np.random.default_rng(1234)
@@ -2402,6 +2460,7 @@ def test_all_gpu_cubins(kernels_dir: Path | None = None, gpu: int = 0) -> None:
         test_gpu_moe_prefill_bm32(cu, rng)
         test_gpu_fp8_derive_and_gemm_ops(cu, rng)
         test_gpu_q8b128_derive_and_gemm_ops(cu, rng)
+        test_gpu_bf16_prefill_mma(cu, rng)
 
 
 def main() -> None:

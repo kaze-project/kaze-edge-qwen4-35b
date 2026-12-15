@@ -45,7 +45,7 @@ avx512_vnni = ["\\bvdpbf16ps\\b", "\\bvcvtne2ps2bf16\\b", "\\bvcvtneps2bf16\\b",
 avx512_bf16 = ["\\btdpbf16ps\\b", "\\btdpbssd\\b"]
 
 [cuda_kernels.qwen4_core]
-sha256 = { sm_89 = "0e41f65712eff03d00d2cfa17ba5676c0a9557ffa939b31ba2addab16c63743b" }
+sha256 = { sm_89 = "788313582429c0fad1388a9359dc045ab9ec0b8edf07cef08b7f28a4b7e8d8e7" }
 source = "kernels/cuda/qwen4_core.cu"
 includes = ["kernels/cpu"]
 entries = [
@@ -84,7 +84,7 @@ entries = [
 ]
 
 [cuda_kernels.qwen4_moe]
-sha256 = { sm_89 = "bdce57466dd82423053650b80dcbe43c1dbf142151077888e3855cc5a46782f3" }
+sha256 = { sm_89 = "e31a8e5ffe302702751adab51150ece7c6415207c95dcdc19daa39634c842325" }
 source = "kernels/cuda/qwen4_moe.cu"
 includes = ["kernels/cpu"]
 entries = [
