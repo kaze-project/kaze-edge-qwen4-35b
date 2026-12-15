@@ -5,13 +5,14 @@ Model package for **`Qwen4-35B-A3B-NVFP4`** with **`DFlash2`** speculative decod
 ## Architecture Overview
 
 - **Target Model (`Qwen4-35B-A3B-NVFP4`, text-only 40L)**:
-  - 10 hybrid blocks of 3x Gated DeltaNet (`GDN`, 32 V-heads / 16 K-heads, head_dim=128, FP32 SSM state) + 1x Qwen Sparse Attention (`QSA`, 16 Q-heads / 2 KV-heads, head_dim=256, partial RoPE 64, 4-token `fp8_e4m3` compressed indexer top-512 groups, `q8_0` 1M elastic VRAM+DRAM KV cache; opt-in `k8v4` / `bf16`).
-  - 4-stream gated residual hyper-connections (`HC`, width 8192, low-rank 256) around every attention/GDN and MoE sublayer plus final mixer.
-  - 128-shard FP8 Per-Layer Embedding (`PLE`) n-gram table at layer 1 (`19.07 GiB`), placed via `--ple-tier auto` in `host_pinned` RAM (`ple_ram`) with `nvme_direct` (`O_DIRECT`) overflow on RAM-constrained hosts (or pure `nvme_direct` when `<64 GiB` RAM / `--ple-tier nvme`), overlapped with layer 0 execution.
-  - MoE & Dense: 256 routed NVFP4 experts (top-8, single-copy in `host_pinned` DRAM, 100% VRAM-resident on 24 GiB RTX 4090 via GPU VMM LRU cache with CPU AVX-512/SIMD offload on constrained VRAM) plus 1 dense shared expert overlapped on CUDA lane 1; dense projections (`shared`, `gdn`, `qsa`, `lm_head`) are derived at load from BF16 to `q8_0_b128` by default (`derive: true`; opt-in `--target-fp8 none` for BF16).
+  - 10 hybrid blocks of 3x Gated DeltaNet (`GDN`, 32 V-heads / 16 K-heads, head_dim=128, FP32 SSM state) + 1x Qwen Sparse Attention (`QSA`, 16 Q-heads / 2 KV-heads, head_dim=256, partial RoPE 64, 4-token `fp8_e4m3` compressed indexer with 32-CTA parallel radix top-512 groups, 4-way union streaming prefill, `q8_0` 1M elastic VRAM+DRAM KV cache with `min_pages = 0` / `max_pages = 16384`; opt-in `k8v4` / `bf16`).
+  - 4-stream gated residual hyper-connections (`HC`, width 8192, low-rank 256) around every attention/GDN and MoE sublayer plus final mixer, derived at load to `q8_0_b128` (`-310 MiB` static VRAM).
+  - 128-shard FP8 Per-Layer Embedding (`PLE`) n-gram table at layer 1 (`19.07 GiB`), placed via `--ple-tier auto` in unpinned `ple_ram` (`FileMmapReadOnly` zero-copy mmap when packed into `.kew`, cutting peak host `VmHWM` by `-57.6%` to `17.7 GiB`) with `nvme_direct` (`O_DIRECT`) overflow on RAM-constrained hosts, overlapped with layer 0 execution.
+  - MoE & Dense: 256 routed NVFP4 experts (top-8, single-copy in `host_pinned` DRAM, 100% VRAM-resident on 24 GiB RTX 4090 via GPU VMM LRU cache with 2-CTA/SM low-M specialization and unpinned `cpu_ram` scratch for AVX-512/SIMD offload on constrained VRAM) plus 1 dense shared expert overlapped early on CUDA lane 1; dense projections (`shared`, `gdn`, `qsa`, `lm_head`, `hc`) are derived at load from BF16 to `q8_0_b128` (`derive: true`; opt-in `--target-fp8 none` for BF16).
+  - Serving & Concurrency: Full multi-slot `B = 1/2/4` concurrency (`cu_seqlens`, `token_to_seq`, `seq_len`, `page_table`), `<think>` reasoning + `xml_function` tool-call parsing, and per-sequence GPU sampling (`gpu_sample_logits_split32`) with zero host logits D2H fallback.
 - **Draft Model (`Qwen4-35B-A3B-Dflash2`, Stage 2 `spec_decode`)**:
-  - 5 causal sliding-window (2048) GQA layers (`16 Q / 2 KV`, `head_dim=128`, full NeoX RoPE, 2-tap grouped dynamic convolutions; source BF16 derived at load to `fp8_e4m3` linear weights & selector codebooks by default, opt-in `--dflash-dtype bf16`), `block_size = 8` (1 anchor + 7 proposals), `mask_token_id = 248077`, rank-256 top-16 bilinear `CandidateSelector`, target taps `[19, 23, 27, 31, 35]`.
-  - Exact device-side rollback/commit across all `nacc in 1..8` for PLE, GDN conv/SSM, QSA indexer, and DFlash2 KV ring inside one CUDA Graph with zero host synchronization.
+  - 5 causal sliding-window (2048) GQA layers (`16 Q / 2 KV`, `head_dim=128`, full NeoX RoPE, 2-tap grouped dynamic convolutions; source BF16 derived at load to `fp8_e4m3` Tensor Core MMA weights & selector codebooks by default, opt-in `--dflash-dtype bf16`), `block_size = 8` (1 anchor + 7 proposals), `mask_token_id = 248077`, rank-256 top-16 bilinear `CandidateSelector`, target taps `[19, 23, 27, 31, 35]`.
+  - Exact device-side rollback/commit across all `nacc in 1..8`, lossless `T > 0` speculative rejection + residual distribution resampling (`dflash_verify_sample_split16` + `dflash_finalize_accept_stoch`), and single-graph adaptive draft shaping (`d_active_k`, `--adaptive-draft-thresh 0.08` at `T > 0`) inside one CUDA Graph with zero host synchronization.
 
 ## Environment Setup
 
@@ -58,13 +59,30 @@ kern-edge calibrate --gpu 0 --nvme-dir "$KERN_EDGE_SPILL_DIR" --out machine.toml
 .venv/bin/python tests/unit/test_qwen4_ops.py --cpu-only
 flock /tmp/kern-edge-gpu0.lock .venv/bin/python tests/unit/test_qwen4_ops.py
 flock /tmp/kern-edge-gpu0.lock .venv/bin/python tests/unit/test_dflash2_ops.py
+flock /tmp/kern-edge-gpu0.lock .venv/bin/python tests/unit/test_multiseq_batch.py
+flock /tmp/kern-edge-gpu0.lock .venv/bin/python tests/unit/test_stochastic_dflash.py
 flock /tmp/kern-edge-gpu0.lock .venv/bin/python tests/invariants/test_invariants.py
 
-# 6. L2 GSM8K evaluation & benchmarking
+# 6. L2 GSM8K evaluation, benchmarking & live server
 flock /tmp/kern-edge-gpu0.lock .venv/bin/python tests/e2e/run_eval.py \
-  --mode batch --dataset /path/to/gsm8k --chat --temperature 0 --max-tokens 8192 --resume
-flock /tmp/kern-edge-gpu0.lock kern-edge bench --workload workloads/serve.toml
+  --mode batch --dataset /path/to/gsm8k --chat --speculative --temperature 0 --max-tokens 8192 --resume
+flock /tmp/kern-edge-gpu0.lock kern-edge bench --workload workloads/serve.toml --synthetic-verify
+flock /tmp/kern-edge-gpu0.lock kern-edge serve --host 127.0.0.1 --port 8000
 ```
+
+## Performance & Accuracy (`RTX 4090`, 24 GiB VRAM, `perf/serve-v2`)
+
+| Benchmark / Metric | Result | Notes |
+| :--- | ---: | :--- |
+| **GSM8K-1319 Accuracy (`T=0`, chat, `spec_decode`)** | **`97.65%` (`1,288 / 1,319`)** | `mean_accept_len = 5.927`, `9.45 ms/round`, 1 graph capture |
+| **GSM8K-1319 Real Effective Decode Throughput** | **`599.83` agg / `627.78` mean tok/s** | `+28.7%` vs previous `master`, `6.43x` vs bring-up |
+| **`workloads/serve.toml` (2-round ABBA vs P1 baseline)** | **`491.156` (`+16.84%`, 9/9 green)** | `decode_b4_ctx32k = 546.1 tok/s` (`84.9%` GPU SOL) |
+| **`workloads/guard.toml` (2-round ABBA vs P1 baseline)** | **`326.014` (`+10.58%`, 5/5 green)** | `guard_decode_ctx1m = 168.5 tok/s` (`+29.24%` @ 1M ctx) |
+| **`prefill_4k` / `prefill_tail_64k`** | **`11,895` / `10,096 tok/s`** | `prefill_tail_64k +26.30%` via 4-way union QSA + L2 indexer |
+| **Live `serve` `T=0.6` (`top_p=0.9, k=20`, `B=1` spec)** | **`209.32 tok/s`** | Lossless GPU `T>0` rejection + `d_active_k = 0.08` (0 host fallback) |
+| **Peak Host RSS (`VmHWM`) — Raw vs `.kew` `FileMmapReadOnly`** | **`41.8 GiB` -> `17.7 GiB` (`-57.6%`)** | Post-derive `.kew` (`kern-edge pack --all --run-derive`) |
+
+See [results/bench-optimized.json](results/bench-optimized.json), [results/eval-optimized.json](results/eval-optimized.json), and [results/roofline-optimized.txt](results/roofline-optimized.txt) for detailed breakdowns.
 
 ## Repository Layout
 

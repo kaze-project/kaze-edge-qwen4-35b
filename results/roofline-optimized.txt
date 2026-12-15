@@ -1,21 +1,26 @@
 System Profile: NVIDIA GeForce RTX 4090 (sm_89, Gen4x16) · CPU=avx512_vnni (6 local cores, 4 NUMA)
   Ceilings (GB/s): VRAM [R=905.88 / RW50=878.59 / W=957.68 GB/s] · DRAM_eff=27.3 · PCIe_solo=25.3 · PCIe_ov=25.3 · CPU_ov=22.7 · NVMe_rd=4.5 · frac_q16*=34543
 
-== Level 1: Four-Engine System Roofline (Per Scenario) ==
----------------------------------------------------------------------------------------------------------------
-scenario                wall  T_gpu T_pcie  T_cpu T_dram T_nvme  floor   %SOL  recov bubble        dom  verdict
----------------------------------------------------------------------------------------------------------------
-prefill_1k             83.32  40.71  19.98  18.67  37.19   0.00  40.71  48.9%  42.60   0.06        GPU  GPU-BOUND:HIGH-HEADROOM
-prefill_4k            344.31 145.01  79.91  74.67 148.73   0.00 148.73  43.2% 195.58   0.19 DRAM_JOINT  DRAM-CONTENTION
-spec_ctx4k             11.61   7.84   0.16   0.15   0.30   0.00   7.84  67.5%   3.77   0.05        GPU  GPU-BOUND:HIGH-HEADROOM
-spec_ctx32k            11.11   7.85   0.16   0.15   0.30   0.00   7.85  70.7%   3.25   0.05        GPU  GPU-BOUND:MARGINAL
-spec_ctx128k           11.21   7.89   0.16   0.15   0.30   0.00   7.89  70.3%   3.33   0.05        GPU  GPU-BOUND:MARGINAL
-spec_ctx1m             13.08   8.22   0.16   0.15   0.30   0.00   8.22  62.9%   4.86   0.05        GPU  GPU-BOUND:HIGH-HEADROOM
+== Level 1: Four-Engine System Roofline (perf/serve-v2 @ 2ab9cf3, workloads/serve.toml) ==
+-------------------------------------------------------------------------------------------------------------------
+scenario                  wall  T_gpu T_pcie  T_cpu T_dram T_nvme  floor   %SOL  recov bubble        dom  verdict
+-------------------------------------------------------------------------------------------------------------------
+decode_b1_ctx32k          5.55   3.87   0.03   0.02   0.05   0.00   3.87  69.7%   1.68   0.01        GPU  GPU-BOUND:HIGH-HEADROOM
+decode_b2_ctx32k          6.10   4.67   0.04   0.04   0.09   0.00   4.67  76.5%   1.43   0.01        GPU  GPU-BOUND:MARGINAL
+decode_b4_ctx32k          7.33   6.22   0.09   0.08   0.16   0.00   6.22  84.9%   1.10   0.01        GPU  GPU-BOUND:MARGINAL
+prefill_4k              344.87 145.01  79.91  74.67 148.73   0.00 148.73  43.1% 196.14   1.02 DRAM_JOINT  DRAM-CONTENTION
+prefill_tail_64k        405.86 148.77  79.91  74.67 148.73   0.00 148.77  36.7% 257.09   0.69        GPU  GPU-BOUND:HIGH-HEADROOM
+spec_ctx128k              9.70   7.89   0.16   0.15   0.30   0.00   7.89  81.3%   1.81   0.01        GPU  GPU-BOUND:MARGINAL
+spec_ctx1m               10.38   8.22   0.16   0.15   0.30   0.00   8.22  79.2%   2.16   0.01        GPU  GPU-BOUND:MARGINAL
+spec_ctx32k              10.63   7.85   0.16   0.15   0.30   0.00   7.85  73.8%   2.78   0.01        GPU  GPU-BOUND:MARGINAL
+spec_ctx4k               10.41   7.84   0.16   0.15   0.30   0.00   7.84  75.3%   2.57   0.01        GPU  GPU-BOUND:MARGINAL
 
-Actionable Handoffs:
-  - prefill_4k (DRAM-CONTENTION, recov=195.58 ms, SOL=43.2%): kern-edge-optimize Tier A: cut total host DRAM bytes (quantization, ExpertCache hit rate, speculative decode, numa_tp) & tune offload split (target frac_q16*=34543, observed=32633)
-  - prefill_1k (GPU-BOUND:HIGH-HEADROOM, recov=42.60 ms, SOL=48.9%): Level-2 op roofline + static_audit.py --ptxas-log --cubin -> ncu_summary.py -> ncu-report-skill + KernelWiki (Tier B GPU kernels)
-  - spec_ctx32k (GPU-BOUND:MARGINAL, recov=3.25 ms, SOL=70.7%): Low-priority GPU tuning: pursue kernel fusion, algorithmic reduction, or overlap via ncu-report-skill + KernelWiki
-  - spec_ctx1m (GPU-BOUND:HIGH-HEADROOM, recov=4.86 ms, SOL=62.9%): Level-2 op roofline + static_audit.py --ptxas-log --cubin -> ncu_summary.py -> ncu-report-skill + KernelWiki (Tier B GPU kernels)
-  - spec_ctx128k (GPU-BOUND:MARGINAL, recov=3.33 ms, SOL=70.3%): Low-priority GPU tuning: pursue kernel fusion, algorithmic reduction, or overlap via ncu-report-skill + KernelWiki
-  - spec_ctx4k (GPU-BOUND:HIGH-HEADROOM, recov=3.77 ms, SOL=67.5%): Level-2 op roofline + static_audit.py --ptxas-log --cubin -> ncu_summary.py -> ncu-report-skill + KernelWiki (Tier B GPU kernels)
+== Level 1: Four-Engine System Roofline (perf/serve-v2 @ 2ab9cf3, workloads/guard.toml) ==
+-------------------------------------------------------------------------------------------------------------------
+scenario                  wall  T_gpu T_pcie  T_cpu T_dram T_nvme  floor   %SOL  recov bubble        dom  verdict
+-------------------------------------------------------------------------------------------------------------------
+guard_decode_b4_ctx4k     8.10   6.18   0.09   0.08   0.16   0.00   6.18  76.3%   1.92   0.01        GPU  GPU-BOUND:MARGINAL
+guard_decode_ctx128k      5.52   3.90   0.03   0.02   0.05   0.00   3.90  70.8%   1.61   0.01        GPU  GPU-BOUND:MARGINAL
+guard_decode_ctx1k        6.12   3.85   0.03   0.02   0.05   0.00   3.85  62.9%   2.27   0.01        GPU  GPU-BOUND:HIGH-HEADROOM
+guard_decode_ctx1m        5.94   4.24   0.03   0.02   0.05   0.00   4.24  71.4%   1.70   0.01        GPU  GPU-BOUND:MARGINAL
+guard_prefill_256        38.63  27.57   5.00   4.67   9.31   0.00  27.57  71.4%  11.06   0.21        GPU  GPU-BOUND:MARGINAL
