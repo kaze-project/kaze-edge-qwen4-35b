@@ -771,7 +771,7 @@ struct QsaIdxScoreArgs {
     const int32_t* seq_len;      // optional [seqs]
     const uint32_t* page_table;  // optional [seqs, pt_stride]
     uint32_t pt_stride;
-    uint32_t pad2;
+    uint32_t scores_ws_rows; // 0 => 8 (legacy [8, max_comp_groups]), else [scores_ws_rows, max_comp_groups]
 };
 static_assert(sizeof(QsaIdxScoreArgs) == 136u, "QsaIdxScoreArgs size mismatch");
 
@@ -1359,7 +1359,8 @@ __device__ __forceinline__ void compute_idx_scores_layout(const QsaIdxScoreArgs&
     if (row_stride > a.max_comp_groups) {
         row_stride = a.max_comp_groups;
     }
-    uint64_t cap_floats = 8ULL * static_cast<uint64_t>(a.max_comp_groups);
+    uint64_t ws_rows = (a.scores_ws_rows != 0u) ? static_cast<uint64_t>(a.scores_ws_rows) : 8ULL;
+    uint64_t cap_floats = ws_rows * static_cast<uint64_t>(a.max_comp_groups);
     fits_ws = (static_cast<uint64_t>(a.tokens) * static_cast<uint64_t>(row_stride) <= cap_floats);
 }
 
@@ -1962,7 +1963,8 @@ __global__ void __launch_bounds__(256, 1) qsa_indexer_score_topk_chunked(QsaIdxS
         return;
     }
 
-    uint64_t cap_floats = 8ULL * static_cast<uint64_t>(a.max_comp_groups);
+    uint64_t ws_rows = (a.scores_ws_rows != 0u) ? static_cast<uint64_t>(a.scores_ws_rows) : 8ULL;
+    uint64_t cap_floats = ws_rows * static_cast<uint64_t>(a.max_comp_groups);
     uint32_t num_slots = static_cast<uint32_t>(cap_floats / static_cast<uint64_t>(row_stride));
     if (num_slots == 0u) {
         num_slots = 1u;
@@ -2737,11 +2739,13 @@ __global__ void __launch_bounds__(128, 3) qsa_indexer_score_split_fp8(QsaIdxScor
     }
 }
 
-// Long-context prefill fallback for FP8 E4M3FN compressed keys (bit-exact with `qsa_indexer_score_split_fp8`).
-// Grid: `(64, 1, 1)` (`when tokens >= 9`), Block: `(256, 1, 1)`.
+// Long-context prefill fallback for FP8 E4M3FN compressed keys (when `tokens * row_stride > scores_ws`, i.e. > 64K
+// prefill): 2 queries/CTA fill 100% of `m16n8k16` N=8 Tensor Core (2x fewer FP8 K reads) with 1-pass exact radix!
+// Bit-exact with `qsa_indexer_score_split_fp8` + `qsa_indexer_radix_topk`.
+// Grid: `(128, 1, 1)` (`when tokens >= 9`), Block: `(256, 1, 1)`.
 __global__ void __launch_bounds__(256, 2) qsa_indexer_score_topk_chunked_fp8(QsaIdxScoreArgs a) {
-    alignas(16) __shared__ uint16_t s_q[8][136]; // 2,176 B (rows 0..3 = 4 FP16 Q heads, rows 4..7 = 0)
-    __shared__ uint32_t s_hist[2048];            // 8,192 B
+    alignas(16) __shared__ uint16_t s_q[8][136]; // 2,176 B (rows 0..3 = query 0, rows 4..7 = query 1)
+    __shared__ uint32_t s_hist[2][2048];         // 16,384 B
     __shared__ alignas(16) union {
         struct {
             uint8_t k_tile[8][16][144]; // 18,432 B
@@ -2752,7 +2756,7 @@ __global__ void __launch_bounds__(256, 2) qsa_indexer_score_topk_chunked_fp8(Qsa
             uint32_t cand_idx[kQsaRadixCandCap]; // 8,192 B
             int32_t dst[kQsaGroupBudget];        // 2,048 B
         } radix;
-    } s_u;
+    } s_u; // 37,504 B total SMEM (<= 48 KiB -> 2 CTAs/SM!)
     __shared__ uint32_t s_warp_buf[8];
     __shared__ uint32_t s_found_b;
     __shared__ uint32_t s_found_c;
@@ -2767,15 +2771,18 @@ __global__ void __launch_bounds__(256, 2) qsa_indexer_score_topk_chunked_fp8(Qsa
         return;
     }
 
-    uint64_t cap_floats = 8ULL * static_cast<uint64_t>(a.max_comp_groups);
-    uint32_t num_slots = static_cast<uint32_t>(cap_floats / static_cast<uint64_t>(row_stride));
-    if (num_slots == 0u) {
-        num_slots = 1u;
+    uint64_t ws_rows = (a.scores_ws_rows != 0u) ? static_cast<uint64_t>(a.scores_ws_rows) : 8ULL;
+    uint64_t cap_floats = ws_rows * static_cast<uint64_t>(a.max_comp_groups);
+    uint32_t total_row_slots = static_cast<uint32_t>(cap_floats / static_cast<uint64_t>(row_stride));
+    if (total_row_slots == 0u) {
+        total_row_slots = 1u;
     }
-    if (num_slots > gridDim.x) {
-        num_slots = gridDim.x;
+    bool pair_mode = (total_row_slots >= 2u);
+    uint32_t num_ctas = pair_mode ? (total_row_slots >> 1u) : 1u;
+    if (num_ctas > gridDim.x) {
+        num_ctas = gridDim.x;
     }
-    if (blockIdx.x >= num_slots) {
+    if (blockIdx.x >= num_ctas) {
         return;
     }
 
@@ -2787,7 +2794,8 @@ __global__ void __launch_bounds__(256, 2) qsa_indexer_score_topk_chunked_fp8(Qsa
                                                 : static_cast<uint32_t>(a.position[a.tokens - 1u] + 1);
     bool pt_pop = qsa_page_table_is_populated(a.page_table, a.pt_stride, 1u, 0u, seq_len_0);
     uint32_t max_p = a.max_comp_groups * kQsaCompressRatio - 1u;
-    float* sc_row = a.scores_ws + static_cast<uint64_t>(blockIdx.x) * row_stride;
+    float* sc_row0 = a.scores_ws + static_cast<uint64_t>(pair_mode ? (blockIdx.x * 2u) : 0u) * row_stride;
+    float* sc_row1 = pair_mode ? (sc_row0 + row_stride) : sc_row0;
 
     uint64_t fp8_page_bytes = static_cast<uint64_t>(a.num_qsa_layers) * kIdxFp8LayerPageBytes;
     uint64_t live_idx_pages = (a.idx_cap != nullptr) ? (a.idx_cap[0] / fp8_page_bytes) : 0xFFFFFFFFFFFFFFFFULL;
@@ -2808,29 +2816,52 @@ __global__ void __launch_bounds__(256, 2) qsa_indexer_score_topk_chunked_fp8(Qsa
     float w2 = 1.0f + __bfloat162float(a.q_norm_w[64u + lane]);
     float w3 = 1.0f + __bfloat162float(a.q_norm_w[96u + lane]);
 
-    for (uint32_t t = blockIdx.x; t < a.tokens; t += num_slots) {
-        int32_t p = a.position[t];
-        uint32_t complete_groups = (p >= 0) ? (static_cast<uint32_t>(p + 1) >> 2u) : 0u;
-        if (complete_groups > a.max_comp_groups) {
-            complete_groups = a.max_comp_groups;
+    uint32_t step_t = pair_mode ? (num_ctas * 2u) : num_ctas;
+    uint32_t start_t = pair_mode ? (blockIdx.x * 2u) : blockIdx.x;
+    uint32_t idx_s = (a.idx_stride != 0u) ? a.idx_stride : 640u;
+
+    for (uint32_t t0 = start_t; t0 < a.tokens; t0 += step_t) {
+        uint32_t t1 = t0 + 1u;
+        bool has_t1 = pair_mode && (t1 < a.tokens);
+
+        int32_t p0_i = a.position[t0];
+        uint32_t cg0 = (p0_i >= 0) ? (static_cast<uint32_t>(p0_i + 1) >> 2u) : 0u;
+        if (cg0 > a.max_comp_groups) {
+            cg0 = a.max_comp_groups;
         }
-        if (sl <= 0 || complete_groups <= kQsaGroupBudget) {
-            if (tid == 0u) {
-                a.topk_counts[t] = 0;
-            }
+        bool active0 = (sl > 0 && cg0 > kQsaGroupBudget);
+        if (!active0 && tid == 0u) {
+            a.topk_counts[t0] = 0;
+        }
+
+        int32_t p1_i = has_t1 ? a.position[t1] : -1;
+        uint32_t cg1 = (has_t1 && p1_i >= 0) ? (static_cast<uint32_t>(p1_i + 1) >> 2u) : 0u;
+        if (cg1 > a.max_comp_groups) {
+            cg1 = a.max_comp_groups;
+        }
+        bool active1 = (has_t1 && sl > 0 && cg1 > kQsaGroupBudget);
+        if (has_t1 && !active1 && tid == 0u) {
+            a.topk_counts[t1] = 0;
+        }
+        if (!active0 && !active1) {
             __syncthreads();
             continue;
         }
 
 #pragma unroll
         for (uint32_t i = tid; i < 2048u; i += 256u) {
-            s_hist[i] = 0u;
+            s_hist[0][i] = 0u;
+            s_hist[1][i] = 0u;
         }
 
-        if (warp_id < kQsaIdxHeads) {
-            uint32_t h = warp_id;
-            uint32_t idx_s = (a.idx_stride != 0u) ? a.idx_stride : 640u;
-            const __nv_bfloat16* qp = a.idx_qk + static_cast<uint64_t>(t) * idx_s + h * kQsaIdxDim;
+        // Warps 0..3 prepare query `t0` -> s_q[0..3]; warps 4..7 prepare query `t1` -> s_q[4..7].
+        bool is_q1 = (warp_id >= 4u);
+        bool q_act = is_q1 ? active1 : active0;
+        if (q_act) {
+            uint32_t tq = is_q1 ? t1 : t0;
+            uint32_t h = warp_id & 3u;
+            int32_t pq = is_q1 ? p1_i : p0_i;
+            const __nv_bfloat16* qp = a.idx_qk + static_cast<uint64_t>(tq) * idx_s + h * kQsaIdxDim;
             float q0 = __bfloat162float(qp[0u + lane]);
             float q1 = __bfloat162float(qp[32u + lane]);
             float q2 = __bfloat162float(qp[64u + lane]);
@@ -2848,7 +2879,7 @@ __global__ void __launch_bounds__(256, 2) qsa_indexer_score_topk_chunked_fp8(Qsa
             float qn2 = __bfloat162float(__float2bfloat16(q2 * inv_rms * w2));
             float qn3 = __bfloat162float(__float2bfloat16(q3 * inv_rms * w3));
 
-            uint32_t rp = static_cast<uint32_t>(p);
+            uint32_t rp = static_cast<uint32_t>(pq);
             if (rp > max_p) {
                 rp = max_p;
             }
@@ -2857,10 +2888,10 @@ __global__ void __launch_bounds__(256, 2) qsa_indexer_score_topk_chunked_fp8(Qsa
             float out0 = qn0 * c - qn1 * s;
             float out1 = qn1 * c + qn0 * s;
 
-            s_q[h][0u + lane] = __half_as_ushort(__float2half_rn(out0));
-            s_q[h][32u + lane] = __half_as_ushort(__float2half_rn(out1));
-            s_q[h][64u + lane] = __half_as_ushort(__float2half_rn(qn2));
-            s_q[h][96u + lane] = __half_as_ushort(__float2half_rn(qn3));
+            s_q[warp_id][0u + lane] = __half_as_ushort(__float2half_rn(out0));
+            s_q[warp_id][32u + lane] = __half_as_ushort(__float2half_rn(out1));
+            s_q[warp_id][64u + lane] = __half_as_ushort(__float2half_rn(qn2));
+            s_q[warp_id][96u + lane] = __half_as_ushort(__float2half_rn(qn3));
         } else {
             s_q[warp_id][0u + lane] = 0u;
             s_q[warp_id][32u + lane] = 0u;
@@ -2869,7 +2900,11 @@ __global__ void __launch_bounds__(256, 2) qsa_indexer_score_topk_chunked_fp8(Qsa
         }
         __syncthreads();
 
-        uint32_t n_tiles = (complete_groups + 15u) >> 4u;
+        uint32_t max_cg = (active0 ? cg0 : 0u);
+        if (active1 && cg1 > max_cg) {
+            max_cg = cg1;
+        }
+        uint32_t n_tiles = (max_cg + 15u) >> 4u;
         for (uint32_t ti = warp_id; ti < n_tiles; ti += 8u) {
             uint32_t g_tile = ti << 4u;
             uint4 z4 = {0u, 0u, 0u, 0u};
@@ -2877,7 +2912,7 @@ __global__ void __launch_bounds__(256, 2) qsa_indexer_score_topk_chunked_fp8(Qsa
             for (uint32_t rb = 0u; rb < 16u; rb += 4u) {
                 uint32_t r = rb + cp_r0;
                 uint32_t g = g_tile + r;
-                if (g < complete_groups) {
+                if (g < max_cg) {
                     uint64_t page = qsa_resolve_phys_page(pt_pop, a.page_table, a.pt_stride, 1u, 0u, sl,
                                                           static_cast<uint64_t>(g) >> 2u);
                     uint64_t sub_g = static_cast<uint64_t>(g) & 3u;
@@ -2896,7 +2931,7 @@ __global__ void __launch_bounds__(256, 2) qsa_indexer_score_topk_chunked_fp8(Qsa
             }
             if (lane < 16u) {
                 uint32_t g = g_tile + lane;
-                if (g < complete_groups) {
+                if (g < max_cg) {
                     uint64_t page = qsa_resolve_phys_page(pt_pop, a.page_table, a.pt_stride, 1u, 0u, sl,
                                                           static_cast<uint64_t>(g) >> 2u);
                     uint64_t sub_g = static_cast<uint64_t>(g) & 3u;
@@ -2940,24 +2975,45 @@ __global__ void __launch_bounds__(256, 2) qsa_indexer_score_topk_chunked_fp8(Qsa
 
             uint32_t g0 = g_tile + group_id;
             uint32_t g1 = g0 + 8u;
-            bool ok0 = (tid_in_grp == 0u && g0 < complete_groups);
-            bool ok1 = (tid_in_grp == 0u && g1 < complete_groups);
-            if (ok0) {
-                sc_row[g0] = sc0;
+            bool ok0_a = (active0 && tid_in_grp == 0u && g0 < cg0);
+            bool ok1_a = (active0 && tid_in_grp == 0u && g1 < cg0);
+            if (ok0_a) {
+                sc_row0[g0] = sc0;
             }
-            if (ok1) {
-                sc_row[g1] = sc1;
+            if (ok1_a) {
+                sc_row0[g1] = sc1;
             }
-            warp_agg_hist_add(s_hist, float_to_sortable_u32(sc0) >> 21u, ok0, lane);
-            warp_agg_hist_add(s_hist, float_to_sortable_u32(sc1) >> 21u, ok1, lane);
+            warp_agg_hist_add(s_hist[0], float_to_sortable_u32(sc0) >> 21u, ok0_a, lane);
+            warp_agg_hist_add(s_hist[0], float_to_sortable_u32(sc1) >> 21u, ok1_a, lane);
+
+            if (active1) {
+                bool ok0_b = (tid_in_grp == 2u && g0 < cg1);
+                bool ok1_b = (tid_in_grp == 2u && g1 < cg1);
+                if (ok0_b) {
+                    sc_row1[g0] = sc0;
+                }
+                if (ok1_b) {
+                    sc_row1[g1] = sc1;
+                }
+                warp_agg_hist_add(s_hist[1], float_to_sortable_u32(sc0) >> 21u, ok0_b, lane);
+                warp_agg_hist_add(s_hist[1], float_to_sortable_u32(sc1) >> 21u, ok1_b, lane);
+            }
             __syncwarp();
         }
         __syncthreads();
 
-        radix_topk_256_epilogue(sc_row, complete_groups, s_hist, s_u.radix.cand_key, s_u.radix.cand_idx, s_u.radix.dst,
-                                s_warp_buf, &s_found_b, &s_found_c, &s_rem_k, &s_write_cnt, &s_cand_cnt, a.topk_groups,
-                                a.topk_counts, t, tid);
-        __syncthreads();
+        if (active0) {
+            radix_topk_256_epilogue(sc_row0, cg0, s_hist[0], s_u.radix.cand_key, s_u.radix.cand_idx, s_u.radix.dst,
+                                    s_warp_buf, &s_found_b, &s_found_c, &s_rem_k, &s_write_cnt, &s_cand_cnt,
+                                    a.topk_groups, a.topk_counts, t0, tid);
+            __syncthreads();
+        }
+        if (active1) {
+            radix_topk_256_epilogue(sc_row1, cg1, s_hist[1], s_u.radix.cand_key, s_u.radix.cand_idx, s_u.radix.dst,
+                                    s_warp_buf, &s_found_b, &s_found_c, &s_rem_k, &s_write_cnt, &s_cand_cnt,
+                                    a.topk_groups, a.topk_counts, t1, tid);
+            __syncthreads();
+        }
     }
 }
 
@@ -4810,30 +4866,26 @@ template <int KV_MODE> __device__ __forceinline__ void qsa_sparse_gqa_prefill_mm
     constexpr bool kIsQuantKv = (KV_MODE != kKvModeBf16);
     constexpr uint64_t kQuantLayerPageBytes =
         (KV_MODE == kKvModeK8V4) ? kK8V4LayerPageBytes : (2ULL * kFp8HalfPageBytes);
-    constexpr uint32_t kUnionCap = kIsQuantKv ? 1024u : 2048u; // Exact bitmask union (4K quant, 8K BF16).
-    constexpr uint32_t kBmWords = kUnionCap >> 5u;
     // 16,384 B: 4 tokens x 2 D-halves x 8 Q heads x 128 BF16 (XOR-swizzled, 0 bank conflicts).
     alignas(16) __shared__ __nv_bfloat16 s_q[4][2][8][128];
-    // 8,192 B: double-buffered [16 KV tokens, 128 dims] XOR-swizzled; overlaps dead `bm` setup -> <=29 KiB (3
-    // CTAs/SM!).
+    // 8,192 B: double-buffered [16 KV tokens, 128 dims] XOR-swizzled -> 26.8 KiB total (3 CTAs/SM!).
     alignas(16) __shared__ union {
         __nv_bfloat16 kv[2][16][128];
-        uint32_t bm[4][kBmWords];
     } s_kv_u;
     // 1,536 B: per-warp BF16 P^T [8 Q heads, 16 KV tokens], stride 24 (0 bank conflicts).
     alignas(16) __shared__ __nv_bfloat16 s_p[4][8][24];
-    // 2,048 B (quant) or 4,096 B (BF16): packed `(mask4 << 12) | grp_id`.
-    __shared__ uint16_t s_ugrp_pk[kUnionCap];
-    __shared__ uint32_t s_word_off[kBmWords];
+    // 676 B: streaming 4-way sorted merge union (handles unlimited context up to 1B tokens, 0 overflow!).
+    __shared__ int32_t s_gbuf[4][32];
+    __shared__ uint32_t s_batch_pk[32];
+    __shared__ uint32_t s_cur[4];
+    __shared__ uint32_t s_len[4];
+    __shared__ uint32_t s_batch_cnt;
     __shared__ uint32_t s_qpos[4];
     __shared__ int32_t s_tkc[4];
     __shared__ uint32_t s_ngrp[4];
     __shared__ uint32_t s_fullg[4];
     __shared__ uint32_t s_tail_s[4];
     __shared__ uint32_t s_tail_c[4];
-    __shared__ uint32_t s_ov_off[5];
-    __shared__ uint32_t s_total_u;
-    __shared__ uint32_t s_overflow;
 
     uint32_t t_base = blockIdx.x * 4u;
     uint32_t kh = blockIdx.y;
@@ -4882,10 +4934,6 @@ template <int KV_MODE> __device__ __forceinline__ void qsa_sparse_gqa_prefill_mm
             s_tail_s[tid] = 0u;
             s_tail_c[tid] = 0u;
         }
-    }
-    if (tid == 0u) {
-        s_overflow = 0u;
-        s_total_u = 0u;
     }
 
     // Load all 4 tokens x 8 Q heads [256 BF16] into XOR-swizzled `s_q[w][0..1][0..7][0..127]`.
@@ -5153,17 +5201,14 @@ template <int KV_MODE> __device__ __forceinline__ void qsa_sparse_gqa_prefill_mm
             ldmatrix_x2_b16(pb0_lo, pb1_lo, &s_p[warp][ldsm_b_row][ldsm_b_col]);
         };
 
-        // Pre-resolve stream mode (`0` = dense, `1` = 4-token bitmask union, `2` = arbitrary >8K fallback)
-        // so ALL paths execute ONE single unified 4-stage `cp.async.ca` + MMA loop (`STACK:0, LOCAL:0`).
-        uint32_t stream_mode = 0u;
+        // Streaming 4-way sorted merge union (`all_dense` = dense fast path; else unlimited-context sorted merge
+        // union): keeps ALL 4 warps active on shared KV tiles up to 1M+ context with ZERO bitmap overflow and ZERO idle
+        // warps!
         uint32_t max_fg = 0u;
         uint32_t my_fg = s_fullg[warp];
-        uint32_t total_u = 0u;
         uint32_t main_tiles = 0u;
-
         bool all_dense = (s_tkc[0] <= 0 && s_tkc[1] <= 0 && s_tkc[2] <= 0 && s_tkc[3] <= 0);
         if (all_dense) {
-            stream_mode = 0u;
             max_fg = s_fullg[0];
             if (s_fullg[1] > max_fg) {
                 max_fg = s_fullg[1];
@@ -5176,230 +5221,232 @@ template <int KV_MODE> __device__ __forceinline__ void qsa_sparse_gqa_prefill_mm
             }
             main_tiles = (max_fg + 3u) >> 2u;
         } else {
-            if constexpr (kBmWords == 32u) {
-                s_kv_u.bm[tid >> 5u][tid & 31u] = 0u;
-            } else {
-                s_kv_u.bm[tid >> 6u][tid & 63u] = 0u;
-                s_kv_u.bm[(tid + 128u) >> 6u][(tid + 128u) & 63u] = 0u;
+            if (tid < 4u) {
+                s_cur[tid] = 0u;
+                s_len[tid] = (t_base + tid < a.tokens) ? ((s_tkc[tid] > 0) ? s_ngrp[tid] : s_fullg[tid]) : 0u;
             }
             __syncthreads();
-
-            if (my_valid) {
-                if (s_tkc[warp] <= 0) {
-                    uint32_t fg = s_fullg[warp];
-                    if (fg > kUnionCap) {
-                        if (lane == 0u) {
-                            s_overflow = 1u;
-                        }
-                    } else {
-                        for (uint32_t g = lane; g < fg; g += 32u) {
-                            if ((g * kQsaCompressRatio + 3u) < a.max_context) {
-                                atomicOr(&s_kv_u.bm[warp][g >> 5u], 1u << (g & 31u));
-                            }
-                        }
-                    }
-                } else {
-                    uint32_t ng = s_ngrp[warp];
-                    const int32_t* grp_ptr = a.topk_groups + static_cast<uint64_t>(my_t) * kQsaGroupBudget;
-                    for (uint32_t i = lane; i < ng; i += 32u) {
-                        int32_t g = grp_ptr[i];
-                        if (g >= 0 && (static_cast<uint32_t>(g) * kQsaCompressRatio + 3u) < a.max_context) {
-                            if (static_cast<uint32_t>(g) < kUnionCap) {
-                                atomicOr(&s_kv_u.bm[warp][static_cast<uint32_t>(g) >> 5u], 1u << (g & 31));
-                            } else {
-                                s_overflow = 1u;
-                            }
-                        }
-                    }
-                }
-            }
-            __syncthreads();
-
-            if (s_overflow == 0u) {
-                stream_mode = 1u;
-                uint32_t u_word = 0u;
-                uint32_t m0 = 0u;
-                uint32_t m1 = 0u;
-                uint32_t m2 = 0u;
-                uint32_t m3 = 0u;
-                uint32_t my_cnt = 0u;
-                uint32_t w_incl = 0u;
-                if (tid < kBmWords) {
-                    m0 = s_kv_u.bm[0][tid];
-                    m1 = s_kv_u.bm[1][tid];
-                    m2 = s_kv_u.bm[2][tid];
-                    m3 = s_kv_u.bm[3][tid];
-                    u_word = m0 | m1 | m2 | m3;
-                    my_cnt = static_cast<uint32_t>(__popc(u_word));
-                    w_incl = warp_scan_inclusive_u32(my_cnt, lane);
-                    if constexpr (kBmWords > 32u) {
-                        s_word_off[tid] = w_incl;
-                    }
-                }
-                if constexpr (kBmWords > 32u) {
-                    __syncthreads();
-                }
-                if (tid < kBmWords) {
-                    uint32_t base_off = (kBmWords > 32u)
-                                            ? (((tid >= 32u) ? s_word_off[31] : 0u) + s_word_off[tid] - my_cnt)
-                                            : (w_incl - my_cnt);
-                    if (tid == (kBmWords - 1u)) {
-                        s_total_u = base_off + my_cnt;
-                    }
-                    uint32_t out_i = base_off;
-                    while (u_word != 0u) {
-                        uint32_t b = static_cast<uint32_t>(__ffs(u_word) - 1);
-                        u_word &= (u_word - 1u);
-                        uint32_t grp_id = (tid << 5u) + b;
-                        uint32_t mask4 = (((m0 >> b) & 1u) << 0u) | (((m1 >> b) & 1u) << 1u) |
-                                         (((m2 >> b) & 1u) << 2u) | (((m3 >> b) & 1u) << 3u);
-                        s_ugrp_pk[out_i] = static_cast<uint16_t>((mask4 << 12u) | grp_id);
-                        ++out_i;
-                    }
-                }
-                __syncthreads();
-                total_u = s_total_u;
-                main_tiles = (total_u + 3u) >> 2u;
-            } else {
-                stream_mode = 2u;
-                if (tid == 0u) {
-                    uint32_t acc_t = 0u;
-#pragma unroll
-                    for (uint32_t tw = 0u; tw < 4u; ++tw) {
-                        s_ov_off[tw] = acc_t;
-                        if (t_base + tw < a.tokens) {
-                            uint32_t tg = (s_tkc[tw] > 0) ? s_ngrp[tw] : s_fullg[tw];
-                            acc_t += (tg + 3u) >> 2u;
-                        }
-                    }
-                    s_ov_off[4] = acc_t;
-                }
-                __syncthreads();
-                main_tiles = s_ov_off[4];
-            }
         }
 
         uint32_t any_tail = s_tail_c[0] | s_tail_c[1] | s_tail_c[2] | s_tail_c[3];
-        uint32_t total_tiles = main_tiles + ((any_tail != 0u) ? 1u : 0u);
+        uint32_t dense_ti = 0u;
+        uint32_t b_ti = 0u;
+        uint32_t b_tiles = 0u;
+        uint32_t b_cnt = 0u;
+        bool tail_done = (any_tail == 0u);
 
-        // Compute only this warp's group pointer `my_gp` (for loading rows `4*warp..4*warp+3`) + 16-bit `mmask`.
-        auto get_tile_desc = [&](uint32_t ti, const __nv_bfloat16*& my_gp, uint32_t& my_lmask4, uint32_t& mmask) {
-            my_gp = nullptr;
-            my_lmask4 = 0u;
-            mmask = 0u;
-            if (ti == main_tiles) {
-                uint32_t tc = s_tail_c[warp];
-                if (tc > 0u) {
-                    uint32_t ts = s_tail_s[warp];
-                    uint64_t page = qsa_resolve_phys_page(pt_pop, a.page_table, a.pt_stride, 1u, 0u, sl,
-                                                          static_cast<uint64_t>(ts) >> 4u);
-                    uint64_t off = static_cast<uint64_t>(ts) & 15u;
-                    bool is_vram = (page < live_vram_pages);
-                    if constexpr (!kIsQuantKv) {
-                        my_gp = (is_vram ? (kv_vram_base + page * page_stride)
-                                         : (kv_host_base + (page - live_vram_pages) * page_stride)) +
-                                off * kTokStride;
-                    } else {
-                        const uint8_t* pbase = is_vram ? (kv_vram_fp8 + page * fp8_page_bytes)
-                                                       : (kv_host_fp8 + (page - live_vram_pages) * fp8_page_bytes);
-                        my_gp = reinterpret_cast<const __nv_bfloat16*>(pbase);
+        auto refill_union_batch = [&]() {
+            uint32_t base_c = s_cur[warp];
+            uint32_t lim_c = s_len[warp];
+            uint32_t idx = base_c + lane;
+            int32_t gval = -1;
+            if (idx < lim_c) {
+                if (s_tkc[warp] > 0) {
+                    const int32_t* g_ptr = a.topk_groups + static_cast<uint64_t>(my_t) * kQsaGroupBudget;
+                    int32_t raw_g = g_ptr[idx];
+                    if (raw_g >= 0 && (static_cast<uint32_t>(raw_g) * kQsaCompressRatio + 3u) < a.max_context) {
+                        gval = raw_g;
                     }
-#pragma unroll
-                    for (uint32_t j = 0u; j < 3u; ++j) {
-                        if (j < tc && (ts + j) < a.max_context) {
-                            my_lmask4 |= (1u << j);
+                } else {
+                    if ((idx * kQsaCompressRatio + 3u) < a.max_context) {
+                        gval = static_cast<int32_t>(idx);
+                    }
+                }
+            }
+            s_gbuf[warp][lane] = gval;
+            __syncthreads();
+
+            if (tid == 0u) {
+                uint32_t o0 = 0u, o1 = 0u, o2 = 0u, o3 = 0u;
+                uint32_t rem0 = (s_len[0] > s_cur[0]) ? (s_len[0] - s_cur[0]) : 0u;
+                uint32_t rem1 = (s_len[1] > s_cur[1]) ? (s_len[1] - s_cur[1]) : 0u;
+                uint32_t rem2 = (s_len[2] > s_cur[2]) ? (s_len[2] - s_cur[2]) : 0u;
+                uint32_t rem3 = (s_len[3] > s_cur[3]) ? (s_len[3] - s_cur[3]) : 0u;
+                if (rem0 > 32u) {
+                    rem0 = 32u;
+                }
+                if (rem1 > 32u) {
+                    rem1 = 32u;
+                }
+                if (rem2 > 32u) {
+                    rem2 = 32u;
+                }
+                if (rem3 > 32u) {
+                    rem3 = 32u;
+                }
+                auto next_valid = [&](uint32_t w, uint32_t& o, uint32_t rem) -> uint32_t {
+                    while (o < rem) {
+                        int32_t v = s_gbuf[w][o];
+                        if (v >= 0) {
+                            return static_cast<uint32_t>(v);
                         }
+                        ++o;
                     }
-                    mmask = my_lmask4 << (warp << 2u);
-                    if constexpr (!kIsQuantKv) {
-                        if (is_vram) {
-                            my_lmask4 |= 0x10u;
-                        }
-                    } else {
-                        my_lmask4 |= (static_cast<uint32_t>(off) << 4u);
+                    return 0xFFFFFFFFu;
+                };
+                uint32_t v0 = next_valid(0u, o0, rem0);
+                uint32_t v1 = next_valid(1u, o1, rem1);
+                uint32_t v2 = next_valid(2u, o2, rem2);
+                uint32_t v3 = next_valid(3u, o3, rem3);
+                uint32_t cnt = 0u;
+                while (cnt < 32u) {
+                    uint32_t g = v0;
+                    if (v1 < g) {
+                        g = v1;
+                    }
+                    if (v2 < g) {
+                        g = v2;
+                    }
+                    if (v3 < g) {
+                        g = v3;
+                    }
+                    if (g == 0xFFFFFFFFu) {
+                        break;
+                    }
+                    uint32_t m4 = 0u;
+                    if (v0 == g) {
+                        m4 |= 1u;
+                        ++o0;
+                        v0 = next_valid(0u, o0, rem0);
+                    }
+                    if (v1 == g) {
+                        m4 |= 2u;
+                        ++o1;
+                        v1 = next_valid(1u, o1, rem1);
+                    }
+                    if (v2 == g) {
+                        m4 |= 4u;
+                        ++o2;
+                        v2 = next_valid(2u, o2, rem2);
+                    }
+                    if (v3 == g) {
+                        m4 |= 8u;
+                        ++o3;
+                        v3 = next_valid(3u, o3, rem3);
+                    }
+                    s_batch_pk[cnt++] = (m4 << 28u) | (g & 0x0FFFFFFFu);
+                    if ((o0 == 32u && (s_cur[0] + 32u) < s_len[0]) || (o1 == 32u && (s_cur[1] + 32u) < s_len[1]) ||
+                        (o2 == 32u && (s_cur[2] + 32u) < s_len[2]) || (o3 == 32u && (s_cur[3] + 32u) < s_len[3])) {
+                        break;
                     }
                 }
-            } else if (stream_mode == 0u) {
-                uint32_t g_base = ti << 2u;
-                uint32_t my_g = g_base + warp;
-                if (my_g < max_fg && (my_g * kQsaCompressRatio + 3u) < a.max_context) {
-                    bool is_vram = true;
-                    my_gp = group_k_ptr(my_g, is_vram);
-                    my_lmask4 = kIsQuantKv ? (0x0Fu | ((my_g & 3u) << 6u)) : (is_vram ? 0x1Fu : 0x0Fu);
+                s_cur[0] += o0;
+                s_cur[1] += o1;
+                s_cur[2] += o2;
+                s_cur[3] += o3;
+                s_batch_cnt = cnt;
+            }
+            __syncthreads();
+        };
+
+        auto emit_tail_desc = [&](const __nv_bfloat16*& my_gp, uint32_t& my_lmask4, uint32_t& mmask) {
+            uint32_t tc = s_tail_c[warp];
+            if (tc > 0u) {
+                uint32_t ts = s_tail_s[warp];
+                uint64_t page = qsa_resolve_phys_page(pt_pop, a.page_table, a.pt_stride, 1u, 0u, sl,
+                                                      static_cast<uint64_t>(ts) >> 4u);
+                uint64_t off = static_cast<uint64_t>(ts) & 15u;
+                bool is_vram = (page < live_vram_pages);
+                if constexpr (!kIsQuantKv) {
+                    my_gp = (is_vram ? (kv_vram_base + page * page_stride)
+                                     : (kv_host_base + (page - live_vram_pages) * page_stride)) +
+                            off * kTokStride;
+                } else {
+                    const uint8_t* pbase = is_vram ? (kv_vram_fp8 + page * fp8_page_bytes)
+                                                   : (kv_host_fp8 + (page - live_vram_pages) * fp8_page_bytes);
+                    my_gp = reinterpret_cast<const __nv_bfloat16*>(pbase);
                 }
 #pragma unroll
-                for (uint32_t sub = 0u; sub < 4u; ++sub) {
-                    uint32_t g = g_base + sub;
-                    if (g < my_fg && (g * kQsaCompressRatio + 3u) < a.max_context) {
-                        mmask |= (0xFu << (sub * 4u));
+                for (uint32_t j = 0u; j < 3u; ++j) {
+                    if (j < tc && (ts + j) < a.max_context) {
+                        my_lmask4 |= (1u << j);
                     }
                 }
-            } else if (stream_mode == 1u) {
-                uint32_t idx_base = ti << 2u;
-                uint32_t my_idx = idx_base + warp;
-                if (my_idx < total_u) {
-                    uint32_t my_g = static_cast<uint32_t>(s_ugrp_pk[my_idx]) & 0x0FFFu;
-                    bool is_vram = true;
-                    my_gp = group_k_ptr(my_g, is_vram);
-                    my_lmask4 = kIsQuantKv ? (0x0Fu | ((my_g & 3u) << 6u)) : (is_vram ? 0x1Fu : 0x0Fu);
-                }
-#pragma unroll
-                for (uint32_t sub = 0u; sub < 4u; ++sub) {
-                    uint32_t idx = idx_base + sub;
-                    if (idx < total_u && ((((static_cast<uint32_t>(s_ugrp_pk[idx]) >> 12u) >> warp) & 1u) != 0u)) {
-                        mmask |= (0xFu << (sub * 4u));
+                mmask = my_lmask4 << (warp << 2u);
+                if constexpr (!kIsQuantKv) {
+                    if (is_vram) {
+                        my_lmask4 |= 0x10u;
                     }
-                }
-            } else {
-                uint32_t tw = 0u;
-                if (ti >= s_ov_off[3]) {
-                    tw = 3u;
-                } else if (ti >= s_ov_off[2]) {
-                    tw = 2u;
-                } else if (ti >= s_ov_off[1]) {
-                    tw = 1u;
-                }
-                uint32_t loc_ti = ti - s_ov_off[tw];
-                bool is_sp = (s_tkc[tw] > 0);
-                uint32_t tot_g = is_sp ? s_ngrp[tw] : s_fullg[tw];
-                const int32_t* g_ptr = a.topk_groups + static_cast<uint64_t>(t_base + tw) * kQsaGroupBudget;
-                uint32_t g_base = loc_ti << 2u;
-                uint32_t my_idx = g_base + warp;
-                if (my_idx < tot_g) {
-                    int32_t g = is_sp ? g_ptr[my_idx] : static_cast<int32_t>(my_idx);
-                    if (g >= 0 && (static_cast<uint32_t>(g) * kQsaCompressRatio + 3u) < a.max_context) {
-                        bool is_vram = true;
-                        my_gp = group_k_ptr(static_cast<uint32_t>(g), is_vram);
-                        my_lmask4 =
-                            kIsQuantKv ? (0x0Fu | ((static_cast<uint32_t>(g) & 3u) << 6u)) : (is_vram ? 0x1Fu : 0x0Fu);
-                    }
-                }
-                if (warp == tw) {
-#pragma unroll
-                    for (uint32_t sub = 0u; sub < 4u; ++sub) {
-                        uint32_t idx = g_base + sub;
-                        if (idx < tot_g) {
-                            int32_t g = is_sp ? g_ptr[idx] : static_cast<int32_t>(idx);
-                            if (g >= 0 && (static_cast<uint32_t>(g) * kQsaCompressRatio + 3u) < a.max_context) {
-                                mmask |= (0xFu << (sub * 4u));
-                            }
-                        }
-                    }
+                } else {
+                    my_lmask4 |= (static_cast<uint32_t>(off) << 4u);
                 }
             }
         };
 
-        if (total_tiles > 0u) {
+        // Advance CTA-uniform tile stream and resolve this warp's group pointer + 16-bit `mmask`.
+        auto next_tile_desc = [&](const __nv_bfloat16*& my_gp, uint32_t& my_lmask4, uint32_t& mmask) -> bool {
+            my_gp = nullptr;
+            my_lmask4 = 0u;
+            mmask = 0u;
+            if (all_dense) {
+                if (dense_ti < main_tiles) {
+                    uint32_t g_base = (dense_ti++) << 2u;
+                    uint32_t my_g = g_base + warp;
+                    if (my_g < max_fg && (my_g * kQsaCompressRatio + 3u) < a.max_context) {
+                        bool is_vram = true;
+                        my_gp = group_k_ptr(my_g, is_vram);
+                        my_lmask4 = kIsQuantKv ? (0x0Fu | ((my_g & 3u) << 6u)) : (is_vram ? 0x1Fu : 0x0Fu);
+                    }
+#pragma unroll
+                    for (uint32_t sub = 0u; sub < 4u; ++sub) {
+                        uint32_t g = g_base + sub;
+                        if (g < my_fg && (g * kQsaCompressRatio + 3u) < a.max_context) {
+                            mmask |= (0xFu << (sub * 4u));
+                        }
+                    }
+                    return true;
+                }
+                if (!tail_done) {
+                    tail_done = true;
+                    emit_tail_desc(my_gp, my_lmask4, mmask);
+                    return true;
+                }
+                return false;
+            }
+
+            if (b_ti == b_tiles) {
+                refill_union_batch();
+                b_cnt = s_batch_cnt;
+                b_tiles = (b_cnt + 3u) >> 2u;
+                b_ti = 0u;
+                if (b_cnt == 0u) {
+                    if (!tail_done) {
+                        tail_done = true;
+                        emit_tail_desc(my_gp, my_lmask4, mmask);
+                        return true;
+                    }
+                    return false;
+                }
+            }
+            uint32_t idx_base = (b_ti++) << 2u;
+            uint32_t my_idx = idx_base + warp;
+            if (my_idx < b_cnt) {
+                uint32_t my_g = s_batch_pk[my_idx] & 0x0FFFFFFFu;
+                bool is_vram = true;
+                my_gp = group_k_ptr(my_g, is_vram);
+                my_lmask4 = kIsQuantKv ? (0x0Fu | ((my_g & 3u) << 6u)) : (is_vram ? 0x1Fu : 0x0Fu);
+            }
+#pragma unroll
+            for (uint32_t sub = 0u; sub < 4u; ++sub) {
+                uint32_t idx = idx_base + sub;
+                if (idx < b_cnt && ((((s_batch_pk[idx] >> 28u) >> warp) & 1u) != 0u)) {
+                    mmask |= (0xFu << (sub * 4u));
+                }
+            }
+            return true;
+        };
+
+        const __nv_bfloat16* cur_gp = nullptr;
+        uint32_t cur_lmask4 = 0u;
+        uint32_t cur_my_mask = 0u;
+        bool has_cur = next_tile_desc(cur_gp, cur_lmask4, cur_my_mask);
+        if (has_cur) {
             if constexpr (kIsQuantKv) {
-                const __nv_bfloat16* cur_gp = nullptr;
-                uint32_t cur_lmask4 = 0u;
-                uint32_t cur_my_mask = 0u;
-                get_tile_desc(0u, cur_gp, cur_lmask4, cur_my_mask);
                 issue_shared_half(cur_gp, cur_lmask4, 0ULL, 0u);
                 issue_shared_half(cur_gp, cur_lmask4, 128ULL, 1u);
 
 #pragma unroll 1
-                for (uint32_t ti = 0u; ti < total_tiles; ++ti) {
+                while (has_cur) {
                     __syncthreads(); // 1: K0 + K1 ready
 
                     float s0 = 0.0f;
@@ -5464,24 +5511,19 @@ template <int KV_MODE> __device__ __forceinline__ void qsa_sparse_gqa_prefill_mm
                         }
                     }
 
-                    if (ti + 1u < total_tiles) {
-                        __syncthreads(); // 4: V0 + V1 consumed
-                        get_tile_desc(ti + 1u, cur_gp, cur_lmask4, cur_my_mask);
+                    __syncthreads(); // 4: V0 + V1 consumed
+                    has_cur = next_tile_desc(cur_gp, cur_lmask4, cur_my_mask);
+                    if (has_cur) {
                         issue_shared_half(cur_gp, cur_lmask4, 0ULL, 0u);
                         issue_shared_half(cur_gp, cur_lmask4, 128ULL, 1u);
                     }
                 }
             } else {
-                const __nv_bfloat16* cur_gp = nullptr;
-                uint32_t cur_lmask4 = 0u;
-                uint32_t cur_my_mask = 0u;
-                get_tile_desc(0u, cur_gp, cur_lmask4, cur_my_mask);
-
                 issue_shared_half(cur_gp, cur_lmask4, 0ULL, 0u);
                 issue_shared_half(cur_gp, cur_lmask4, 128ULL, 1u);
 
 #pragma unroll 1
-                for (uint32_t ti = 0u; ti < total_tiles; ++ti) {
+                while (has_cur) {
                     cp_async_wait_1();
                     __syncthreads();
 
@@ -5546,9 +5588,8 @@ template <int KV_MODE> __device__ __forceinline__ void qsa_sparse_gqa_prefill_mm
                     const __nv_bfloat16* nxt_gp = nullptr;
                     uint32_t nxt_lmask4 = 0u;
                     uint32_t nxt_my_mask = 0u;
-                    bool has_nxt = (ti + 1u < total_tiles);
+                    bool has_nxt = next_tile_desc(nxt_gp, nxt_lmask4, nxt_my_mask);
                     if (has_nxt) {
-                        get_tile_desc(ti + 1u, nxt_gp, nxt_lmask4, nxt_my_mask);
                         issue_shared_half(nxt_gp, nxt_lmask4, 0ULL, 0u);
                         cp_async_wait_1();
                     } else {
@@ -5578,6 +5619,7 @@ template <int KV_MODE> __device__ __forceinline__ void qsa_sparse_gqa_prefill_mm
                         cur_lmask4 = nxt_lmask4;
                         cur_my_mask = nxt_my_mask;
                     }
+                    has_cur = has_nxt;
                 }
             }
         }

@@ -2888,7 +2888,7 @@ def generate_qwen4_manifest(
         ("qsa_qkv_idx", "bf16", ["MAX_TOKENS", "QSA_QKV_IDX"]),
         ("qsa_q", "bf16", ["MAX_TOKENS", "QSA_O_IN"]),
         ("qsa_gate", "bf16", ["MAX_TOKENS", "QSA_O_IN"]),
-        ("qsa_scores", "f32", [8, "MAX_COMP_GROUPS"]),
+        ("qsa_scores", "f32", [64, "MAX_COMP_GROUPS"]),
         ("qsa_topk_groups", "i32", ["MAX_TOKENS", 512]),
         ("qsa_topk_counts", "i32", ["MAX_TOKENS"]),
         ("qsa_attn_out", "bf16", ["MAX_TOKENS", "QSA_O_IN"]),
@@ -4988,7 +4988,7 @@ def generate_qwen4_manifest(
                 {"at": 112, "param": 13},
                 {"at": 120, "param": 14},
                 {"at": 128, "constant": "MAX_PAGES"},
-                {"at": 132, "u32": 0},
+                {"at": 132, "u32": 64},
             ],
         }
     }
@@ -5065,7 +5065,7 @@ def generate_qwen4_manifest(
                         "module": "qwen4_qsa",
                         "entry": qsa_idx_chunked_entry,
                         "params": ["bytes<136>"],
-                        "grid": [64, 1, 1],
+                        "grid": [128, 1, 1] if use_fp8_idx else [64, 1, 1],
                         "block": [256, 1, 1],
                         "when": {"var": "tokens", "min": 9},
                         "args": [qsa_idx_pack],

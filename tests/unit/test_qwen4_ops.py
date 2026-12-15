@@ -1219,7 +1219,7 @@ def test_gpu_qsa_ops(cu: CudaDriver, rng: np.random.Generator) -> None:
         launch_pack(cu, "qwen4_qsa", "qsa_indexer_score_split_fp8", grid_s1, (128, 1, 1), pack_f)
         launch_pack(cu, "qwen4_qsa", "qsa_indexer_radix_topk", (tok_i, 1, 1), (512, 1, 1), pack_f)
         if tok_i >= 9:
-            launch_pack(cu, "qwen4_qsa", "qsa_indexer_score_topk_chunked_fp8", (64, 1, 1), (256, 1, 1), pack_f)
+            launch_pack(cu, "qwen4_qsa", "qsa_indexer_score_topk_chunked_fp8", (128, 1, 1), (256, 1, 1), pack_f)
         cu.synchronize()
         got_c = np.frombuffer(cu.copy_dtoh(d_tkc12, tok_i * 4), dtype=np.int32)
         if base_p <= 2050:
@@ -1569,6 +1569,50 @@ def test_gpu_qsa_ops(cu: CudaDriver, rng: np.random.Generator) -> None:
         )
         cu.synchronize()
         assert cu.copy_dtoh(d_aout_fp8, t_len * 16 * 256 * 2) == q_pf_vram, f"KV{kv_tag} dual-tier spill not bit-exact!"
+
+    # Part F2: High-context (>4K) streaming 4-way sorted-merge union parity for `qsa_sparse_gqa_prefill_mma_q8`
+    # Uses group IDs in [0..2047] (> old kUnionCap=1024!) with overlapping 512-group selections + tail tokens.
+    hi_pages = 520  # 8,320 tokens = 2,080 compressed groups
+    hi_max_ctx = hi_pages * 16
+    hi_t = 8
+    kv_q8_hi = rng.integers(0, 256, size=(hi_pages * fp8_page_bytes,), dtype=np.uint8)
+    # Give valid small FP16 scales in the scale region of every page so dequant stays finite & well-conditioned
+    kv_q8_hi_pages = kv_q8_hi.reshape(hi_pages, fp8_page_bytes)
+    sc_h_bytes = np.full((hi_pages, 16 * 2 * 8), 0.01, dtype=np.float16).view(np.uint8).reshape(hi_pages, 512)
+    kv_q8_hi_pages[:, 8192:8704] = sc_h_bytes
+    kv_q8_hi_pages[:, 8704 + 8192 : 8704 + 8704] = sc_h_bytes
+    d_kv_hi = cu.alloc(kv_q8_hi.nbytes)
+    d_kv_hi_cap = cu.alloc(8)
+    cu.copy_htod(d_kv_hi, kv_q8_hi.tobytes())
+    cu.copy_htod(d_kv_hi_cap, struct.pack("<Q", kv_q8_hi.nbytes))
+    q_hi = f32_to_bf16_u16(rng.normal(0.0, 0.4, size=(hi_t, 16, 256)).astype(np.float32))
+    g_hi = f32_to_bf16_u16(rng.normal(0.0, 0.4, size=(hi_t, 16, 256)).astype(np.float32))
+    d_q_hi = cu.alloc(q_hi.nbytes); cu.copy_htod(d_q_hi, q_hi.tobytes())
+    d_g_hi = cu.alloc(g_hi.nbytes); cu.copy_htod(d_g_hi, g_hi.tobytes())
+    d_o_hi_ref = cu.alloc(q_hi.nbytes); d_o_hi_pf = cu.alloc(q_hi.nbytes)
+    pos_hi = np.arange(8192, 8192 + hi_t, dtype=np.int32)
+    cnt_hi = np.full(hi_t, 512, dtype=np.int32)
+    shared_core = rng.choice(2040, 420, replace=False)
+    grp_hi = np.array([
+        np.sort(np.concatenate([shared_core, rng.choice(np.setdiff1d(np.arange(2040), shared_core), 92, replace=False)]))
+        for _ in range(hi_t)
+    ], dtype=np.int32)
+    d_pos_hi = cu.alloc(pos_hi.nbytes); cu.copy_htod(d_pos_hi, pos_hi.tobytes())
+    d_cnt_hi = cu.alloc(cnt_hi.nbytes); cu.copy_htod(d_cnt_hi, cnt_hi.tobytes())
+    d_grp_hi = cu.alloc(grp_hi.nbytes); cu.copy_htod(d_grp_hi, grp_hi.tobytes())
+    launch_pack(
+        cu, "qwen4_qsa", "qsa_sparse_gqa_attn_mma_q8", (hi_t, 2, 1), (128, 1, 1),
+        struct.pack("<QQQQQQQQQQQQIIII", d_q_hi, d_g_hi, d_kv_hi, d_kv_hi, d_kv_hi_cap, d_pos_hi, d_slot, d_grp_hi, d_cnt_hi, d_o_hi_ref, d_pacc, d_pml, 0, 1, hi_t, hi_max_ctx),
+    )
+    launch_pack(
+        cu, "qwen4_qsa", "qsa_sparse_gqa_prefill_mma_q8", ((hi_t + 3) // 4, 2, 1), (128, 1, 1),
+        struct.pack("<QQQQQQQQQQQQIIII", d_q_hi, d_g_hi, d_kv_hi, d_kv_hi, d_kv_hi_cap, d_pos_hi, d_slot, d_grp_hi, d_cnt_hi, d_o_hi_pf, d_pacc, d_pml, 0, 1, hi_t, hi_max_ctx),
+    )
+    cu.synchronize()
+    o_hi_ref = bf16_u16_to_f32(np.frombuffer(cu.copy_dtoh(d_o_hi_ref, q_hi.nbytes), dtype=np.uint16))
+    o_hi_pf = bf16_u16_to_f32(np.frombuffer(cu.copy_dtoh(d_o_hi_pf, q_hi.nbytes), dtype=np.uint16))
+    cos_hi = float(np.dot(o_hi_ref, o_hi_pf) / (np.linalg.norm(o_hi_ref) * np.linalg.norm(o_hi_pf) + 1e-12))
+    assert cos_hi > 0.9999 and float(np.max(np.abs(o_hi_ref - o_hi_pf))) < 2e-2, f"High-ctx streaming union QSA prefill mismatch cos={cos_hi}"
 
     print(f"L0 GPU qwen4_qsa (1M on-the-fly RoPE + dual-tier KV/idx spill + chunked MMA idx + GQA MMA + FP8/Q8/K8V4 KV): PASS (max_err={err_dense:.2e}, cos_pf={cos_pf:.6f}, cos_fp8={cos_fp8_pf:.6f})")
 
