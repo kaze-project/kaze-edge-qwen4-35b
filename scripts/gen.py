@@ -2328,6 +2328,10 @@ def generate_qwen4_manifest(
         "ram_pool",
         {"tier": "host_pinned", "numa": numa_policy, "pin_strategy": "pin_after_fill", "respect_ram_budget": False},
     )
+    mb.add_arena(
+        "cpu_ram",
+        {"tier": "host_pinned", "numa": numa_policy, "pin_strategy": "none", "respect_ram_budget": False},
+    )
     mb.add_arena("mailbox", {"tier": "host_mapped"})
     if has_ple:
         mb.add_arena("ssd_ro", {"tier": "nvme_direct", "io_engine": "auto", "align_bytes": 4096})
@@ -2714,14 +2718,14 @@ def generate_qwen4_manifest(
         ):
             mb.add_buffer(bname, {"arena": "vram", "dtype": dtype, "shape": shape, "kind": "workspace", "align": 64})
 
-    # ---- Host Pinned CPU MoE Scratch Buffers ----
+    # ---- Unpinned CPU-only MoE Scratch Buffers (`pin_strategy: "none"`, zero RSS when 100% VRAM-resident) ----
     mb.add_buffer(
         "cpu.inter",
-        {"arena": "ram_pool", "dtype": "f32", "shape": ["MAX_ASSIGN", "MOE_INTER"], "kind": "workspace", "align": 64},
+        {"arena": "cpu_ram", "dtype": "f32", "shape": ["MAX_ASSIGN", "MOE_INTER"], "kind": "workspace", "align": 64},
     )
     mb.add_buffer(
         "cpu.slot_out",
-        {"arena": "ram_pool", "dtype": "f32", "shape": ["MAX_ASSIGN", "HIDDEN"], "kind": "workspace", "align": 64},
+        {"arena": "cpu_ram", "dtype": "f32", "shape": ["MAX_ASSIGN", "HIDDEN"], "kind": "workspace", "align": 64},
     )
 
     # ---- Host-Mapped Mailbox Doorbells & Bridges (64B isolated, reset_before_exec: 0) ----
@@ -2984,7 +2988,7 @@ def generate_qwen4_manifest(
     add_w("ram.moe_weights", "ram_pool", "u8", ["NUM_LAYERS", "NUM_EXPERTS", "EXPERT_W_BYTES"], expert_w_bind, align=64)
     add_w("ram.moe_scales", "ram_pool", "fp8e4m3", ["NUM_LAYERS", "NUM_EXPERTS", "EXPERT_S_BYTES"], expert_s_bind, align=64)
     add_w("w.moe_scale2", "vram", "f32", ["NUM_LAYERS", "NUM_EXPERTS", 3], scale2_bind, align=64)
-    add_w("ram.moe_scale2", "ram_pool", "f32", ["NUM_LAYERS", "NUM_EXPERTS", 3], scale2_bind, align=64)
+    add_w("ram.moe_scale2", "cpu_ram", "f32", ["NUM_LAYERS", "NUM_EXPERTS", 3], scale2_bind, align=64)
 
     if has_dflash:
         gdn_a_log_bind = [f"model.language_model.layers.{l}.linear_attn.A_log" for l in range(num_layers) if l % 4 != 3]
@@ -5170,11 +5174,11 @@ def generate_qwen4_manifest(
             "params": [
                 "in buffer<u8>@ram_pool",
                 "in buffer<fp8e4m3>@ram_pool",
-                "in buffer<f32>@ram_pool",
+                "in buffer<f32>@cpu_ram",
                 "in buffer<u8>@mailbox",
                 "in buffer<bf16>@mailbox",
-                "inout buffer<f32>@ram_pool",
-                "inout buffer<f32>@ram_pool",
+                "inout buffer<f32>@cpu_ram",
+                "inout buffer<f32>@cpu_ram",
                 "out buffer<f32>@mailbox",
                 "u64",
             ],
