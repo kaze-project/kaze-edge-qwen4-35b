@@ -3,7 +3,7 @@
 
 Validates every custom kernel against exact pure-NumPy FP32/FP64 reference math:
   - Track CPU (`--cpu-only`, zero GPU lock):
-      `kern_cpu_qwen4_moe_nvfp4` via live 96-byte `KernCpuCtx` (AVX-512F single-copy NVFP4,
+      `kern_cpu_qwen4_moe_nvfp4` via live 112-byte `KernCpuCtx` (AVX-512F single-copy NVFP4,
       multi-worker `parallel_steal`/`parallel_for`, 64B `thread_scratch`, 20x bit-exact determinism,
       and negative ABI checks).
   - Track GPU (`--sanitize` + `compute-sanitizer --tool synccheck`):
@@ -39,12 +39,14 @@ MAX_TOKENS = 1024
 MAX_ASSIGN = MAX_TOKENS * TOP_K
 CPU_PLAN_BYTES = 110656
 GPU_PLAN_BYTES = 112704
-EXPERT_BYTES = 1769472
+EXPERT_W_BYTES = 1572864
+EXPERT_S_BYTES = 196608
+EXPERT_BYTES = EXPERT_W_BYTES + EXPERT_S_BYTES
 OFF_GATE_W = 0
-OFF_GATE_S = 524288
-OFF_UP_W = 589824
-OFF_UP_S = 1114112
-OFF_DOWN_W = 1179648
+OFF_UP_W = 524288
+OFF_DOWN_W = 1048576
+OFF_GATE_S = 1572864
+OFF_UP_S = 1638400
 OFF_DOWN_S = 1703936
 EOS_TOKEN = 248044
 
@@ -107,8 +109,8 @@ def dequant_nvfp4(w_u8: np.ndarray, s_u8: np.ndarray, s2: float) -> np.ndarray:
     return unpacked * np.repeat(sc, 16, axis=1) * np.float32(s2)
 
 
-def make_synthetic_expert_blob(rng: np.random.Generator) -> tuple[bytes, np.ndarray, dict[str, np.ndarray]]:
-    """Build one synthetic 1,769,472-byte NVFP4 expert blob + 3 float32 scale2 scalars + FP32 reference matrices."""
+def make_synthetic_expert_blob(rng: np.random.Generator) -> tuple[bytes, bytes, np.ndarray, dict[str, np.ndarray]]:
+    """Build synthetic split NVFP4 expert U8 weights (1,572,864 B) + FP8 scales (196,608 B) + scale2 + FP32 refs."""
     # Valid FP8 E4M3FN positive scales avoiding NaN (0x7F/0xFF)
     valid_fp8_u8 = np.arange(0x18, 0x58, dtype=np.uint8)
     gw = rng.integers(0, 256, size=(MOE_INTER, HIDDEN // 2), dtype=np.uint8)
@@ -118,14 +120,15 @@ def make_synthetic_expert_blob(rng: np.random.Generator) -> tuple[bytes, np.ndar
     dw = rng.integers(0, 256, size=(HIDDEN, MOE_INTER // 2), dtype=np.uint8)
     ds = rng.choice(valid_fp8_u8, size=(HIDDEN, MOE_INTER // 16))
     s2 = rng.uniform(0.0005, 0.002, size=(3,)).astype(np.float32)
-    blob = gw.tobytes() + gs.tobytes() + uw.tobytes() + us.tobytes() + dw.tobytes() + ds.tobytes()
-    assert len(blob) == EXPERT_BYTES
+    w_blob = gw.tobytes() + uw.tobytes() + dw.tobytes()
+    s_blob = gs.tobytes() + us.tobytes() + ds.tobytes()
+    assert len(w_blob) == EXPERT_W_BYTES and len(s_blob) == EXPERT_S_BYTES
     refs = {
         "gate": dequant_nvfp4(gw, gs, float(s2[0])),
         "up": dequant_nvfp4(uw, us, float(s2[1])),
         "down": dequant_nvfp4(dw, ds, float(s2[2])),
     }
-    return blob, s2, refs
+    return w_blob, s_blob, s2, refs
 
 
 def build_cpu_plan_bytes(
@@ -157,7 +160,7 @@ def build_cpu_plan_bytes(
 
 
 # ---------------------------------------------------------------------------
-# Track CPU: Pure-CPU 96-byte KernCpuCtx L0 test (zero GPU lock)
+# Track CPU: Pure-CPU 112-byte KernCpuCtx L0 test (zero GPU lock)
 # ---------------------------------------------------------------------------
 
 
@@ -169,12 +172,14 @@ def test_qwen4_cpu_moe(kernels_dir: Path | None = None) -> None:
     rng = np.random.default_rng(42)
     # Allocate compact 1-layer expert table of 256 experts (only populate active experts to keep test fast)
     active_experts = [3, 17, 64, 199]
-    experts_buf = bytearray(NUM_EXPERTS * EXPERT_BYTES)
+    experts_w_buf = bytearray(NUM_EXPERTS * EXPERT_W_BYTES)
+    experts_s_buf = bytearray(NUM_EXPERTS * EXPERT_S_BYTES)
     scale2_arr = np.zeros((NUM_EXPERTS, 3), dtype=np.float32)
     refs: dict[int, dict[str, np.ndarray]] = {}
     for eid in active_experts:
-        blob, s2, ref = make_synthetic_expert_blob(rng)
-        experts_buf[eid * EXPERT_BYTES : (eid + 1) * EXPERT_BYTES] = blob
+        w_blob, s_blob, s2, ref = make_synthetic_expert_blob(rng)
+        experts_w_buf[eid * EXPERT_W_BYTES : (eid + 1) * EXPERT_W_BYTES] = w_blob
+        experts_s_buf[eid * EXPERT_S_BYTES : (eid + 1) * EXPERT_S_BYTES] = s_blob
         scale2_arr[eid] = s2
         refs[eid] = ref
 
@@ -206,7 +211,8 @@ def test_qwen4_cpu_moe(kernels_dir: Path | None = None) -> None:
             h = round_bf16((silu(g) * u).astype(np.float32)).astype(np.float64)
             ref_y[t] += ((h @ w_d.T) * rw).astype(np.float32)
 
-    c_experts = (ctypes.c_ubyte * len(experts_buf)).from_buffer(experts_buf)
+    c_experts_w = (ctypes.c_ubyte * len(experts_w_buf)).from_buffer(experts_w_buf)
+    c_experts_s = (ctypes.c_ubyte * len(experts_s_buf)).from_buffer(experts_s_buf)
     c_scale2 = np.ascontiguousarray(scale2_arr)
     c_plan = (ctypes.c_ubyte * len(plan_bytes)).from_buffer_copy(plan_bytes)
     c_x = np.ascontiguousarray(x_u16)
@@ -216,8 +222,9 @@ def test_qwen4_cpu_moe(kernels_dir: Path | None = None) -> None:
 
     watch_val = (1 << 32) | tokens
     args_pack = struct.pack(
-        "<QQQQQQQQ",
-        ctypes.addressof(c_experts),
+        "<QQQQQQQQQ",
+        ctypes.addressof(c_experts_w),
+        ctypes.addressof(c_experts_s),
         c_scale2.ctypes.data,
         ctypes.addressof(c_plan),
         c_x.ctypes.data,
@@ -226,7 +233,7 @@ def test_qwen4_cpu_moe(kernels_dir: Path | None = None) -> None:
         c_y.ctypes.data,
         watch_val,
     )
-    assert len(args_pack) == 64
+    assert len(args_pack) == 72
 
     with CpuAbiRunner(so_path, num_workers=4, scratch_bytes=65536) as runner:
         ctx = runner.make_ctx(watch_value=watch_val, step_id=1)
@@ -248,8 +255,9 @@ def test_qwen4_cpu_moe(kernels_dir: Path | None = None) -> None:
         c_empty = (ctypes.c_ubyte * len(empty_plan)).from_buffer_copy(empty_plan)
         c_y.fill(123.0)
         empty_pack = struct.pack(
-            "<QQQQQQQQ",
-            ctypes.addressof(c_experts),
+            "<QQQQQQQQQ",
+            ctypes.addressof(c_experts_w),
+            ctypes.addressof(c_experts_s),
             c_scale2.ctypes.data,
             ctypes.addressof(c_empty),
             c_x.ctypes.data,
@@ -263,11 +271,11 @@ def test_qwen4_cpu_moe(kernels_dir: Path | None = None) -> None:
 
         # Negative fail-closed ABI checks
         assert runner.call_op("kern_cpu_qwen4_moe_nvfp4", args_pack, runner.make_ctx(watch_val, abi_version=99)) != 0
-        assert runner.call_op("kern_cpu_qwen4_moe_nvfp4", args_pack, runner.make_ctx(watch_val, struct_size=64)) != 0
+        assert runner.call_op("kern_cpu_qwen4_moe_nvfp4", args_pack, runner.make_ctx(watch_val, struct_size=96)) != 0
         assert runner.call_op("kern_cpu_qwen4_moe_nvfp4", args_pack, ctx, args_size=32) != 0
         assert runner.call_op("kern_cpu_qwen4_moe_nvfp4", args_pack, runner.make_ctx(watch_val ^ 1)) != 0
 
-    print(f"L0 CPU NVFP4 MoE (96B KernCpuCtx, 20x deterministic, ABI checks): PASS (max_err={max_err:.2e})")
+    print(f"L0 CPU NVFP4 MoE (112B KernCpuCtx, 20x deterministic, ABI checks): PASS (max_err={max_err:.2e})")
 
 
 # ---------------------------------------------------------------------------
@@ -1513,12 +1521,14 @@ def test_gpu_moe_and_cpu_parity(cu: CudaDriver, kernels_dir: Path, rng: np.rando
 
     # Build synthetic 1-layer expert pool with 16 active experts
     uniq_eids = sorted(set(got_ids.ravel().tolist()))
-    host_experts = bytearray(NUM_EXPERTS * EXPERT_BYTES)
+    host_exp_w = bytearray(NUM_EXPERTS * EXPERT_W_BYTES)
+    host_exp_s = bytearray(NUM_EXPERTS * EXPERT_S_BYTES)
     scale2 = np.zeros((NUM_EXPERTS, 3), dtype=np.float32)
     refs = {}
     for eid in uniq_eids:
-        blob, s2, ref = make_synthetic_expert_blob(rng)
-        host_experts[eid * EXPERT_BYTES : (eid + 1) * EXPERT_BYTES] = blob
+        w_blob, s_blob, s2, ref = make_synthetic_expert_blob(rng)
+        host_exp_w[eid * EXPERT_W_BYTES : (eid + 1) * EXPERT_W_BYTES] = w_blob
+        host_exp_s[eid * EXPERT_S_BYTES : (eid + 1) * EXPERT_S_BYTES] = s_blob
         scale2[eid] = s2
         refs[eid] = ref
 
@@ -1527,8 +1537,10 @@ def test_gpu_moe_and_cpu_parity(cu: CudaDriver, kernels_dir: Path, rng: np.rando
     shared_gw = round_bf16(rng.normal(0.0, 0.1, size=(HIDDEN,)).astype(np.float32))
 
     max_slots = 32
-    d_host_exp = cu.alloc(len(host_experts), zero=False)
-    cu.copy_htod(d_host_exp, host_experts)
+    d_host_w = cu.alloc(len(host_exp_w), zero=False)
+    cu.copy_htod(d_host_w, host_exp_w)
+    d_host_s = cu.alloc(len(host_exp_s), zero=False)
+    cu.copy_htod(d_host_s, host_exp_s)
     d_cache = cu.alloc(max_slots * EXPERT_BYTES)
     d_s2 = cu.alloc(scale2.nbytes)
     cu.copy_htod(d_s2, scale2.tobytes())
@@ -1573,7 +1585,7 @@ def test_gpu_moe_and_cpu_parity(cu: CudaDriver, kernels_dir: Path, rng: np.rando
     )
     cu.launch(
         "qwen4_moe", "moe_uva_gather_experts", (64, 1, 1), (256, 1, 1),
-        [ctypes.c_uint64(d_host_exp), ctypes.c_uint64(d_cache), ctypes.c_uint64(d_gplan), ctypes.c_uint32(0)],
+        [ctypes.c_uint64(d_host_w), ctypes.c_uint64(d_host_s), ctypes.c_uint64(d_cache), ctypes.c_uint64(d_gplan), ctypes.c_uint32(0)],
     )
     launch_pack(
         cu, "qwen4_moe", "moe_gpu_nvfp4_gate_up", (128, 1, 1), (256, 1, 1),
@@ -1648,7 +1660,8 @@ def test_gpu_moe_and_cpu_parity(cu: CudaDriver, kernels_dir: Path, rng: np.rando
     watch_v = struct.unpack("<Q", cu.copy_dtoh(d_cready, 8))[0]
     assert watch_v == ((1 << 32) | tokens)
 
-    c_exp = (ctypes.c_ubyte * len(host_experts)).from_buffer(host_experts)
+    c_exp_w = (ctypes.c_ubyte * len(host_exp_w)).from_buffer(host_exp_w)
+    c_exp_s = (ctypes.c_ubyte * len(host_exp_s)).from_buffer(host_exp_s)
     c_s2 = np.ascontiguousarray(scale2)
     c_pl = (ctypes.c_ubyte * len(cplan_bytes)).from_buffer_copy(cplan_bytes)
     c_x = np.ascontiguousarray(f32_to_bf16_u16(x_in))
@@ -1658,7 +1671,7 @@ def test_gpu_moe_and_cpu_parity(cu: CudaDriver, kernels_dir: Path, rng: np.rando
     with CpuAbiRunner(kernels_dir / "qwen4_moe_cpu.so", num_workers=4) as runner:
         rc = runner.call_op(
             "kern_cpu_qwen4_moe_nvfp4",
-            struct.pack("<QQQQQQQQ", ctypes.addressof(c_exp), c_s2.ctypes.data, ctypes.addressof(c_pl), c_x.ctypes.data, c_int.ctypes.data, c_sout.ctypes.data, c_y.ctypes.data, watch_v),
+            struct.pack("<QQQQQQQQQ", ctypes.addressof(c_exp_w), ctypes.addressof(c_exp_s), c_s2.ctypes.data, ctypes.addressof(c_pl), c_x.ctypes.data, c_int.ctypes.data, c_sout.ctypes.data, c_y.ctypes.data, watch_v),
             runner.make_ctx(watch_value=watch_v),
         )
         assert rc == 0
@@ -1847,14 +1860,18 @@ def test_gpu_fused_gemm_and_moe_ops(cu: CudaDriver, kernels_dir: Path, rng: np.r
     cu.synchronize()
     ids8 = np.frombuffer(cu.copy_dtoh(d_tids, tokens * TOP_K * 4), dtype=np.int32).reshape(tokens, TOP_K)
     uniq8 = sorted(set(ids8.ravel().tolist()))
-    host_exp8 = bytearray(NUM_EXPERTS * EXPERT_BYTES)
+    host_exp8_w = bytearray(NUM_EXPERTS * EXPERT_W_BYTES)
+    host_exp8_s = bytearray(NUM_EXPERTS * EXPERT_S_BYTES)
     s2_8 = np.zeros((NUM_EXPERTS, 3), dtype=np.float32)
     for eid in uniq8:
-        blob, s2_v, _ = make_synthetic_expert_blob(rng)
-        host_exp8[eid * EXPERT_BYTES : (eid + 1) * EXPERT_BYTES] = blob
+        w_b, s_b, s2_v, _ = make_synthetic_expert_blob(rng)
+        host_exp8_w[eid * EXPERT_W_BYTES : (eid + 1) * EXPERT_W_BYTES] = w_b
+        host_exp8_s[eid * EXPERT_S_BYTES : (eid + 1) * EXPERT_S_BYTES] = s_b
         s2_8[eid] = s2_v
-    d_hexp8 = cu.alloc(len(host_exp8), zero=False)
-    cu.copy_htod(d_hexp8, host_exp8)
+    d_hexp8_w = cu.alloc(len(host_exp8_w), zero=False)
+    cu.copy_htod(d_hexp8_w, host_exp8_w)
+    d_hexp8_s = cu.alloc(len(host_exp8_s), zero=False)
+    cu.copy_htod(d_hexp8_s, host_exp8_s)
     d_cache8 = cu.alloc(max_slots * EXPERT_BYTES)
     d_s2_8 = cu.alloc(s2_8.nbytes)
     cu.copy_htod(d_s2_8, s2_8.tobytes())
@@ -1879,7 +1896,7 @@ def test_gpu_fused_gemm_and_moe_ops(cu: CudaDriver, kernels_dir: Path, rng: np.r
         cu, "qwen4_moe", "moe_topk_plan_and_publish", (1, 1, 1), (256, 1, 1),
         struct.pack("<QQQQQQQQQQQQQQQIIIIII", d_xrt, d_rlog8, 0, d_cap, d_pol, d_own1, d_e2s1, d_ts1, d_clk1, d_gp1, d_cp1, d_iox, d_cd1, d_cr1, d_dp, 0, tokens, max_slots, 0, 65536, 0),
     )
-    cu.launch("qwen4_moe", "moe_uva_gather_experts", (64, 1, 1), (256, 1, 1), [ctypes.c_uint64(d_hexp8), ctypes.c_uint64(d_cache8), ctypes.c_uint64(d_gp1), ctypes.c_uint32(0)])
+    cu.launch("qwen4_moe", "moe_uva_gather_experts", (64, 1, 1), (256, 1, 1), [ctypes.c_uint64(d_hexp8_w), ctypes.c_uint64(d_hexp8_s), ctypes.c_uint64(d_cache8), ctypes.c_uint64(d_gp1), ctypes.c_uint32(0)])
     launch_pack(cu, "qwen4_moe", "moe_gpu_nvfp4_gate_up", (128, 1, 1), (256, 1, 1), struct.pack("<QQQQQIIQ", d_xrt, d_cache8, d_s2_8, d_gp1, d_gint8, 0, 0, 0))
     launch_pack(cu, "qwen4_moe", "moe_gpu_nvfp4_down", (128, 1, 1), (256, 1, 1), struct.pack("<QQQQQIIQ", d_gint8, d_cache8, d_s2_8, d_gp1, d_gsl8, 0, 0, 0))
     launch_pack(cu, "qwen4_moe", "moe_combine_shared_hc", (tokens, 1, 1), (256, 1, 1), struct.pack("<QQQQQQQQQII", d_xrt, d_sho8, d_shg8, d_gsl8, d_ioy8, d_gp1, d_cp1, d_hs_gpu8, d_injw, tokens, 0))
@@ -1887,7 +1904,8 @@ def test_gpu_fused_gemm_and_moe_ops(cu: CudaDriver, kernels_dir: Path, rng: np.r
     hs_gpu8 = bf16_u16_to_f32(np.frombuffer(cu.copy_dtoh(d_hs_gpu8, h_init.size * 2), dtype=np.uint16).reshape(tokens, HC_COUNT, HIDDEN))
 
     # Hybrid 52.6% GPU / 47.4% CPU (frac=34497, promote_min_k=2) + 100% CPU (frac=0) at tokens=8
-    c_exp8 = (ctypes.c_ubyte * len(host_exp8)).from_buffer(host_exp8)
+    c_exp8_w = (ctypes.c_ubyte * len(host_exp8_w)).from_buffer(host_exp8_w)
+    c_exp8_s = (ctypes.c_ubyte * len(host_exp8_s)).from_buffer(host_exp8_s)
     c_s2_8 = np.ascontiguousarray(s2_8)
     c_int8 = np.zeros((MAX_ASSIGN, MOE_INTER), dtype=np.float32)
     c_sout8 = np.zeros((MAX_ASSIGN, HIDDEN), dtype=np.float32)
@@ -1901,7 +1919,7 @@ def test_gpu_fused_gemm_and_moe_ops(cu: CudaDriver, kernels_dir: Path, rng: np.r
                 cu, "qwen4_moe", "moe_topk_plan_and_publish", (1, 1, 1), (256, 1, 1),
                 struct.pack("<QQQQQQQQQQQQQQQIIIIII", d_xrt, d_rlog8, 0, d_cap, d_pol, d_own2, d_e2s2, d_ts2, d_clk2, d_gp2, d_cp2, d_iox, d_cd2, d_cr2, d_dp, 0, tokens, max_slots, 0, frac_test, 0),
             )
-            cu.launch("qwen4_moe", "moe_uva_gather_experts", (64, 1, 1), (256, 1, 1), [ctypes.c_uint64(d_hexp8), ctypes.c_uint64(d_cache8), ctypes.c_uint64(d_gp2), ctypes.c_uint32(0)])
+            cu.launch("qwen4_moe", "moe_uva_gather_experts", (64, 1, 1), (256, 1, 1), [ctypes.c_uint64(d_hexp8_w), ctypes.c_uint64(d_hexp8_s), ctypes.c_uint64(d_cache8), ctypes.c_uint64(d_gp2), ctypes.c_uint32(0)])
             launch_pack(cu, "qwen4_moe", "moe_gpu_nvfp4_gate_up", (128, 1, 1), (256, 1, 1), struct.pack("<QQQQQIIQ", d_xrt, d_cache8, d_s2_8, d_gp2, d_gint8, 0, 0, 0))
             launch_pack(cu, "qwen4_moe", "moe_gpu_nvfp4_down", (128, 1, 1), (256, 1, 1), struct.pack("<QQQQQIIQ", d_gint8, d_cache8, d_s2_8, d_gp2, d_gsl8, 0, 0, 0))
             cu.synchronize()
@@ -1914,7 +1932,7 @@ def test_gpu_fused_gemm_and_moe_ops(cu: CudaDriver, kernels_dir: Path, rng: np.r
             c_y8.fill(0.0)
             rc = runner.call_op(
                 "kern_cpu_qwen4_moe_nvfp4",
-                struct.pack("<QQQQQQQQ", ctypes.addressof(c_exp8), c_s2_8.ctypes.data, ctypes.addressof(c_pl8), ctypes.addressof(c_x8), c_int8.ctypes.data, c_sout8.ctypes.data, c_y8.ctypes.data, watch_v8),
+                struct.pack("<QQQQQQQQQ", ctypes.addressof(c_exp8_w), ctypes.addressof(c_exp8_s), c_s2_8.ctypes.data, ctypes.addressof(c_pl8), ctypes.addressof(c_x8), c_int8.ctypes.data, c_sout8.ctypes.data, c_y8.ctypes.data, watch_v8),
                 runner.make_ctx(watch_value=watch_v8),
             )
             assert rc == 0, f"AVX-512 CPU MoE failed at tokens=8 frac={frac_test} rc={rc}"
@@ -1981,19 +1999,22 @@ def test_gpu_moe_prefill_bm32(cu: CudaDriver, rng: np.random.Generator) -> None:
         top_ids[t] = [e0, e1, e2, e3, e4, e5, e6, e7]
 
     uniq = sorted(set(top_ids.ravel().tolist()))
-    host_experts = bytearray(NUM_EXPERTS * EXPERT_BYTES)
+    host_exp_w = bytearray(NUM_EXPERTS * EXPERT_W_BYTES)
+    host_exp_s = bytearray(NUM_EXPERTS * EXPERT_S_BYTES)
     scale2 = np.zeros((NUM_EXPERTS, 3), dtype=np.float32)
     refs: dict[int, dict[str, np.ndarray]] = {}
     for eid in uniq:
-        blob, s2, ref = make_synthetic_expert_blob(rng)
-        host_experts[eid * EXPERT_BYTES : (eid + 1) * EXPERT_BYTES] = blob
+        w_blob, s_blob, s2, ref = make_synthetic_expert_blob(rng)
+        host_exp_w[eid * EXPERT_W_BYTES : (eid + 1) * EXPERT_W_BYTES] = w_blob
+        host_exp_s[eid * EXPERT_S_BYTES : (eid + 1) * EXPERT_S_BYTES] = s_blob
         scale2[eid] = s2
         refs[eid] = ref
 
     d_x = cu.alloc(x_in.size * 2)
     d_tids = cu.alloc(top_ids.nbytes)
     d_tw = cu.alloc(top_w.nbytes)
-    d_hexp = cu.alloc(len(host_experts), zero=False)
+    d_hw = cu.alloc(len(host_exp_w), zero=False)
+    d_hs = cu.alloc(len(host_exp_s), zero=False)
     d_cache = cu.alloc(max_slots * EXPERT_BYTES)
     d_s2 = cu.alloc(scale2.nbytes)
     d_owner = cu.alloc(max_slots * 4)
@@ -2016,7 +2037,8 @@ def test_gpu_moe_prefill_bm32(cu: CudaDriver, rng: np.random.Generator) -> None:
     cu.copy_htod(d_x, f32_to_bf16_u16(x_in).tobytes())
     cu.copy_htod(d_tids, top_ids.tobytes())
     cu.copy_htod(d_tw, top_w.tobytes())
-    cu.copy_htod(d_hexp, host_experts)
+    cu.copy_htod(d_hw, host_exp_w)
+    cu.copy_htod(d_hs, host_exp_s)
     cu.copy_htod(d_s2, scale2.tobytes())
     cu.copy_htod(d_cap, struct.pack("<Q", max_slots * EXPERT_BYTES))
     cu.copy_htod(d_pol, struct.pack("<II", 65536, 0))
@@ -2030,7 +2052,7 @@ def test_gpu_moe_prefill_bm32(cu: CudaDriver, rng: np.random.Generator) -> None:
             0, tokens, max_slots, 0, 65536, 0,
         ),
     )
-    cu.launch("qwen4_moe", "moe_uva_gather_experts", (64, 1, 1), (256, 1, 1), [ctypes.c_uint64(d_hexp), ctypes.c_uint64(d_cache), ctypes.c_uint64(d_gplan), ctypes.c_uint32(0)])
+    cu.launch("qwen4_moe", "moe_uva_gather_experts", (64, 1, 1), (256, 1, 1), [ctypes.c_uint64(d_hw), ctypes.c_uint64(d_hs), ctypes.c_uint64(d_cache), ctypes.c_uint64(d_gplan), ctypes.c_uint32(0)])
     launch_pack(cu, "qwen4_moe", "moe_gpu_nvfp4_gate_up_prefill", (256, 1, 1), (256, 1, 1), struct.pack("<QQQQQIIQ", d_x, d_cache, d_s2, d_gplan, d_gint_pf, 0, 0, 0))
     launch_pack(cu, "qwen4_moe", "moe_gpu_nvfp4_down_prefill", (256, 1, 1), (256, 1, 1), struct.pack("<QQQQQIIQ", d_gint_pf, d_cache, d_s2, d_gplan, d_gsl_pf, 0, 0, 0))
     launch_pack(cu, "qwen4_moe", "moe_gpu_nvfp4_gate_up", (128, 1, 1), (256, 1, 1), struct.pack("<QQQQQIIQ", d_x, d_cache, d_s2, d_gplan, d_gint_ref, 0, 0, 0))

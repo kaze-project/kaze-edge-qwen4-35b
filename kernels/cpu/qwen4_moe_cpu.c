@@ -723,7 +723,8 @@ static void nvfp4_row_dot_batch_fallback(const uint8_t* w_row, const uint8_t* s_
 #endif
 
 typedef struct MoeDispatchCtx {
-    const uint8_t* layer_experts;
+    const uint8_t* layer_weights;
+    const uint8_t* layer_scales;
     const float* layer_scale2;
     const Qwen4CpuMoePlan* plan;
     const uint16_t* io_x;
@@ -775,11 +776,12 @@ static void moe_gate_up_task(uint32_t worker_idx, uint32_t chunk_id, void* user_
         r_end = QWEN4_MOE_INTER;
     }
 
-    const uint8_t* exp_base = d->layer_experts + (size_t)t->expert_id * (size_t)QWEN4_EXPERT_BYTES;
-    const uint8_t* gate_w = exp_base + QWEN4_OFF_GATE_W;
-    const uint8_t* gate_s = exp_base + QWEN4_OFF_GATE_S;
-    const uint8_t* up_w = exp_base + QWEN4_OFF_UP_W;
-    const uint8_t* up_s = exp_base + QWEN4_OFF_UP_S;
+    const uint8_t* exp_w = d->layer_weights + (size_t)t->expert_id * (size_t)QWEN4_EXPERT_W_BYTES;
+    const uint8_t* exp_s = d->layer_scales + (size_t)t->expert_id * (size_t)QWEN4_EXPERT_S_BYTES;
+    const uint8_t* gate_w = exp_w + QWEN4_OFF_GATE_W;
+    const uint8_t* gate_s = exp_s + QWEN4_SOFF_GATE_S;
+    const uint8_t* up_w = exp_w + QWEN4_OFF_UP_W;
+    const uint8_t* up_s = exp_s + QWEN4_SOFF_UP_S;
     float gate_s2 = d->layer_scale2[(size_t)t->expert_id * 3u + 0u];
     float up_s2 = d->layer_scale2[(size_t)t->expert_id * 3u + 1u];
 
@@ -901,9 +903,8 @@ static void moe_down_task(uint32_t worker_idx, uint32_t chunk_id, void* user_ctx
         r_end = QWEN4_HIDDEN_SIZE;
     }
 
-    const uint8_t* exp_base = d->layer_experts + (size_t)t->expert_id * (size_t)QWEN4_EXPERT_BYTES;
-    const uint8_t* down_w = exp_base + QWEN4_OFF_DOWN_W;
-    const uint8_t* down_s = exp_base + QWEN4_OFF_DOWN_S;
+    const uint8_t* down_w = d->layer_weights + (size_t)t->expert_id * (size_t)QWEN4_EXPERT_W_BYTES + QWEN4_OFF_DOWN_W;
+    const uint8_t* down_s = d->layer_scales + (size_t)t->expert_id * (size_t)QWEN4_EXPERT_S_BYTES + QWEN4_SOFF_DOWN_S;
     float down_s2 = d->layer_scale2[(size_t)t->expert_id * 3u + 2u];
 
     // Micro-tile of 64 rows = 18 KiB of down weights+scales, staying L1d-resident when assign_cnt > 8.
@@ -1108,8 +1109,8 @@ int32_t kern_cpu_qwen4_moe_nvfp4(const uint8_t* args_pack, uint32_t args_size, c
     if (a->watch_value != ctx->watch_value) {
         return -5;
     }
-    if (a->moe_experts == NULL || a->moe_scale2 == NULL || a->cpu_plan == NULL || a->io_x == NULL ||
-        a->cpu_inter == NULL || a->cpu_slot_out == NULL || a->io_y == NULL) {
+    if (a->moe_weights == NULL || a->moe_scales == NULL || a->moe_scale2 == NULL || a->cpu_plan == NULL ||
+        a->io_x == NULL || a->cpu_inter == NULL || a->cpu_slot_out == NULL || a->io_y == NULL) {
         return -6;
     }
 
@@ -1127,7 +1128,8 @@ int32_t kern_cpu_qwen4_moe_nvfp4(const uint8_t* args_pack, uint32_t args_size, c
     }
 
     MoeDispatchCtx d;
-    d.layer_experts = a->moe_experts + (size_t)plan->layer * (size_t)QWEN4_NUM_EXPERTS * (size_t)QWEN4_EXPERT_BYTES;
+    d.layer_weights = a->moe_weights + (size_t)plan->layer * (size_t)QWEN4_NUM_EXPERTS * (size_t)QWEN4_EXPERT_W_BYTES;
+    d.layer_scales = a->moe_scales + (size_t)plan->layer * (size_t)QWEN4_NUM_EXPERTS * (size_t)QWEN4_EXPERT_S_BYTES;
     d.layer_scale2 = a->moe_scale2 + (size_t)plan->layer * (size_t)QWEN4_NUM_EXPERTS * 3u;
     d.plan = plan;
     d.io_x = a->io_x;

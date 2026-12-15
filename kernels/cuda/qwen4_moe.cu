@@ -1495,9 +1495,9 @@ __device__ __forceinline__ void moe_plan_and_publish_core(MoePlanArgs a, const f
         a.gpu_plan->fetch_cache_slot[tid] = victim;
         if (a.write_dma_plan != 0u) {
             DmaBatchEntry* entries = reinterpret_cast<DmaBatchEntry*>(a.mb_dma_plan + 1u);
-            entries[tid].src_offset = static_cast<uint64_t>(gid) * static_cast<uint64_t>(QWEN4_EXPERT_BYTES);
+            entries[tid].src_offset = static_cast<uint64_t>(gid) * static_cast<uint64_t>(QWEN4_EXPERT_W_BYTES);
             entries[tid].dst_offset = static_cast<uint64_t>(victim) * static_cast<uint64_t>(QWEN4_EXPERT_BYTES);
-            entries[tid].num_bytes = static_cast<uint64_t>(QWEN4_EXPERT_BYTES);
+            entries[tid].num_bytes = static_cast<uint64_t>(QWEN4_EXPERT_W_BYTES);
         }
     }
     clk += static_cast<uint64_t>(actual_q);
@@ -1758,15 +1758,17 @@ __global__ void moe_trigger_dma(const Qwen4GpuMoePlan* gpu_plan, uint64_t* mb_dm
     }
 }
 
-// UVA non-allocating PCIe gather of promoted experts from `host_pinned` into `vram_vmm` `expert_cache`.
+// UVA non-allocating PCIe gather of promoted experts (U8 weights + FP8 scales) from `host_pinned` into `expert_cache`.
 // Grid: (64, 1, 1), Block: (256, 1, 1).
-__global__ void moe_uva_gather_experts(const uint8_t* __restrict__ host_experts, uint8_t* __restrict__ expert_cache,
+__global__ void moe_uva_gather_experts(const uint8_t* __restrict__ host_weights,
+                                       const uint8_t* __restrict__ host_scales, uint8_t* __restrict__ expert_cache,
                                        const Qwen4GpuMoePlan* __restrict__ plan, uint32_t layer) {
     uint32_t q = plan->num_fetch;
     if (q == 0u) {
         return;
     }
-    constexpr uint32_t kU4PerExpert = QWEN4_EXPERT_BYTES / 16u; // 110,592 uint4s
+    constexpr uint32_t kU4W = QWEN4_EXPERT_W_BYTES / 16u; // 98,304 uint4s
+    constexpr uint32_t kU4S = QWEN4_EXPERT_S_BYTES / 16u; // 12,288 uint4s
     uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
     uint32_t stride = gridDim.x * blockDim.x;
     uint64_t layer_base_gid = static_cast<uint64_t>(layer) * QWEN4_NUM_EXPERTS;
@@ -1774,19 +1776,52 @@ __global__ void moe_uva_gather_experts(const uint8_t* __restrict__ host_experts,
     for (uint32_t f_idx = 0u; f_idx < q; ++f_idx) {
         uint32_t eid = plan->fetch_expert_id[f_idx];
         uint32_t slot = plan->fetch_cache_slot[f_idx];
-        const uint4* src = reinterpret_cast<const uint4*>(host_experts + (layer_base_gid + eid) *
-                                                                             static_cast<uint64_t>(QWEN4_EXPERT_BYTES));
-        uint4* dst = reinterpret_cast<uint4*>(expert_cache +
-                                              static_cast<uint64_t>(slot) * static_cast<uint64_t>(QWEN4_EXPERT_BYTES));
+        const uint4* src_w = reinterpret_cast<const uint4*>(
+            host_weights + (layer_base_gid + eid) * static_cast<uint64_t>(QWEN4_EXPERT_W_BYTES));
+        const uint4* src_s = reinterpret_cast<const uint4*>(
+            host_scales + (layer_base_gid + eid) * static_cast<uint64_t>(QWEN4_EXPERT_S_BYTES));
+        uint4* dst_w = reinterpret_cast<uint4*>(expert_cache + static_cast<uint64_t>(slot) *
+                                                                   static_cast<uint64_t>(QWEN4_EXPERT_BYTES));
+        uint4* dst_s = dst_w + kU4W;
         uint32_t off = tid;
-        for (; off + stride < kU4PerExpert; off += stride * 2u) {
-            uint4 v0 = ld_global_noalloc_u4(src + off);
-            uint4 v1 = ld_global_noalloc_u4(src + off + stride);
-            st_global_wt_u4(dst + off, v0);
-            st_global_wt_u4(dst + off + stride, v1);
+        for (; off + stride < kU4W; off += stride * 2u) {
+            uint4 v0 = ld_global_noalloc_u4(src_w + off);
+            uint4 v1 = ld_global_noalloc_u4(src_w + off + stride);
+            st_global_wt_u4(dst_w + off, v0);
+            st_global_wt_u4(dst_w + off + stride, v1);
         }
-        if (off < kU4PerExpert) {
-            st_global_wt_u4(dst + off, ld_global_noalloc_u4(src + off));
+        if (off < kU4W) {
+            st_global_wt_u4(dst_w + off, ld_global_noalloc_u4(src_w + off));
+        }
+        for (uint32_t so = tid; so < kU4S; so += stride) {
+            st_global_wt_u4(dst_s + so, ld_global_noalloc_u4(src_s + so));
+        }
+    }
+}
+
+// UVA non-allocating PCIe gather of FP8 scales only (`dma` topology after hardware DMA copies U8 weights).
+// Grid: (32, 1, 1), Block: (256, 1, 1).
+__global__ void moe_uva_gather_scales(const uint8_t* __restrict__ host_scales, uint8_t* __restrict__ expert_cache,
+                                      const Qwen4GpuMoePlan* __restrict__ plan, uint32_t layer) {
+    uint32_t q = plan->num_fetch;
+    if (q == 0u) {
+        return;
+    }
+    constexpr uint32_t kU4S = QWEN4_EXPERT_S_BYTES / 16u; // 12,288 uint4s
+    uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t stride = gridDim.x * blockDim.x;
+    uint64_t layer_base_gid = static_cast<uint64_t>(layer) * QWEN4_NUM_EXPERTS;
+
+    for (uint32_t f_idx = 0u; f_idx < q; ++f_idx) {
+        uint32_t eid = plan->fetch_expert_id[f_idx];
+        uint32_t slot = plan->fetch_cache_slot[f_idx];
+        const uint4* src_s = reinterpret_cast<const uint4*>(
+            host_scales + (layer_base_gid + eid) * static_cast<uint64_t>(QWEN4_EXPERT_S_BYTES));
+        uint4* dst_s = reinterpret_cast<uint4*>(
+            expert_cache + static_cast<uint64_t>(slot) * static_cast<uint64_t>(QWEN4_EXPERT_BYTES) +
+            static_cast<uint64_t>(QWEN4_EXPERT_W_BYTES));
+        for (uint32_t so = tid; so < kU4S; so += stride) {
+            st_global_wt_u4(dst_s + so, ld_global_noalloc_u4(src_s + so));
         }
     }
 }

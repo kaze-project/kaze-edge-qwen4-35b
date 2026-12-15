@@ -84,7 +84,7 @@ entries = [
 ]
 
 [cuda_kernels.qwen4_moe]
-sha256 = { sm_89 = "09b54b9d8c8865df5400b93e65352c186f5ab60440542b69c8588a46cb55b1fe" }
+sha256 = { sm_89 = "bdce57466dd82423053650b80dcbe43c1dbf142151077888e3855cc5a46782f3" }
 source = "kernels/cuda/qwen4_moe.cu"
 includes = ["kernels/cpu"]
 entries = [
@@ -124,7 +124,7 @@ entries = [
 ]
 
 [cpu_kernels.qwen4_moe_cpu]
-sha256 = { avx512_vnni = "25e605809bd4884e78d85c900afda8a4521b7d6910f6da194d92b44885d51c3c" }
+sha256 = { avx512_vnni = "086b26d8c5c936cad45347bea0f141516198af5e4feea55e381cd06204b17a63" }
 source = "kernels/cpu/qwen4_moe_cpu.c"
 entries = ["kern_cpu_qwen4_moe_nvfp4"]
 abi = "cpu_cabi"

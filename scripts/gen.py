@@ -54,7 +54,9 @@ NUM_EXPERTS = 256
 TOP_K = 8
 MOE_INTER = 512
 MOE_SH_GATE_UP = MOE_INTER * 2  # 1024 (gate + up)
-EXPERT_BYTES = 1769472  # 3 * (524288 + 65536)
+EXPERT_W_BYTES = 1572864  # 3 * 524288 (gate_w, up_w, down_w, U8)
+EXPERT_S_BYTES = 196608  # 3 * 65536 (gate_s, up_s, down_s, FP8 E4M3)
+EXPERT_BYTES = EXPERT_W_BYTES + EXPERT_S_BYTES  # 1,769,472 B total per expert slot
 
 PLE_SHARDS = 128
 PLE_SHARD_ROWS = 1250028
@@ -292,7 +294,7 @@ class ManifestBuilder:
 
     def set_chat(
         self,
-        tool_parser: str = "qwen3_coder",
+        tool_parser: str = "xml_function",
         reasoning_parser: str = "think_tags",
         tool_call_end_token: str | None = "</tool_call>",
     ) -> None:
@@ -1457,6 +1459,19 @@ def build_step_calls(
                     "args": [{"buf": "mb.dma_done"}],
                 }
             )
+            calls.append(
+                {
+                    "label": f"l{layer}.moe.uva_gather_scales",
+                    "op": "moe_uva_gather_scales",
+                    "lane": 0,
+                    "args": [
+                        {"buf": "ram.moe_scales"},
+                        {"state": "expert_cache"},
+                        {"buf": "gpu_plan"},
+                        {"u32": layer},
+                    ],
+                }
+            )
         else:
             calls.append(
                 {
@@ -1465,7 +1480,8 @@ def build_step_calls(
                     "lane": 0,
                     "after": [plan_idx],
                     "args": [
-                        {"buf": "ram.moe_experts"},
+                        {"buf": "ram.moe_weights"},
+                        {"buf": "ram.moe_scales"},
                         {"state": "expert_cache"},
                         {"buf": "gpu_plan"},
                         {"u32": layer},
@@ -2175,7 +2191,7 @@ def generate_qwen4_manifest(
 
     model_name = str(model_cfg.get("model", {}).get("name", "qwen4-35b-a3b-nvfp4"))
     mb = ManifestBuilder(model_name)
-    mb.set_chat(tool_parser="qwen3_coder", reasoning_parser="think_tags", tool_call_end_token="</tool_call>")
+    mb.set_chat(tool_parser="xml_function", reasoning_parser="think_tags", tool_call_end_token="</tool_call>")
     mb.set_moe(num_experts_per_layer=NUM_EXPERTS, top_k=TOP_K)
 
     # ---- Constants ----
@@ -2202,7 +2218,8 @@ def generate_qwen4_manifest(
         "MOE_INTER": MOE_INTER,
         "MOE_SH_GATE_UP": MOE_SH_GATE_UP,
         "MAX_ASSIGN": max_assign,
-        "EXPERT_BYTES": EXPERT_BYTES,
+        "EXPERT_W_BYTES": EXPERT_W_BYTES,
+        "EXPERT_S_BYTES": EXPERT_S_BYTES,
         "MAX_CACHE_SLOTS": max_cache_slots,
         "GPU_PLAN_BYTES": GPU_PLAN_BYTES,
         "CPU_PLAN_BYTES": CPU_PLAN_BYTES,
@@ -2834,7 +2851,7 @@ def generate_qwen4_manifest(
                 {
                     "arena": "ple_ram",
                     "overflow_arena": "ssd_ro",
-                    "dtype": "u8",
+                    "dtype": "fp8e4m3",
                     "shape": ["PLE_TOTAL_ROWS", "PLE_ROW_BYTES"],
                     "kind": "weight",
                     "bind": ple_shards,
@@ -2842,7 +2859,7 @@ def generate_qwen4_manifest(
                 },
             )
         else:
-            add_w("w.ple.table", "ssd_ro", "u8", ["PLE_TOTAL_ROWS", "PLE_ROW_BYTES"], ple_shards, align=4096)
+            add_w("w.ple.table", "ssd_ro", "fp8e4m3", ["PLE_TOTAL_ROWS", "PLE_ROW_BYTES"], ple_shards, align=4096)
         add_w("w.ple.weight_scale", "vram", "f32", [1], f"{ple_p}.ple_embedding.ngram_embedding.weight_scale")
         add_w("w.ple.multipliers", "vram", "i64", [3], f"{ple_p}.ple_embedding.layer_multipliers")
         add_w("w.ple.offsets", "vram", "i64", [16], f"{ple_p}.ple_embedding.ngram_heads_offsets")
@@ -2854,20 +2871,25 @@ def generate_qwen4_manifest(
         add_w("w.ple.norm_conv", "vram", "bf16", ["HC_HIDDEN"], f"{ple_p}.norm_conv.weight")
         add_w("w.ple.conv1d", "vram", "bf16", ["HC_HIDDEN", 4], f"{ple_p}.conv1d.weight")
 
-    # Single-copy NVFP4 routed experts across all active layers in `ram_pool` + scale2 in VRAM & RAM.
-    expert_bind: list[str] = []
+    # Single-copy NVFP4 routed experts across all active layers in `ram_pool` (strictly typed U8 weights + FP8 scales) + scale2 in VRAM & RAM.
+    expert_w_bind: list[str] = []
+    expert_s_bind: list[str] = []
     scale2_bind: list[str] = []
     for l in range(num_layers):
         lp = f"model.language_model.layers.{l}"
         for e in range(NUM_EXPERTS):
             ep = f"{lp}.mlp.experts.{e}"
-            expert_bind.extend(
+            expert_w_bind.extend(
                 [
                     f"{ep}.gate_proj.weight",
-                    f"{ep}.gate_proj.weight_scale",
                     f"{ep}.up_proj.weight",
-                    f"{ep}.up_proj.weight_scale",
                     f"{ep}.down_proj.weight",
+                ]
+            )
+            expert_s_bind.extend(
+                [
+                    f"{ep}.gate_proj.weight_scale",
+                    f"{ep}.up_proj.weight_scale",
                     f"{ep}.down_proj.weight_scale",
                 ]
             )
@@ -2938,7 +2960,8 @@ def generate_qwen4_manifest(
             add_w(f"w.l{l}.moe.sh_down", "vram", "bf16", ["HIDDEN", "MOE_INTER"], f"{mp}.shared_expert.down_proj.weight")
         add_w(f"w.l{l}.moe.sh_gate_w", "vram", "bf16", [1, "HIDDEN"], f"{mp}.shared_expert_gate.weight")
 
-    add_w("ram.moe_experts", "ram_pool", "u8", ["NUM_LAYERS", "NUM_EXPERTS", "EXPERT_BYTES"], expert_bind, align=64)
+    add_w("ram.moe_weights", "ram_pool", "u8", ["NUM_LAYERS", "NUM_EXPERTS", "EXPERT_W_BYTES"], expert_w_bind, align=64)
+    add_w("ram.moe_scales", "ram_pool", "fp8e4m3", ["NUM_LAYERS", "NUM_EXPERTS", "EXPERT_S_BYTES"], expert_s_bind, align=64)
     add_w("w.moe_scale2", "vram", "f32", ["NUM_LAYERS", "NUM_EXPERTS", 3], scale2_bind, align=64)
     add_w("ram.moe_scale2", "ram_pool", "f32", ["NUM_LAYERS", "NUM_EXPERTS", 3], scale2_bind, align=64)
 
@@ -4835,11 +4858,33 @@ def generate_qwen4_manifest(
                 },
             },
         )
+        mb.add_op(
+            "moe_uva_gather_scales",
+            {
+                "params": ["in buffer<fp8e4m3>@ram_pool", "inout state@vram_vmm", "in buffer<u8>@vram", "u32"],
+                "impl": {
+                    "launches": [
+                        {
+                            "module": "qwen4_moe",
+                            "entry": "moe_uva_gather_scales",
+                            "grid": [32, 1, 1],
+                            "block": [256, 1, 1],
+                        }
+                    ]
+                },
+            },
+        )
     else:
         mb.add_op(
             "moe_uva_gather_experts",
             {
-                "params": ["in buffer<u8>@ram_pool", "inout state@vram_vmm", "in buffer<u8>@vram", "u32"],
+                "params": [
+                    "in buffer<u8>@ram_pool",
+                    "in buffer<fp8e4m3>@ram_pool",
+                    "inout state@vram_vmm",
+                    "in buffer<u8>@vram",
+                    "u32",
+                ],
                 "impl": {
                     "launches": [
                         {
@@ -5069,6 +5114,7 @@ def generate_qwen4_manifest(
         {
             "params": [
                 "in buffer<u8>@ram_pool",
+                "in buffer<fp8e4m3>@ram_pool",
                 "in buffer<f32>@ram_pool",
                 "in buffer<u8>@mailbox",
                 "in buffer<bf16>@mailbox",
@@ -5082,11 +5128,11 @@ def generate_qwen4_manifest(
                     {
                         "module": "qwen4_moe_cpu",
                         "entry": "kern_cpu_qwen4_moe_nvfp4",
-                        "params": ["bytes<64>"],
+                        "params": ["bytes<72>"],
                         "args": [
                             {
                                 "pack": {
-                                    "size": 64,
+                                    "size": 72,
                                     "fields": [
                                         {"at": 0, "param": 0},
                                         {"at": 8, "param": 1},
@@ -5096,6 +5142,7 @@ def generate_qwen4_manifest(
                                         {"at": 40, "param": 5},
                                         {"at": 48, "param": 6},
                                         {"at": 56, "param": 7},
+                                        {"at": 64, "param": 8},
                                     ],
                                 }
                             }
@@ -5808,11 +5855,12 @@ def generate_qwen4_manifest(
             "threads": {"calib": "CPU_WORKERS"},
             "spin_budget": 32768,
             "watch": {"buf": "mb.cpu_ready", "mode": "nonzero_u64", "clear_on_ack": True},
-            "reads": ["ram.moe_experts", "ram.moe_scale2", "mb.cpu_plan", "mb.io_x", "cpu.inter", "cpu.slot_out"],
+            "reads": ["ram.moe_weights", "ram.moe_scales", "ram.moe_scale2", "mb.cpu_plan", "mb.io_x", "cpu.inter", "cpu.slot_out"],
             "writes": ["cpu.inter", "cpu.slot_out", "mb.io_y"],
             "op": "cpu_qwen4_moe_nvfp4",
             "args": [
-                {"buf": "ram.moe_experts"},
+                {"buf": "ram.moe_weights"},
+                {"buf": "ram.moe_scales"},
                 {"buf": "ram.moe_scale2"},
                 {"buf": "mb.cpu_plan"},
                 {"buf": "mb.io_x"},
@@ -5832,11 +5880,11 @@ def generate_qwen4_manifest(
                 "device": "dma",
                 "spin_budget": 16384,
                 "watch": {"buf": "mb.dma_ready", "mode": "nonzero_u64", "clear_on_ack": True},
-                "reads": ["ram.moe_experts", "mb.dma_plan"],
+                "reads": ["ram.moe_weights", "mb.dma_plan"],
                 "writes": ["expert_cache"],
                 "op": "extern:dma_gather_batch",
                 "args": [
-                    {"buf": "ram.moe_experts"},
+                    {"buf": "ram.moe_weights"},
                     {"state": "expert_cache"},
                     {"buf": "mb.dma_plan"},
                     {"watch_value": True},

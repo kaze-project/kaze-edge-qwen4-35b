@@ -1,6 +1,6 @@
 # kern-edge-qwen4-35b
 
-Model package for **`Qwen4-35B-A3B-NVFP4`** with **`DFlash2`** speculative decoding targeting `kern-edge` (`edge-1` manifests, reproducible CUDA `.cubin` modules, and 96-byte `KernCpuCtx` `cpu_cabi` `.so` kernels across `VRAM <-> DRAM <-> NVMe`).
+Model package for **`Qwen4-35B-A3B-NVFP4`** with **`DFlash2`** speculative decoding targeting `kern-edge` (`edge-1` manifests, reproducible CUDA `.cubin` modules, and 112-byte `KernCpuCtx` `cpu_cabi` `.so` kernels across `VRAM <-> DRAM <-> NVMe`).
 
 ## Architecture Overview
 
@@ -70,7 +70,7 @@ flock /tmp/kern-edge-gpu0.lock kern-edge bench --workload workloads/serve.toml
 
 - `model.toml`, `precision.toml`, `kernels.toml` — Declarative model specs, precision contract, and SHA-256 pinned dual-target kernel build manifest.
 - `kernels/cuda/` — `qwen4_core.cu`, `qwen4_gdn.cu`, `qwen4_qsa.cu`, `qwen4_moe.cu`, `qwen4_dflash2.cu`.
-- `kernels/cpu/` — `qwen4_moe_common.h`, `qwen4_moe_cpu.c` (96-byte `KernCpuCtx`, single-copy NVFP4 weights from `host_pinned`, AVX-512/AVX2/scalar deterministic reductions).
+- `kernels/cpu/` — `qwen4_moe_common.h`, `qwen4_moe_cpu.c` (112-byte `KernCpuCtx`, single-copy NVFP4 weights from `host_pinned`, AVX-512/AVX2/scalar deterministic reductions).
 - `scripts/` — `build.py`, `gen.py`, `check.py`, `pack.py`, `emit_op_specs.py`.
 - `workloads/` — `serve.toml` (balanced `BS=1` + `B>1` long-context objective, monotonically ordered by total KV) and `guard.toml` (boundary regression guard).
 - `tests/` — `unit/` (L0), `invariants/` (L1), `e2e/` (L2 GSM8K & server evaluation).

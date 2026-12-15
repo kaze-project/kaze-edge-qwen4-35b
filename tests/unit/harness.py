@@ -3,9 +3,10 @@
 Provides:
   - `CudaDriver`: pure-Python `ctypes` wrapper around `libcuda.so.1` for loading and
     launching compiled `.cubin` kernels with zero PyTorch dependency.
-  - `KernCpuCtx`: exact 96-byte LP64 `ctypes.Structure` matching `include/kern_edge_cpu_abi.h`.
+  - `KernCpuCtx`: exact 112-byte LP64 `ctypes.Structure` matching `include/kern_edge_cpu_abi.h`.
   - `CpuAbiRunner`: loads a `cpu_cabi` `.so`, verifies `kern_edge_cpu_abi_version() == 1`,
-    and supplies resident-pool `parallel_for`, `parallel_steal`, and 64B-aligned `thread_scratch`.
+    and supplies resident-pool `parallel_for`, `parallel_steal`, `thread_scratch`, `worker_numa_node`,
+    and `parallel_for_numa`.
   - `run_compute_sanitizer`: executes a command under `compute-sanitizer --tool <tool>`.
 """
 
@@ -186,7 +187,7 @@ class CudaDriver:
 
 
 # ---------------------------------------------------------------------------
-# 96-byte CPU C-ABI contract matching `include/kern_edge_cpu_abi.h` (LP64)
+# 112-byte CPU C-ABI contract matching `include/kern_edge_cpu_abi.h` (LP64)
 # ---------------------------------------------------------------------------
 
 KERN_EDGE_CPU_ABI_VERSION = 1
@@ -196,28 +197,34 @@ PARALLEL_FN_TYPE = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_uint32, TASK
 SCRATCH_FN_TYPE = ctypes.CFUNCTYPE(
     ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_size_t)
 )
+WORKER_NUMA_FN_TYPE = ctypes.CFUNCTYPE(ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32)
+PARALLEL_NUMA_FN_TYPE = ctypes.CFUNCTYPE(
+    None, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, TASK_FN_TYPE, ctypes.c_void_p
+)
 
 
 class KernCpuCtx(ctypes.Structure):
     _fields_ = [
-        ("abi_version", ctypes.c_uint32),      # offset 0
-        ("struct_size", ctypes.c_uint32),      # offset 4
-        ("num_workers", ctypes.c_uint32),      # offset 8
-        ("numa_node", ctypes.c_uint32),        # offset 12
-        ("num_numa_nodes", ctypes.c_uint32),   # offset 16
-        ("flags", ctypes.c_uint32),            # offset 20
-        ("step_id", ctypes.c_uint64),          # offset 24
-        ("watch_value", ctypes.c_uint64),      # offset 32
-        ("pool_handle", ctypes.c_void_p),      # offset 40
-        ("cancel_flag", ctypes.c_void_p),      # offset 48
-        ("reserved", ctypes.c_uint64 * 2),     # offset 56
-        ("parallel_for", PARALLEL_FN_TYPE),    # offset 72
-        ("parallel_steal", PARALLEL_FN_TYPE),  # offset 80
-        ("thread_scratch", SCRATCH_FN_TYPE),   # offset 88
+        ("abi_version", ctypes.c_uint32),               # offset 0
+        ("struct_size", ctypes.c_uint32),               # offset 4
+        ("num_workers", ctypes.c_uint32),               # offset 8
+        ("numa_node", ctypes.c_uint32),                 # offset 12
+        ("num_numa_nodes", ctypes.c_uint32),            # offset 16
+        ("flags", ctypes.c_uint32),                     # offset 20
+        ("step_id", ctypes.c_uint64),                   # offset 24
+        ("watch_value", ctypes.c_uint64),               # offset 32
+        ("pool_handle", ctypes.c_void_p),               # offset 40
+        ("cancel_flag", ctypes.c_void_p),               # offset 48
+        ("reserved", ctypes.c_uint64 * 2),              # offset 56
+        ("parallel_for", PARALLEL_FN_TYPE),             # offset 72
+        ("parallel_steal", PARALLEL_FN_TYPE),           # offset 80
+        ("thread_scratch", SCRATCH_FN_TYPE),            # offset 88
+        ("worker_numa_node", WORKER_NUMA_FN_TYPE),      # offset 96
+        ("parallel_for_numa", PARALLEL_NUMA_FN_TYPE),   # offset 104
     ]
 
 
-assert ctypes.sizeof(KernCpuCtx) == 96, f"KernCpuCtx size mismatch: {ctypes.sizeof(KernCpuCtx)} != 96"
+assert ctypes.sizeof(KernCpuCtx) == 112, f"KernCpuCtx size mismatch: {ctypes.sizeof(KernCpuCtx)} != 112"
 assert KernCpuCtx.step_id.offset == 24
 assert KernCpuCtx.watch_value.offset == 32
 assert KernCpuCtx.pool_handle.offset == 40
@@ -226,10 +233,12 @@ assert KernCpuCtx.reserved.offset == 56
 assert KernCpuCtx.parallel_for.offset == 72
 assert KernCpuCtx.parallel_steal.offset == 80
 assert KernCpuCtx.thread_scratch.offset == 88
+assert KernCpuCtx.worker_numa_node.offset == 96
+assert KernCpuCtx.parallel_for_numa.offset == 104
 
 
 class CpuAbiRunner:
-    """Loads a `cpu_cabi` `.so` and dispatches ops with a live 96-byte `KernCpuCtx`."""
+    """Loads a `cpu_cabi` `.so` and dispatches ops with a live 112-byte `KernCpuCtx`."""
 
     def __init__(self, so_path: Path, num_workers: int = 4, scratch_bytes: int = 65536) -> None:
         self.so_path = so_path
@@ -296,9 +305,17 @@ class CpuAbiRunner:
                 out_bytes[0] = self.scratch_bytes
             return self._scratch_ptrs[idx]
 
+        def _worker_numa_node(_handle: Any, _worker_idx: int) -> int:
+            return 0
+
+        def _parallel_for_numa(_handle: Any, _numa_node: int, total_chunks: int, fn: Any, user_ctx: Any) -> None:
+            _parallel_for(_handle, total_chunks, fn, user_ctx)
+
         self._cb_for = PARALLEL_FN_TYPE(_parallel_for)
         self._cb_steal = PARALLEL_FN_TYPE(_parallel_steal)
         self._cb_scratch = SCRATCH_FN_TYPE(_thread_scratch)
+        self._cb_worker_numa = WORKER_NUMA_FN_TYPE(_worker_numa_node)
+        self._cb_for_numa = PARALLEL_NUMA_FN_TYPE(_parallel_for_numa)
 
     def make_ctx(
         self,
@@ -323,6 +340,8 @@ class CpuAbiRunner:
         ctx.parallel_for = self._cb_for
         ctx.parallel_steal = self._cb_steal
         ctx.thread_scratch = self._cb_scratch
+        ctx.worker_numa_node = self._cb_worker_numa
+        ctx.parallel_for_numa = self._cb_for_numa
         return ctx
 
     def call_op(

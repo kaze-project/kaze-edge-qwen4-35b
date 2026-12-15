@@ -21,20 +21,29 @@ extern "C" {
 #define QWEN4_VOCAB_SIZE 248320u
 #define QWEN4_EOS_TOKEN_ID 248044LL
 
-// Single-copy NVFP4 expert blob layout (identical in host_pinned and vram_vmm expert_cache):
-//   gate_proj.weight       [512, 1024]  U8        = 524,288 B  (offset 0)
-//   gate_proj.weight_scale [512, 128]   FP8 E4M3  =  65,536 B  (offset 524,288)
-//   up_proj.weight         [512, 1024]  U8        = 524,288 B  (offset 589,824)
-//   up_proj.weight_scale   [512, 128]   FP8 E4M3  =  65,536 B  (offset 1,114,112)
-//   down_proj.weight       [2048, 256]  U8        = 524,288 B  (offset 1,179,648)
-//   down_proj.weight_scale [2048, 32]   FP8 E4M3  =  65,536 B  (offset 1,703,936)
+// Single-copy NVFP4 expert layout:
+//   - Host RAM (`ram.moe_weights`, U8):       [gate_w (512 KiB), up_w (512 KiB), down_w (512 KiB)] = 1,572,864 B
+//   - Host RAM (`ram.moe_scales`, FP8 E4M3):  [gate_s (64 KiB),  up_s (64 KiB),  down_s (64 KiB)]  =   196,608 B
+//   - VRAM cache (`expert_cache`, byte_pool): weights block [0..1,572,864) followed by scales block
+//   [1,572,864..1,769,472)
+//     gate_proj.weight       [512, 1024]  U8        = 524,288 B  (cache offset 0,         w_off 0)
+//     up_proj.weight         [512, 1024]  U8        = 524,288 B  (cache offset 524,288,   w_off 524,288)
+//     down_proj.weight       [2048, 256]  U8        = 524,288 B  (cache offset 1,048,576, w_off 1,048,576)
+//     gate_proj.weight_scale [512, 128]   FP8 E4M3  =  65,536 B  (cache offset 1,572,864, s_off 0)
+//     up_proj.weight_scale   [512, 128]   FP8 E4M3  =  65,536 B  (cache offset 1,638,400, s_off 65,536)
+//     down_proj.weight_scale [2048, 32]   FP8 E4M3  =  65,536 B  (cache offset 1,703,936, s_off 131,072)
 // Total = 1,769,472 B (1,728 KiB), 64 KiB aligned.
+#define QWEN4_EXPERT_W_BYTES 1572864u
+#define QWEN4_EXPERT_S_BYTES 196608u
 #define QWEN4_OFF_GATE_W 0u
-#define QWEN4_OFF_GATE_S 524288u
-#define QWEN4_OFF_UP_W 589824u
-#define QWEN4_OFF_UP_S 1114112u
-#define QWEN4_OFF_DOWN_W 1179648u
+#define QWEN4_OFF_UP_W 524288u
+#define QWEN4_OFF_DOWN_W 1048576u
+#define QWEN4_OFF_GATE_S 1572864u
+#define QWEN4_OFF_UP_S 1638400u
 #define QWEN4_OFF_DOWN_S 1703936u
+#define QWEN4_SOFF_GATE_S 0u
+#define QWEN4_SOFF_UP_S 65536u
+#define QWEN4_SOFF_DOWN_S 131072u
 #define QWEN4_EXPERT_BYTES 1769472u
 
 // Per-expert task descriptor inside host_mapped CPU MoE plan.
@@ -85,9 +94,10 @@ typedef struct Qwen4GpuMoePlan {
     uint8_t pad_tail[48];
 } Qwen4GpuMoePlan;
 
-// Packed 64-byte C-ABI arguments for `kern_cpu_qwen4_moe_nvfp4`.
+// Packed 72-byte C-ABI arguments for `kern_cpu_qwen4_moe_nvfp4`.
 typedef struct Qwen4CpuMoeArgs {
-    const uint8_t* moe_experts; // host_pinned [NUM_LAYERS, 256, 1769472]
+    const uint8_t* moe_weights; // host_pinned [NUM_LAYERS, 256, 1572864] U8
+    const uint8_t* moe_scales;  // host_pinned [NUM_LAYERS, 256, 196608] FP8 E4M3
     const float* moe_scale2;    // host_pinned [NUM_LAYERS, 256, 3] (gate, up, down)
     const void* cpu_plan;       // host_mapped Qwen4CpuMoePlan
     const uint16_t* io_x;       // host_mapped [tokens, 2048] BF16
@@ -102,13 +112,13 @@ _Static_assert(sizeof(Qwen4CpuExpertTask) == 16u, "Qwen4CpuExpertTask size misma
 _Static_assert(sizeof(Qwen4CpuMoePlan) == 110656u, "Qwen4CpuMoePlan size mismatch");
 _Static_assert(sizeof(Qwen4GpuExpertTask) == 16u, "Qwen4GpuExpertTask size mismatch");
 _Static_assert(sizeof(Qwen4GpuMoePlan) == 112704u, "Qwen4GpuMoePlan size mismatch");
-_Static_assert(sizeof(Qwen4CpuMoeArgs) == 64u, "Qwen4CpuMoeArgs size mismatch");
+_Static_assert(sizeof(Qwen4CpuMoeArgs) == 72u, "Qwen4CpuMoeArgs size mismatch");
 #elif defined(__cplusplus) && __cplusplus >= 201103L
 static_assert(sizeof(Qwen4CpuExpertTask) == 16u, "Qwen4CpuExpertTask size mismatch");
 static_assert(sizeof(Qwen4CpuMoePlan) == 110656u, "Qwen4CpuMoePlan size mismatch");
 static_assert(sizeof(Qwen4GpuExpertTask) == 16u, "Qwen4GpuExpertTask size mismatch");
 static_assert(sizeof(Qwen4GpuMoePlan) == 112704u, "Qwen4GpuMoePlan size mismatch");
-static_assert(sizeof(Qwen4CpuMoeArgs) == 64u, "Qwen4CpuMoeArgs size mismatch");
+static_assert(sizeof(Qwen4CpuMoeArgs) == 72u, "Qwen4CpuMoeArgs size mismatch");
 #endif
 
 #ifdef __cplusplus
