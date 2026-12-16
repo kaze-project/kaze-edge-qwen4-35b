@@ -400,6 +400,63 @@ def add_hc_calls(
     fused_decode: bool = False,
     use_q8_hc: bool = False,
 ) -> None:
+    if fused_decode and use_q8_hc:
+        if has_inject:
+            c0 = {
+                "label": f"{prefix}.hc_down_silu_inj",
+                "op": "hc_down_silu_inj_q8b128",
+                "lane": 0,
+                "args": [
+                    {"buf": "h_streams"},
+                    {"buf": f"{w_prefix}.hc_norm"},
+                    {"buf": "h_normed"},
+                    {"buf": f"{w_prefix}.down"},
+                    {"buf": f"{w_prefix}.down.scale"},
+                    {"buf": f"{w_prefix}.inject"},
+                    {"buf": "hc_low"},
+                    {"buf": "inj_w"},
+                    {"buf": "hc_splitk_part"},
+                    {"buf": "gemm_sync_cnt"},
+                    tok_arg,
+                ],
+            }
+        else:
+            c0 = {
+                "label": f"{prefix}.hc_down_silu",
+                "op": "hc_down_silu_only_q8b128",
+                "lane": 0,
+                "args": [
+                    {"buf": "h_streams"},
+                    {"buf": f"{w_prefix}.hc_norm"},
+                    {"buf": "h_normed"},
+                    {"buf": f"{w_prefix}.down"},
+                    {"buf": f"{w_prefix}.down.scale"},
+                    {"buf": "hc_low"},
+                    {"buf": "hc_splitk_part"},
+                    {"buf": "gemm_sync_cnt"},
+                    tok_arg,
+                ],
+            }
+        if after_prev:
+            c0["after"] = after_prev
+        calls.append(c0)
+        calls.append(
+            {
+                "label": f"{prefix}.hc_up_mix",
+                "op": "hc_up_mix_q8b128",
+                "lane": 0,
+                "args": [
+                    {"buf": "hc_low"},
+                    {"buf": f"{w_prefix}.up"},
+                    {"buf": f"{w_prefix}.up.scale"},
+                    {"buf": "h_normed"},
+                    {"buf": "x_mixed"},
+                    tok_arg,
+                ],
+            }
+        )
+        return
+
     c0: dict[str, Any] = {
         "label": f"{prefix}.hc_norm",
         "op": "hc_norm_4x",
@@ -416,59 +473,6 @@ def add_hc_calls(
     calls.append(c0)
 
     if fused_decode:
-        if use_q8_hc:
-            if has_inject:
-                calls.append(
-                    {
-                        "label": f"{prefix}.hc_down_silu_inj",
-                        "op": "hc_down_silu_inj_q8b128",
-                        "lane": 0,
-                        "args": [
-                            {"buf": "h_normed"},
-                            {"buf": f"{w_prefix}.down"},
-                            {"buf": f"{w_prefix}.down.scale"},
-                            {"buf": f"{w_prefix}.inject"},
-                            {"buf": "hc_low"},
-                            {"buf": "inj_w"},
-                            {"buf": "hc_splitk_part"},
-                            {"buf": "gemm_sync_cnt"},
-                            tok_arg,
-                        ],
-                    }
-                )
-            else:
-                calls.append(
-                    {
-                        "label": f"{prefix}.hc_down_silu",
-                        "op": "hc_down_silu_only_q8b128",
-                        "lane": 0,
-                        "args": [
-                            {"buf": "h_normed"},
-                            {"buf": f"{w_prefix}.down"},
-                            {"buf": f"{w_prefix}.down.scale"},
-                            {"buf": "hc_low"},
-                            {"buf": "hc_splitk_part"},
-                            {"buf": "gemm_sync_cnt"},
-                            tok_arg,
-                        ],
-                    }
-                )
-            calls.append(
-                {
-                    "label": f"{prefix}.hc_up_mix",
-                    "op": "hc_up_mix_q8b128",
-                    "lane": 0,
-                    "args": [
-                        {"buf": "hc_low"},
-                        {"buf": f"{w_prefix}.up"},
-                        {"buf": f"{w_prefix}.up.scale"},
-                        {"buf": "h_normed"},
-                        {"buf": "x_mixed"},
-                        tok_arg,
-                    ],
-                }
-            )
-            return
         if has_inject:
             calls.append(
                 {
@@ -1121,7 +1125,7 @@ def build_step_calls(
                         ],
                     }
                 )
-            else:
+            elif is_prefill:
                 calls.append(
                     {
                         "label": f"l{layer}.gdn.conv1d",
@@ -1142,37 +1146,62 @@ def build_step_calls(
                         ],
                     }
                 )
-            gdn_rec_op = (
-                "gdn_recurrence_prefill_f32"
-                if is_prefill
-                else ("gdn_recurrence_f32" if stage_for_spec_commit else "gdn_recurrence_decode_f32")
-            )
-            calls.append(
-                {
-                    "label": f"l{layer}.gdn.recurrence",
-                    "op": gdn_rec_op,
-                    "lane": 0,
-                    "args": [
-                        {"buf": "gdn_qkv_conv"},
-                        {"buf": "gdn_in_all", "offset": GDN_CONV_DIM * 2},
-                        {"buf": "gdn_in_all", "offset": (GDN_CONV_DIM + GDN_V_DIM) * 2},
-                        {"buf": "gdn_in_all", "offset": (GDN_CONV_DIM + GDN_V_DIM + GDN_V_HEADS) * 2},
-                        {"buf": f"w.l{layer}.gdn.a_log"},
-                        {"buf": f"w.l{layer}.gdn.dt_bias"},
-                        {"buf": f"w.l{layer}.gdn.norm"},
-                        {"buf": "position"},
-                        {"buf": "slot"},
-                        {"state": "rec_state"},
-                        {"buf": "gdn_out"},
-                        {"u32": gdn_idx},
-                        tok_arg,
-                        {"u32": commit_state},
-                        *(({"buf": "gdn_wy_ws"},) if is_prefill else ()),
-                        *(({"buf": "cu_seqlens"}, {"var": "seqs"}) if gdn_rec_op == "gdn_recurrence_decode_f32" else ()),
-                        *(({"buf": "d_active_k"},) if stage_for_spec_commit else ()),
-                    ],
-                }
-            )
+            if not is_prefill and not stage_for_spec_commit:
+                calls.append(
+                    {
+                        "label": f"l{layer}.gdn.recurrence",
+                        "op": "gdn_recurrence_decode_f32",
+                        "lane": 0,
+                        "args": [
+                            {"buf": "gdn_in_all"},
+                            {"buf": f"w.l{layer}.gdn.conv1d"},
+                            {"buf": "gdn_qkv_conv"},
+                            {"buf": "gdn_in_all", "offset": GDN_CONV_DIM * 2},
+                            {"buf": "gdn_in_all", "offset": (GDN_CONV_DIM + GDN_V_DIM) * 2},
+                            {"buf": "gdn_in_all", "offset": (GDN_CONV_DIM + GDN_V_DIM + GDN_V_HEADS) * 2},
+                            {"buf": f"w.l{layer}.gdn.a_log"},
+                            {"buf": f"w.l{layer}.gdn.dt_bias"},
+                            {"buf": f"w.l{layer}.gdn.norm"},
+                            {"buf": "position"},
+                            {"buf": "slot"},
+                            {"state": "rec_state"},
+                            {"buf": "gdn_out"},
+                            {"buf": "gdn_vsplit_sync"},
+                            {"u32": gdn_idx},
+                            tok_arg,
+                            {"u32": commit_state},
+                            {"buf": "cu_seqlens"},
+                            {"var": "seqs"},
+                        ],
+                    }
+                )
+            else:
+                gdn_rec_op = "gdn_recurrence_prefill_f32" if is_prefill else "gdn_recurrence_f32"
+                calls.append(
+                    {
+                        "label": f"l{layer}.gdn.recurrence",
+                        "op": gdn_rec_op,
+                        "lane": 0,
+                        "args": [
+                            {"buf": "gdn_qkv_conv"},
+                            {"buf": "gdn_in_all", "offset": GDN_CONV_DIM * 2},
+                            {"buf": "gdn_in_all", "offset": (GDN_CONV_DIM + GDN_V_DIM) * 2},
+                            {"buf": "gdn_in_all", "offset": (GDN_CONV_DIM + GDN_V_DIM + GDN_V_HEADS) * 2},
+                            {"buf": f"w.l{layer}.gdn.a_log"},
+                            {"buf": f"w.l{layer}.gdn.dt_bias"},
+                            {"buf": f"w.l{layer}.gdn.norm"},
+                            {"buf": "position"},
+                            {"buf": "slot"},
+                            {"state": "rec_state"},
+                            {"buf": "gdn_out"},
+                            {"u32": gdn_idx},
+                            tok_arg,
+                            {"u32": commit_state},
+                            *(({"buf": "gdn_wy_ws"},) if is_prefill else ()),
+                            *(({"buf": "d_active_k"},) if stage_for_spec_commit else ()),
+                        ],
+                    }
+                )
             if not is_prefill:
                 if fp8_gdn:
                     calls.append(
@@ -1438,49 +1467,77 @@ def build_step_calls(
         hc_mix_idx = len(calls) - 1
 
         if not is_prefill:
-            calls.append(
-                {
-                    "label": f"l{layer}.moe.router_gemv",
-                    "op": "moe_router_gemv_g256",
-                    "lane": 0,
-                    "args": [
-                        {"buf": "x_mixed"},
-                        {"buf": f"w.l{layer}.moe.router"},
-                        {"buf": "router_logits"},
-                        tok_arg,
-                    ],
-                }
-            )
-            plan_idx = len(calls)
-            calls.append(
-                {
-                    "label": f"l{layer}.moe.topk_plan_publish",
-                    "op": "moe_topk_plan_and_publish_ak" if stage_for_spec_commit else "moe_topk_plan_and_publish",
-                    "lane": 0,
-                    "triggers_worker": "cpu_moe_worker",
-                    "bypass_signals": ["mb.cpu_done"],
-                    "args": [
-                        {"buf": "x_mixed"},
-                        {"buf": "router_logits"},
-                        {"buf": "expert_cap"},
-                        {"buf": "offload_policy"},
-                        {"buf": "cache_slot_owner"},
-                        {"buf": "expert_to_slot"},
-                        {"buf": "slot_last_used"},
-                        {"buf": "lru_clock"},
-                        {"buf": "gpu_plan"},
-                        {"buf": "mb.cpu_plan"},
-                        {"buf": "mb.io_x"},
-                        {"buf": "mb.cpu_done"},
-                        {"buf": "mb.cpu_ready"},
-                        {"buf": "mb.dma_plan"},
-                        {"u32": layer},
-                        tok_arg,
-                        {"u32": write_dma},
-                        *(({"buf": "d_active_k"},) if stage_for_spec_commit else ()),
-                    ],
-                }
-            )
+            if stage_for_spec_commit:
+                plan_idx = len(calls)
+                router_idx = plan_idx
+                calls.append(
+                    {
+                        "label": f"l{layer}.moe.topk_plan_publish",
+                        "op": "moe_topk_plan_and_publish_ak",
+                        "lane": 0,
+                        "triggers_worker": "cpu_moe_worker",
+                        "bypass_signals": ["mb.cpu_done"],
+                        "args": [
+                            {"buf": "x_mixed"},
+                            {"buf": "router_logits"},
+                            {"buf": "expert_cap"},
+                            {"buf": "offload_policy"},
+                            {"buf": "cache_slot_owner"},
+                            {"buf": "expert_to_slot"},
+                            {"buf": "slot_last_used"},
+                            {"buf": "lru_clock"},
+                            {"buf": "gpu_plan"},
+                            {"buf": "mb.cpu_plan"},
+                            {"buf": "mb.io_x"},
+                            {"buf": "mb.cpu_done"},
+                            {"buf": "mb.cpu_ready"},
+                            {"buf": "mb.dma_plan"},
+                            {"u32": layer},
+                            tok_arg,
+                            {"u32": write_dma},
+                            {"buf": f"w.l{layer}.moe.router"},
+                            {"buf": f"w.l{layer}.moe.sh_gate_w"},
+                            {"buf": "sh_gate_scalar"},
+                            {"buf": "gdn_vsplit_sync", "offset": 200 * 4},
+                            {"buf": "d_active_k"},
+                        ],
+                    }
+                )
+            else:
+                plan_idx = len(calls)
+                router_idx = plan_idx
+                calls.append(
+                    {
+                        "label": f"l{layer}.moe.topk_plan_publish",
+                        "op": "moe_topk_plan_and_publish",
+                        "lane": 0,
+                        "triggers_worker": "cpu_moe_worker",
+                        "bypass_signals": ["mb.cpu_done"],
+                        "args": [
+                            {"buf": "x_mixed"},
+                            {"buf": "router_logits"},
+                            {"buf": "expert_cap"},
+                            {"buf": "offload_policy"},
+                            {"buf": "cache_slot_owner"},
+                            {"buf": "expert_to_slot"},
+                            {"buf": "slot_last_used"},
+                            {"buf": "lru_clock"},
+                            {"buf": "gpu_plan"},
+                            {"buf": "mb.cpu_plan"},
+                            {"buf": "mb.io_x"},
+                            {"buf": "mb.cpu_done"},
+                            {"buf": "mb.cpu_ready"},
+                            {"buf": "mb.dma_plan"},
+                            {"u32": layer},
+                            tok_arg,
+                            {"u32": write_dma},
+                            {"buf": f"w.l{layer}.moe.router"},
+                            {"buf": f"w.l{layer}.moe.sh_gate_w"},
+                            {"buf": "sh_gate_scalar"},
+                            {"buf": "gdn_vsplit_sync", "offset": 200 * 4},
+                        ],
+                    }
+                )
         else:
             calls.append(
                 {
@@ -1550,7 +1607,7 @@ def build_step_calls(
                 }
             )
 
-        # Shared expert on Lane 1 runs in parallel with router + plan + CPU worker + PCIe expert fetch!
+        # Shared expert on Lane 1 runs in parallel with fused router_topk_plan_m1 (127 SMs idle during top-8 plan!).
         sh_after_idx = hc_mix_idx if not is_prefill else plan_idx
         if not is_prefill and fp8_shared and use_q8:
             calls.append(
@@ -1645,7 +1702,7 @@ def build_step_calls(
                     ],
                 }
             )
-        else:
+        elif is_prefill:
             calls.append(
                 {
                     "label": f"l{layer}.moe.uva_gather",
@@ -1661,66 +1718,140 @@ def build_step_calls(
                     ],
                 }
             )
+            calls.append(
+                {
+                    "label": f"l{layer}.moe.gpu_gate_up",
+                    "op": "moe_gpu_nvfp4_gate_up_prefill",
+                    "lane": 0,
+                    "args": [
+                        {"buf": "x_mixed"},
+                        {"state": "expert_cache"},
+                        {"buf": "w.moe_scale2"},
+                        {"buf": "gpu_plan"},
+                        {"buf": "gpu_inter"},
+                        {"u32": layer},
+                    ],
+                }
+            )
+        else:
+            calls.append(
+                {
+                    "label": f"l{layer}.moe.gpu_gate_up",
+                    "op": "moe_uva_and_gpu_gate_up",
+                    "lane": 0,
+                    "after": [plan_idx],
+                    "args": [
+                        {"buf": "x_mixed"},
+                        {"state": "expert_cache"},
+                        {"buf": "w.moe_scale2"},
+                        {"buf": "gpu_plan"},
+                        {"buf": "gpu_inter"},
+                        {"buf": "ram.moe_weights"},
+                        {"buf": "ram.moe_scales"},
+                        {"u32": layer},
+                    ],
+                }
+            )
 
-        calls.append(
-            {
-                "label": f"l{layer}.moe.gpu_gate_up",
-                "op": "moe_gpu_nvfp4_gate_up_prefill" if is_prefill else "moe_gpu_nvfp4_gate_up",
-                "lane": 0,
-                "args": [
-                    {"buf": "x_mixed"},
-                    {"state": "expert_cache"},
-                    {"buf": "w.moe_scale2"},
-                    {"buf": "gpu_plan"},
-                    {"buf": "gpu_inter"},
-                    {"u32": layer},
-                ],
-            }
-        )
-        calls.append(
-            {
-                "label": f"l{layer}.moe.gpu_down",
-                "op": "moe_gpu_nvfp4_down_prefill" if is_prefill else "moe_gpu_nvfp4_down",
-                "lane": 0,
-                "args": [
-                    {"buf": "gpu_inter"},
-                    {"state": "expert_cache"},
-                    {"buf": "w.moe_scale2"},
-                    {"buf": "gpu_plan"},
-                    {"buf": "gpu_slot_out"},
-                    {"u32": layer},
-                ],
-            }
-        )
-        wait_cpu_idx = len(calls)
-        calls.append(
-            {
-                "label": f"l{layer}.moe.wait_cpu",
-                "op": "wait_u64_ge_1",
-                "lane": 0,
-                "args": [{"buf": "mb.cpu_done"}],
-            }
-        )
-        calls.append(
-            {
-                "label": f"l{layer}.moe.combine_hc",
-                "op": "moe_combine_shared_hc",
-                "lane": 0,
-                "after": [wait_cpu_idx, sh_done_idx],
-                "args": [
-                    {"buf": "x_mixed"},
-                    {"buf": "sh_out"},
-                    {"buf": f"w.l{layer}.moe.sh_gate_w"},
-                    {"buf": "gpu_slot_out"},
-                    {"buf": "mb.io_y"},
-                    {"buf": "gpu_plan"},
-                    {"buf": "mb.cpu_plan"},
-                    {"buf": "h_streams"},
-                    {"buf": "inj_w"},
-                    tok_arg,
-                ],
-            }
-        )
+        if topology == "dma":
+            calls.append(
+                {
+                    "label": f"l{layer}.moe.gpu_gate_up",
+                    "op": "moe_gpu_nvfp4_gate_up_prefill" if is_prefill else "moe_gpu_nvfp4_gate_up",
+                    "lane": 0,
+                    "args": [
+                        {"buf": "x_mixed"},
+                        {"state": "expert_cache"},
+                        {"buf": "w.moe_scale2"},
+                        {"buf": "gpu_plan"},
+                        {"buf": "gpu_inter"},
+                        {"u32": layer},
+                    ],
+                }
+            )
+        if is_prefill:
+            calls.append(
+                {
+                    "label": f"l{layer}.moe.gpu_down",
+                    "op": "moe_gpu_nvfp4_down_prefill",
+                    "lane": 0,
+                    "args": [
+                        {"buf": "gpu_inter"},
+                        {"state": "expert_cache"},
+                        {"buf": "w.moe_scale2"},
+                        {"buf": "gpu_plan"},
+                        {"buf": "gpu_slot_out"},
+                        {"u32": layer},
+                    ],
+                }
+            )
+            wait_cpu_idx = len(calls)
+            calls.append(
+                {
+                    "label": f"l{layer}.moe.wait_cpu",
+                    "op": "wait_u64_ge_1",
+                    "lane": 0,
+                    "args": [{"buf": "mb.cpu_done"}],
+                }
+            )
+            calls.append(
+                {
+                    "label": f"l{layer}.moe.combine_hc",
+                    "op": "moe_combine_shared_hc",
+                    "lane": 0,
+                    "after": [wait_cpu_idx, sh_done_idx],
+                    "args": [
+                        {"buf": "x_mixed"},
+                        {"buf": "sh_out"},
+                        {"buf": f"w.l{layer}.moe.sh_gate_w"},
+                        {"buf": "gpu_slot_out"},
+                        {"buf": "mb.io_y"},
+                        {"buf": "gpu_plan"},
+                        {"buf": "mb.cpu_plan"},
+                        {"buf": "h_streams"},
+                        {"buf": "inj_w"},
+                        tok_arg,
+                    ],
+                }
+            )
+        else:
+            # Overlap the ~3.2 us host_mapped PCIe wait (`mb.cpu_done`) on Lane 1 right after shared_down + plan,
+            # completely hidden behind `moe_gpu_nvfp4_gate_up` on Lane 0!
+            wait_cpu_idx = len(calls)
+            calls.append(
+                {
+                    "label": f"l{layer}.moe.wait_cpu",
+                    "op": "wait_u64_ge_1",
+                    "lane": 1,
+                    "after": [plan_idx, sh_done_idx],
+                    "args": [{"buf": "mb.cpu_done"}],
+                }
+            )
+            calls.append(
+                {
+                    "label": f"l{layer}.moe.gpu_down_combine",
+                    "op": "moe_gpu_nvfp4_down_combine",
+                    "lane": 0,
+                    "after": [wait_cpu_idx],
+                    "args": [
+                        {"buf": "gpu_inter"},
+                        {"state": "expert_cache"},
+                        {"buf": "w.moe_scale2"},
+                        {"buf": "gpu_plan"},
+                        {"buf": "gpu_slot_out"},
+                        {"buf": "x_mixed"},
+                        {"buf": "sh_out"},
+                        {"buf": f"w.l{layer}.moe.sh_gate_w"},
+                        {"buf": "mb.io_y"},
+                        {"buf": "mb.cpu_plan"},
+                        {"buf": "h_streams"},
+                        {"buf": "inj_w"},
+                        {"buf": "sh_gate_scalar"},
+                        {"u32": layer},
+                        tok_arg,
+                    ],
+                }
+            )
 
     # ---- Final HyperConnection Mixer -> Last Row -> LM Head ----
     add_hc_calls(
@@ -2917,6 +3048,27 @@ def generate_qwen4_manifest(
         },
     )
     mb.add_buffer(
+        "gdn_vsplit_sync",
+        {
+            "arena": "vram",
+            "dtype": "u32",
+            "shape": [256],
+            "kind": "carry",
+            "preserve_on_reset": True,
+            "align": 64,
+        },
+    )
+    mb.add_buffer(
+        "sh_gate_scalar",
+        {
+            "arena": "vram",
+            "dtype": "f32",
+            "shape": [4],
+            "kind": "workspace",
+            "align": 64,
+        },
+    )
+    mb.add_buffer(
         "qsa_radix_ws",
         {
             "arena": "vram",
@@ -3873,6 +4025,46 @@ def generate_qwen4_manifest(
             op_name = f"gemm_q8_m8_{n_const}_f32" if f32_out else f"gemm_q8_m8_{n_const}"
             entry = "gemm_bf16_q8b128_m8_tn_f32" if f32_out else "gemm_bf16_q8b128_m8_tn"
             out_ty = "out buffer<f32>@vram" if f32_out else "out buffer<bf16>@vram"
+            launches: list[dict[str, Any]] = []
+            if not f32_out:
+                if n_const == "HIDDEN":
+                    launches.append(
+                        {
+                            "module": "qwen4_core",
+                            "entry": "gemm_bf16_q8b128_m1_tn_r1",
+                            "grid": [{"ceil_div": [n_const, 4]}, 1, 1],
+                            "block": [128, 1, 1],
+                            "when": {"var": "tokens", "max": 1},
+                        }
+                    )
+                else:
+                    launches.append(
+                        {
+                            "module": "qwen4_core",
+                            "entry": "gemm_bf16_q8b128_m1_tn",
+                            "grid": [{"ceil_div": [n_const, 8]}, 1, 1],
+                            "block": [128, 1, 1],
+                            "when": {"var": "tokens", "max": 1},
+                        }
+                    )
+                launches.append(
+                    {
+                        "module": "qwen4_core",
+                        "entry": entry,
+                        "grid": [{"ceil_div": [n_const, 16]}, 1, 1],
+                        "block": [256, 1, 1],
+                        "when": {"var": "tokens", "min": 2},
+                    }
+                )
+            else:
+                launches.append(
+                    {
+                        "module": "qwen4_core",
+                        "entry": entry,
+                        "grid": [{"ceil_div": [n_const, 16]}, 1, 1],
+                        "block": [256, 1, 1],
+                    }
+                )
             mb.add_op(
                 op_name,
                 {
@@ -3885,16 +4077,7 @@ def generate_qwen4_manifest(
                         "u32",
                         "u32",
                     ],
-                    "impl": {
-                        "launches": [
-                            {
-                                "module": "qwen4_core",
-                                "entry": entry,
-                                "grid": [{"ceil_div": [n_const, 16]}, 1, 1],
-                                "block": [256, 1, 1],
-                            }
-                        ]
-                    },
+                    "impl": {"launches": launches},
                 },
             )
 
@@ -3986,10 +4169,18 @@ def generate_qwen4_manifest(
                         "launches": [
                             {
                                 "module": "qwen4_core",
+                                "entry": "gemm_bf16_q8b128_m1_silu_mul",
+                                "grid": ["MOE_INTER", 1, 1],
+                                "block": [128, 1, 1],
+                                "when": {"var": "tokens", "max": 1},
+                            },
+                            {
+                                "module": "qwen4_core",
                                 "entry": "gemm_bf16_q8b128_m8_silu_mul",
                                 "grid": [{"ceil_div": ["MOE_INTER", 8]}, 1, 1],
                                 "block": [256, 1, 1],
-                            }
+                                "when": {"var": "tokens", "min": 2},
+                            },
                         ]
                     },
                 },
@@ -4009,6 +4200,8 @@ def generate_qwen4_manifest(
                 {
                     "params": [
                         "in buffer<bf16>@vram",
+                        "in buffer<bf16>@vram",
+                        "inout buffer<bf16>@vram",
                         "in buffer<i8>@vram",
                         "in buffer<f32>@vram",
                         "in buffer<bf16>@vram",
@@ -4022,10 +4215,11 @@ def generate_qwen4_manifest(
                         "launches": [
                             {
                                 "module": "qwen4_core",
-                                "entry": "hc_down_silu_inj_q8b128",
+                                "entry": "hc_norm_down_silu_inj_q8b128_m1",
                                 "params": ["bytes<72>"],
-                                "grid": [17, 16, 1],
+                                "grid": [256, 1, 1],
                                 "block": [256, 1, 1],
+                                "when": {"var": "tokens", "max": 1},
                                 "args": [
                                     {
                                         "pack": {
@@ -4033,19 +4227,60 @@ def generate_qwen4_manifest(
                                             "fields": [
                                                 {"at": 0, "param": 0},
                                                 {"at": 8, "param": 1},
-                                                {"at": 16, "param": 2},
-                                                {"at": 24, "param": 3},
-                                                {"at": 32, "param": 4},
-                                                {"at": 40, "param": 5},
+                                                {"at": 16, "param": 3},
+                                                {"at": 24, "param": 4},
+                                                {"at": 32, "param": 5},
+                                                {"at": 40, "param": 2},
                                                 {"at": 48, "param": 6},
                                                 {"at": 56, "param": 7},
-                                                {"at": 64, "param": 8},
+                                                {"at": 64, "u32": 1},
+                                                {"at": 68, "u32": 0},
+                                            ],
+                                        }
+                                    }
+                                ],
+                            },
+                            {
+                                "module": "qwen4_core",
+                                "entry": "hc_norm_4x",
+                                "params": [
+                                    "in buffer<bf16>@vram",
+                                    "in buffer<bf16>@vram",
+                                    "out buffer<bf16>@vram",
+                                    "u32",
+                                ],
+                                "grid": [{"mul": ["tokens", "HC_COUNT"]}, 1, 1],
+                                "block": [256, 1, 1],
+                                "when": {"var": "tokens", "min": 2},
+                                "args": [{"param": 0}, {"param": 1}, {"param": 2}, {"param": 10}],
+                            },
+                            {
+                                "module": "qwen4_core",
+                                "entry": "hc_down_silu_inj_q8b128",
+                                "params": ["bytes<72>"],
+                                "grid": [17, 16, 1],
+                                "block": [256, 1, 1],
+                                "when": {"var": "tokens", "min": 2},
+                                "args": [
+                                    {
+                                        "pack": {
+                                            "size": 72,
+                                            "fields": [
+                                                {"at": 0, "param": 2},
+                                                {"at": 8, "param": 3},
+                                                {"at": 16, "param": 4},
+                                                {"at": 24, "param": 5},
+                                                {"at": 32, "param": 6},
+                                                {"at": 40, "param": 7},
+                                                {"at": 48, "param": 8},
+                                                {"at": 56, "param": 9},
+                                                {"at": 64, "param": 10},
                                                 {"at": 68, "u32": 1},
                                             ],
                                         }
                                     }
                                 ],
-                            }
+                            },
                         ]
                     },
                 },
@@ -4055,6 +4290,8 @@ def generate_qwen4_manifest(
                 {
                     "params": [
                         "in buffer<bf16>@vram",
+                        "in buffer<bf16>@vram",
+                        "inout buffer<bf16>@vram",
                         "in buffer<i8>@vram",
                         "in buffer<f32>@vram",
                         "out buffer<bf16>@vram",
@@ -4066,10 +4303,11 @@ def generate_qwen4_manifest(
                         "launches": [
                             {
                                 "module": "qwen4_core",
-                                "entry": "hc_down_silu_inj_q8b128",
+                                "entry": "hc_norm_down_silu_inj_q8b128_m1",
                                 "params": ["bytes<72>"],
-                                "grid": [16, 16, 1],
+                                "grid": [256, 1, 1],
                                 "block": [256, 1, 1],
+                                "when": {"var": "tokens", "max": 1},
                                 "args": [
                                     {
                                         "pack": {
@@ -4077,19 +4315,60 @@ def generate_qwen4_manifest(
                                             "fields": [
                                                 {"at": 0, "param": 0},
                                                 {"at": 8, "param": 1},
-                                                {"at": 16, "param": 2},
-                                                {"at": 24, "u64": 0},
-                                                {"at": 32, "param": 3},
-                                                {"at": 40, "u64": 0},
-                                                {"at": 48, "param": 4},
-                                                {"at": 56, "param": 5},
-                                                {"at": 64, "param": 6},
+                                                {"at": 16, "param": 3},
+                                                {"at": 24, "param": 4},
+                                                {"at": 32, "u64": 0},
+                                                {"at": 40, "param": 2},
+                                                {"at": 48, "param": 5},
+                                                {"at": 56, "u64": 0},
+                                                {"at": 64, "u32": 0},
                                                 {"at": 68, "u32": 0},
                                             ],
                                         }
                                     }
                                 ],
-                            }
+                            },
+                            {
+                                "module": "qwen4_core",
+                                "entry": "hc_norm_4x",
+                                "params": [
+                                    "in buffer<bf16>@vram",
+                                    "in buffer<bf16>@vram",
+                                    "out buffer<bf16>@vram",
+                                    "u32",
+                                ],
+                                "grid": [{"mul": ["tokens", "HC_COUNT"]}, 1, 1],
+                                "block": [256, 1, 1],
+                                "when": {"var": "tokens", "min": 2},
+                                "args": [{"param": 0}, {"param": 1}, {"param": 2}, {"param": 8}],
+                            },
+                            {
+                                "module": "qwen4_core",
+                                "entry": "hc_down_silu_inj_q8b128",
+                                "params": ["bytes<72>"],
+                                "grid": [16, 16, 1],
+                                "block": [256, 1, 1],
+                                "when": {"var": "tokens", "min": 2},
+                                "args": [
+                                    {
+                                        "pack": {
+                                            "size": 72,
+                                            "fields": [
+                                                {"at": 0, "param": 2},
+                                                {"at": 8, "param": 3},
+                                                {"at": 16, "param": 4},
+                                                {"at": 24, "u64": 0},
+                                                {"at": 32, "param": 5},
+                                                {"at": 40, "u64": 0},
+                                                {"at": 48, "param": 6},
+                                                {"at": 56, "param": 7},
+                                                {"at": 64, "param": 8},
+                                                {"at": 68, "u32": 0},
+                                            ],
+                                        }
+                                    }
+                                ],
+                            },
                         ]
                     },
                 },
@@ -4109,10 +4388,26 @@ def generate_qwen4_manifest(
                         "launches": [
                             {
                                 "module": "qwen4_core",
+                                "entry": "hc_up_mix_q8b128_m1",
+                                "params": [
+                                    "in buffer<bf16>@vram",
+                                    "in buffer<i8>@vram",
+                                    "in buffer<f32>@vram",
+                                    "in buffer<bf16>@vram",
+                                    "out buffer<bf16>@vram",
+                                ],
+                                "grid": [1024, 1, 1],
+                                "block": [128, 1, 1],
+                                "when": {"var": "tokens", "max": 1},
+                                "args": [{"param": 0}, {"param": 1}, {"param": 2}, {"param": 3}, {"param": 4}],
+                            },
+                            {
+                                "module": "qwen4_core",
                                 "entry": "hc_up_mix_q8b128",
                                 "grid": [128, 1, 1],
                                 "block": [256, 1, 1],
-                            }
+                                "when": {"var": "tokens", "min": 2},
+                            },
                         ]
                     },
                 },
@@ -4140,10 +4435,26 @@ def generate_qwen4_manifest(
                         "launches": [
                             {
                                 "module": "qwen4_core",
+                                "entry": "out_proj_hc_combine_q8b128_m1",
+                                "params": [
+                                    "in buffer<bf16>@vram",
+                                    "in buffer<i8>@vram",
+                                    "in buffer<f32>@vram",
+                                    "inout buffer<bf16>@vram",
+                                    "in buffer<f32>@vram",
+                                ],
+                                "grid": [512, 1, 1],
+                                "block": [128, 1, 1],
+                                "when": {"var": "tokens", "max": 1},
+                                "args": [{"param": 0}, {"param": 1}, {"param": 2}, {"param": 3}, {"param": 4}],
+                            },
+                            {
+                                "module": "qwen4_core",
                                 "entry": "out_proj_hc_combine_q8b128",
                                 "grid": [256, 1, 1],
                                 "block": [512, 1, 1],
-                            }
+                                "when": {"var": "tokens", "min": 2},
+                            },
                         ]
                     },
                 },
@@ -4828,11 +5139,89 @@ def generate_qwen4_manifest(
             ],
         }
     }
+    gdn_conv_rec_m1_pack = {
+        "pack": {
+            "size": 112,
+            "fields": [
+                {"at": 0, "param": 0},
+                {"at": 8, "param": 1},
+                {"at": 16, "param": 6},
+                {"at": 24, "param": 7},
+                {"at": 32, "param": 8},
+                {"at": 40, "param": 9},
+                {"at": 48, "param": 10},
+                {"at": 56, "param": 11},
+                {"at": 64, "param": 12},
+                {"at": 72, "param": 13},
+                {"at": 80, "constant": "REC_SLOT_STRIDE", "width": 8},
+                {"at": 88, "constant": "OFF_GDN_CONV", "width": 8},
+                {"at": 96, "constant": "OFF_GDN_SSM", "width": 8},
+                {"at": 104, "param": 14},
+                {"at": 108, "param": 16},
+            ],
+        }
+    }
+    gdn_conv_dec_pack = {
+        "pack": {
+            "size": 128,
+            "fields": [
+                {"at": 0, "param": 0},
+                {"at": 8, "param": 1},
+                {"at": 16, "param": 9},
+                {"at": 24, "param": 10},
+                {"at": 32, "param": 11},
+                {"at": 40, "param": 2},
+                {"at": 48, "u64": 0},
+                {"at": 56, "u64": 0},
+                {"at": 64, "u64": 0},
+                {"at": 72, "u64": 0},
+                {"at": 80, "constant": "REC_SLOT_STRIDE", "width": 8},
+                {"at": 88, "constant": "OFF_GDN_CONV", "width": 8},
+                {"at": 96, "param": 14},
+                {"at": 100, "param": 15},
+                {"at": 104, "param": 16},
+                {"at": 108, "constant": "GDN_IN_ALL"},
+                {"at": 112, "param": 17},
+                {"at": 120, "param": 18},
+                {"at": 124, "u32": 0},
+            ],
+        }
+    }
+    gdn_rec_dec_pack = {
+        "pack": {
+            "size": 144,
+            "fields": [
+                {"at": 0, "param": 2},
+                {"at": 8, "param": 3},
+                {"at": 16, "param": 4},
+                {"at": 24, "param": 5},
+                {"at": 32, "param": 6},
+                {"at": 40, "param": 7},
+                {"at": 48, "param": 8},
+                {"at": 56, "param": 9},
+                {"at": 64, "param": 10},
+                {"at": 72, "param": 11},
+                {"at": 80, "param": 12},
+                {"at": 88, "constant": "REC_SLOT_STRIDE", "width": 8},
+                {"at": 96, "constant": "OFF_GDN_SSM", "width": 8},
+                {"at": 104, "param": 14},
+                {"at": 108, "param": 15},
+                {"at": 112, "param": 16},
+                {"at": 116, "constant": "GDN_IN_ALL"},
+                {"at": 120, "constant": "GDN_IN_ALL"},
+                {"at": 124, "param": 18},
+                {"at": 128, "param": 17},
+                {"at": 136, "u64": 0},
+            ],
+        }
+    }
     mb.add_op(
         "gdn_recurrence_decode_f32",
         {
             "params": [
                 "in buffer<bf16>@vram",
+                "in buffer<bf16>@vram",
+                "inout buffer<bf16>@vram",
                 "in buffer<bf16>@vram",
                 "in buffer<bf16>@vram",
                 "in buffer<bf16>@vram",
@@ -4843,6 +5232,7 @@ def generate_qwen4_manifest(
                 "in buffer<i32>@vram",
                 "inout state@vram_vmm",
                 "out buffer<bf16>@vram",
+                "inout buffer<u32>@vram",
                 "u32",
                 "u32",
                 "u32",
@@ -4853,12 +5243,31 @@ def generate_qwen4_manifest(
                 "launches": [
                     {
                         "module": "qwen4_gdn",
+                        "entry": "gdn_conv_recurrence_m1",
+                        "params": ["bytes<112>"],
+                        "grid": [GDN_V_HEADS, 4, 1],
+                        "block": [256, 1, 1],
+                        "when": {"var": "tokens", "max": 1},
+                        "args": [gdn_conv_rec_m1_pack],
+                    },
+                    {
+                        "module": "qwen4_gdn",
+                        "entry": "gdn_conv1d_silu",
+                        "params": ["bytes<128>"],
+                        "grid": [128, "seqs", 1],
+                        "block": [64, 1, 1],
+                        "when": {"var": "tokens", "min": 2},
+                        "args": [gdn_conv_dec_pack],
+                    },
+                    {
+                        "module": "qwen4_gdn",
                         "entry": "gdn_recurrence_f32",
                         "params": ["bytes<144>"],
                         "grid": [GDN_V_HEADS, "seqs", 1],
                         "block": [512, 1, 1],
-                        "args": [gdn_rec_decode_pack],
-                    }
+                        "when": {"var": "tokens", "min": 2},
+                        "args": [gdn_rec_dec_pack],
+                    },
                 ]
             },
         },
@@ -5724,28 +6133,35 @@ def generate_qwen4_manifest(
             },
         },
     )
-    mb.add_op(
-        "moe_router_gemv_g256",
-        {
-            "params": ["in buffer<bf16>@vram", "in buffer<bf16>@vram", "out buffer<f32>@vram", "u32"],
-            "impl": {
-                "launches": [
-                    {
-                        "module": "qwen4_moe",
-                        "entry": "moe_router_gemv_g256",
-                        "grid": [NUM_EXPERTS, 1, 1],
-                        "block": [128, 1, 1],
-                    }
-                ]
-            },
-        },
-    )
+    moe_topk_plan_fields = [
+        {"at": 0, "param": 0},
+        {"at": 8, "param": 1},
+        {"at": 16, "u64": 0},
+        {"at": 24, "param": 2},
+        {"at": 32, "param": 3},
+        {"at": 40, "param": 4},
+        {"at": 48, "param": 5},
+        {"at": 56, "param": 6},
+        {"at": 64, "param": 7},
+        {"at": 72, "param": 8},
+        {"at": 80, "param": 9},
+        {"at": 88, "param": 10},
+        {"at": 96, "param": 11},
+        {"at": 104, "param": 12},
+        {"at": 112, "param": 13},
+        {"at": 120, "param": 14},
+        {"at": 124, "param": 15},
+        {"at": 128, "constant": "MAX_CACHE_SLOTS"},
+        {"at": 132, "param": 16},
+        {"at": 136, "calib": "OFFLOAD_FRAC_Q16"},
+        {"at": 140, "u32": 0},
+    ]
     mb.add_op(
         "moe_topk_plan_and_publish",
         {
             "params": [
                 "in buffer<bf16>@vram",
-                "in buffer<f32>@vram",
+                "inout buffer<f32>@vram",
                 "in buffer<u64>@vram",
                 "in buffer<u32>@vram",
                 "inout buffer<i32>@vram",
@@ -5761,41 +6177,29 @@ def generate_qwen4_manifest(
                 "u32",
                 "u32",
                 "u32",
+                "in buffer<bf16>@vram",
+                "in buffer<bf16>@vram",
+                "out buffer<f32>@vram",
+                "inout buffer<u32>@vram",
             ],
             "impl": {
                 "launches": [
                     {
                         "module": "qwen4_moe",
-                        "entry": "moe_topk_plan_and_publish",
-                        "params": ["bytes<144>"],
-                        "grid": [1, 1, 1],
+                        "entry": "moe_router_topk_plan_m1",
+                        "params": ["bytes<176>"],
+                        "grid": [128, 1, 1],
                         "block": [NUM_EXPERTS, 1, 1],
                         "args": [
                             {
                                 "pack": {
-                                    "size": 144,
-                                    "fields": [
-                                        {"at": 0, "param": 0},
-                                        {"at": 8, "param": 1},
-                                        {"at": 16, "u64": 0},
-                                        {"at": 24, "param": 2},
-                                        {"at": 32, "param": 3},
-                                        {"at": 40, "param": 4},
-                                        {"at": 48, "param": 5},
-                                        {"at": 56, "param": 6},
-                                        {"at": 64, "param": 7},
-                                        {"at": 72, "param": 8},
-                                        {"at": 80, "param": 9},
-                                        {"at": 88, "param": 10},
-                                        {"at": 96, "param": 11},
-                                        {"at": 104, "param": 12},
-                                        {"at": 112, "param": 13},
-                                        {"at": 120, "param": 14},
-                                        {"at": 124, "param": 15},
-                                        {"at": 128, "constant": "MAX_CACHE_SLOTS"},
-                                        {"at": 132, "param": 16},
-                                        {"at": 136, "calib": "OFFLOAD_FRAC_Q16"},
-                                        {"at": 140, "u32": 0},
+                                    "size": 176,
+                                    "fields": moe_topk_plan_fields
+                                    + [
+                                        {"at": 144, "param": 17},
+                                        {"at": 152, "param": 18},
+                                        {"at": 160, "param": 19},
+                                        {"at": 168, "param": 20},
                                     ],
                                 }
                             }
@@ -5811,7 +6215,7 @@ def generate_qwen4_manifest(
             {
                 "params": [
                     "in buffer<bf16>@vram",
-                    "in buffer<f32>@vram",
+                    "inout buffer<f32>@vram",
                     "in buffer<u64>@vram",
                     "in buffer<u32>@vram",
                     "inout buffer<i32>@vram",
@@ -5827,46 +6231,34 @@ def generate_qwen4_manifest(
                     "u32",
                     "u32",
                     "u32",
+                    "in buffer<bf16>@vram",
+                    "in buffer<bf16>@vram",
+                    "out buffer<f32>@vram",
+                    "inout buffer<u32>@vram",
                     "in buffer<i32>@vram",
                 ],
                 "impl": {
                     "launches": [
                         {
                             "module": "qwen4_moe",
-                            "entry": "moe_topk_plan_and_publish_ak",
-                            "params": ["bytes<144>", "in buffer<i32>@vram"],
-                            "grid": [1, 1, 1],
+                            "entry": "moe_router_topk_plan_ak",
+                            "params": ["bytes<176>", "in buffer<i32>@vram"],
+                            "grid": [128, 1, 1],
                             "block": [NUM_EXPERTS, 1, 1],
                             "args": [
                                 {
                                     "pack": {
-                                        "size": 144,
-                                        "fields": [
-                                            {"at": 0, "param": 0},
-                                            {"at": 8, "param": 1},
-                                            {"at": 16, "u64": 0},
-                                            {"at": 24, "param": 2},
-                                            {"at": 32, "param": 3},
-                                            {"at": 40, "param": 4},
-                                            {"at": 48, "param": 5},
-                                            {"at": 56, "param": 6},
-                                            {"at": 64, "param": 7},
-                                            {"at": 72, "param": 8},
-                                            {"at": 80, "param": 9},
-                                            {"at": 88, "param": 10},
-                                            {"at": 96, "param": 11},
-                                            {"at": 104, "param": 12},
-                                            {"at": 112, "param": 13},
-                                            {"at": 120, "param": 14},
-                                            {"at": 124, "param": 15},
-                                            {"at": 128, "constant": "MAX_CACHE_SLOTS"},
-                                            {"at": 132, "param": 16},
-                                            {"at": 136, "calib": "OFFLOAD_FRAC_Q16"},
-                                            {"at": 140, "u32": 0},
+                                        "size": 176,
+                                        "fields": moe_topk_plan_fields
+                                        + [
+                                            {"at": 144, "param": 17},
+                                            {"at": 152, "param": 18},
+                                            {"at": 160, "param": 19},
+                                            {"at": 168, "param": 20},
                                         ],
                                     }
                                 },
-                                {"param": 17},
+                                {"param": 21},
                             ],
                         }
                     ]
@@ -5995,106 +6387,210 @@ def generate_qwen4_manifest(
                 },
             },
         )
-    mb.add_op(
-        "moe_gpu_nvfp4_gate_up",
-        {
-            "params": [
-                "in buffer<bf16>@vram",
-                "in state@vram_vmm",
-                "in buffer<f32>@vram",
-                "in buffer<u8>@vram",
-                "out buffer<bf16>@vram",
-                "u32",
-            ],
-            "impl": {
-                "launches": [
-                    {
-                        "module": "qwen4_moe",
-                        "entry": "moe_gpu_nvfp4_gate_up",
-                        "params": ["bytes<56>"],
-                        "grid": [256, 1, 1],
-                        "block": [256, 1, 1],
-                        "when": {"var": "tokens", "max": 2},
-                        "args": [
-                            {
-                                "pack": {
-                                    "size": 56,
-                                    "fields": [
-                                        {"at": 0, "param": 0},
-                                        {"at": 8, "param": 1},
-                                        {"at": 16, "param": 2},
-                                        {"at": 24, "param": 3},
-                                        {"at": 32, "param": 4},
-                                        {"at": 40, "param": 5},
-                                        {"at": 44, "u32": 0},
-                                        {"at": 48, "u64": 0},
-                                    ],
+    if topology == "dma":
+        mb.add_op(
+            "moe_gpu_nvfp4_gate_up",
+            {
+                "params": [
+                    "in buffer<bf16>@vram",
+                    "inout state@vram_vmm",
+                    "in buffer<f32>@vram",
+                    "in buffer<u8>@vram",
+                    "out buffer<bf16>@vram",
+                    "u32",
+                ],
+                "impl": {
+                    "launches": [
+                        {
+                            "module": "qwen4_moe",
+                            "entry": "moe_gpu_nvfp4_gate_up_m1",
+                            "params": ["bytes<72>"],
+                            "grid": [512, 1, 1],
+                            "block": [256, 1, 1],
+                            "when": {"var": "tokens", "max": 1},
+                            "args": [
+                                {
+                                    "pack": {
+                                        "size": 72,
+                                        "fields": [
+                                            {"at": 0, "param": 0},
+                                            {"at": 8, "param": 1},
+                                            {"at": 16, "param": 2},
+                                            {"at": 24, "param": 3},
+                                            {"at": 32, "param": 4},
+                                            {"at": 40, "u64": 0},
+                                            {"at": 48, "u64": 0},
+                                            {"at": 56, "param": 5},
+                                            {"at": 60, "u32": 0},
+                                            {"at": 64, "u64": 0},
+                                        ],
+                                    }
                                 }
-                            }
-                        ],
-                    },
-                    {
-                        "module": "qwen4_moe",
-                        "entry": "moe_gpu_nvfp4_gate_up",
-                        "params": ["bytes<56>"],
-                        "grid": [128, 1, 1],
-                        "block": [256, 1, 1],
-                        "when": {"var": "tokens", "min": 3},
-                        "args": [
-                            {
-                                "pack": {
-                                    "size": 56,
-                                    "fields": [
-                                        {"at": 0, "param": 0},
-                                        {"at": 8, "param": 1},
-                                        {"at": 16, "param": 2},
-                                        {"at": 24, "param": 3},
-                                        {"at": 32, "param": 4},
-                                        {"at": 40, "param": 5},
-                                        {"at": 44, "u32": 0},
-                                        {"at": 48, "u64": 0},
-                                    ],
+                            ],
+                        },
+                        {
+                            "module": "qwen4_moe",
+                            "entry": "moe_gpu_nvfp4_gate_up",
+                            "params": ["bytes<56>"],
+                            "grid": [512, 1, 1],
+                            "block": [256, 1, 1],
+                            "when": {"var": "tokens", "min": 2},
+                            "args": [
+                                {
+                                    "pack": {
+                                        "size": 56,
+                                        "fields": [
+                                            {"at": 0, "param": 0},
+                                            {"at": 8, "param": 1},
+                                            {"at": 16, "param": 2},
+                                            {"at": 24, "param": 3},
+                                            {"at": 32, "param": 4},
+                                            {"at": 40, "param": 5},
+                                            {"at": 44, "u32": 0},
+                                            {"at": 48, "u64": 0},
+                                        ],
+                                    }
                                 }
-                            }
-                        ],
-                    },
-                ]
+                            ],
+                        },
+                    ]
+                },
             },
-        },
-    )
+        )
+    else:
+        mb.add_op(
+            "moe_uva_and_gpu_gate_up",
+            {
+                "params": [
+                    "in buffer<bf16>@vram",
+                    "inout state@vram_vmm",
+                    "in buffer<f32>@vram",
+                    "in buffer<u8>@vram",
+                    "out buffer<bf16>@vram",
+                    "in buffer<u8>@ram_pool",
+                    "in buffer<fp8e4m3>@ram_pool",
+                    "u32",
+                ],
+                "impl": {
+                    "launches": [
+                        {
+                            "module": "qwen4_moe",
+                            "entry": "moe_gpu_nvfp4_gate_up_m1",
+                            "params": ["bytes<72>"],
+                            "grid": [512, 1, 1],
+                            "block": [256, 1, 1],
+                            "when": {"var": "tokens", "max": 1},
+                            "args": [
+                                {
+                                    "pack": {
+                                        "size": 72,
+                                        "fields": [
+                                            {"at": 0, "param": 0},
+                                            {"at": 8, "param": 1},
+                                            {"at": 16, "param": 2},
+                                            {"at": 24, "param": 3},
+                                            {"at": 32, "param": 4},
+                                            {"at": 40, "param": 5},
+                                            {"at": 48, "param": 6},
+                                            {"at": 56, "param": 7},
+                                            {"at": 60, "u32": 0},
+                                            {"at": 64, "u64": 0},
+                                        ],
+                                    }
+                                }
+                            ],
+                        },
+                        {
+                            "module": "qwen4_moe",
+                            "entry": "moe_uva_gather_experts",
+                            "params": [
+                                "in buffer<u8>@ram_pool",
+                                "in buffer<fp8e4m3>@ram_pool",
+                                "inout state@vram_vmm",
+                                "in buffer<u8>@vram",
+                                "u32",
+                            ],
+                            "grid": [64, 1, 1],
+                            "block": [256, 1, 1],
+                            "when": {"var": "tokens", "min": 2},
+                            "args": [{"param": 5}, {"param": 6}, {"param": 1}, {"param": 3}, {"param": 7}],
+                        },
+                        {
+                            "module": "qwen4_moe",
+                            "entry": "moe_gpu_nvfp4_gate_up",
+                            "params": ["bytes<56>"],
+                            "grid": [512, 1, 1],
+                            "block": [256, 1, 1],
+                            "when": {"var": "tokens", "min": 2},
+                            "args": [
+                                {
+                                    "pack": {
+                                        "size": 56,
+                                        "fields": [
+                                            {"at": 0, "param": 0},
+                                            {"at": 8, "param": 1},
+                                            {"at": 16, "param": 2},
+                                            {"at": 24, "param": 3},
+                                            {"at": 32, "param": 4},
+                                            {"at": 40, "param": 7},
+                                            {"at": 44, "u32": 0},
+                                            {"at": 48, "u64": 0},
+                                        ],
+                                    }
+                                }
+                            ],
+                        },
+                    ]
+                },
+            },
+        )
     mb.add_op(
-        "moe_gpu_nvfp4_down",
+        "moe_gpu_nvfp4_down_combine",
         {
             "params": [
                 "in buffer<bf16>@vram",
                 "in state@vram_vmm",
                 "in buffer<f32>@vram",
                 "in buffer<u8>@vram",
-                "out buffer<f32>@vram",
+                "inout buffer<f32>@vram",
+                "in buffer<bf16>@vram",
+                "in buffer<bf16>@vram",
+                "in buffer<bf16>@vram",
+                "in buffer<f32>@mailbox",
+                "in buffer<u8>@mailbox",
+                "inout buffer<bf16>@vram",
+                "in buffer<f32>@vram",
+                "in buffer<f32>@vram",
+                "u32",
                 "u32",
             ],
             "impl": {
                 "launches": [
                     {
                         "module": "qwen4_moe",
-                        "entry": "moe_gpu_nvfp4_down_m2",
-                        "params": ["bytes<56>"],
-                        "grid": [256, 1, 1],
-                        "block": [256, 1, 1],
-                        "when": {"var": "tokens", "max": 2},
+                        "entry": "moe_gpu_nvfp4_down_combine_m1",
+                        "params": ["bytes<96>"],
+                        "grid": [512, 1, 1],
+                        "block": [128, 1, 1],
+                        "when": {"var": "tokens", "max": 1},
                         "args": [
                             {
                                 "pack": {
-                                    "size": 56,
+                                    "size": 96,
                                     "fields": [
                                         {"at": 0, "param": 0},
                                         {"at": 8, "param": 1},
                                         {"at": 16, "param": 2},
                                         {"at": 24, "param": 3},
-                                        {"at": 32, "param": 4},
-                                        {"at": 40, "param": 5},
-                                        {"at": 44, "u32": 0},
-                                        {"at": 48, "u64": 0},
+                                        {"at": 32, "param": 12},
+                                        {"at": 40, "param": 6},
+                                        {"at": 48, "param": 7},
+                                        {"at": 56, "param": 8},
+                                        {"at": 64, "param": 9},
+                                        {"at": 72, "param": 10},
+                                        {"at": 80, "param": 11},
+                                        {"at": 88, "param": 13},
+                                        {"at": 92, "u32": 0},
                                     ],
                                 }
                             }
@@ -6104,9 +6600,9 @@ def generate_qwen4_manifest(
                         "module": "qwen4_moe",
                         "entry": "moe_gpu_nvfp4_down",
                         "params": ["bytes<56>"],
-                        "grid": [128, 1, 1],
+                        "grid": [512, 1, 1],
                         "block": [256, 1, 1],
-                        "when": {"var": "tokens", "min": 3},
+                        "when": {"var": "tokens", "min": 2},
                         "args": [
                             {
                                 "pack": {
@@ -6117,9 +6613,37 @@ def generate_qwen4_manifest(
                                         {"at": 16, "param": 2},
                                         {"at": 24, "param": 3},
                                         {"at": 32, "param": 4},
-                                        {"at": 40, "param": 5},
+                                        {"at": 40, "param": 13},
                                         {"at": 44, "u32": 0},
                                         {"at": 48, "u64": 0},
+                                    ],
+                                }
+                            }
+                        ],
+                    },
+                    {
+                        "module": "qwen4_moe",
+                        "entry": "moe_combine_shared_hc",
+                        "params": ["bytes<80>"],
+                        "grid": ["tokens", 4, 1],
+                        "block": [256, 1, 1],
+                        "when": {"var": "tokens", "min": 2},
+                        "args": [
+                            {
+                                "pack": {
+                                    "size": 80,
+                                    "fields": [
+                                        {"at": 0, "param": 5},
+                                        {"at": 8, "param": 6},
+                                        {"at": 16, "param": 7},
+                                        {"at": 24, "param": 4},
+                                        {"at": 32, "param": 8},
+                                        {"at": 40, "param": 3},
+                                        {"at": 48, "param": 9},
+                                        {"at": 56, "param": 10},
+                                        {"at": 64, "param": 11},
+                                        {"at": 72, "param": 14},
+                                        {"at": 76, "u32": 0},
                                     ],
                                 }
                             }
@@ -7210,6 +7734,15 @@ def generate_qwen4_manifest(
             "args": [
                 {"buf": "gemm_sync_cnt"},
                 {"u32": 64},
+            ],
+        },
+        {
+            "label": "init_gdn_vsplit_sync",
+            "op": "init_zero_u32",
+            "preserve_on_reset": True,
+            "args": [
+                {"buf": "gdn_vsplit_sync"},
+                {"u32": 256},
             ],
         },
         {

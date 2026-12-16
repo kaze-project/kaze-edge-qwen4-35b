@@ -4293,6 +4293,32 @@ template <int KV_MODE> __device__ __forceinline__ void qsa_sparse_gqa_attn_mma_i
     uint32_t h_odd = h_even + 1u;
     uint32_t h_base = kh * 8u;
 
+    int32_t q_pos = a.position[t];
+    if (q_pos < 0) {
+        q_pos = 0;
+    }
+    if (static_cast<uint32_t>(q_pos) >= a.max_context) {
+        q_pos = static_cast<int32_t>(a.max_context - 1u);
+    }
+    int32_t topk_cnt = a.topk_counts[t];
+    uint32_t total_kv_chk = static_cast<uint32_t>(q_pos + 1);
+    uint32_t tail_cnt_chk = total_kv_chk & 3u;
+    uint32_t total_grp_chk =
+        (topk_cnt > 0)
+            ? ((topk_cnt > static_cast<int32_t>(kQsaGroupBudget)) ? kQsaGroupBudget : static_cast<uint32_t>(topk_cnt))
+            : (total_kv_chk >> 2u);
+    uint32_t n_tiles_chk = (total_grp_chk + 3u) >> 2u;
+    uint32_t tps_chk = (n_tiles_chk + gridDim.z - 1u) / gridDim.z;
+    if (gridDim.z > 1u && split_id * tps_chk >= n_tiles_chk && !(split_id == 0u && tail_cnt_chk > 0u)) {
+        if (tid < 8u) {
+            uint64_t slot_idx = static_cast<uint64_t>(t) * gridDim.z + split_id;
+            uint64_t sh = slot_idx * kQsaQHeads + (h_base + tid);
+            a.partial_ml[sh * 2u + 0u] = -1e30f;
+            a.partial_ml[sh * 2u + 1u] = 0.0f;
+        }
+        return;
+    }
+
     // Load all 8 Q heads [8, 256] BF16 into `s_q[0..1][0..7][0..127]` via 2 coalesced uint4/thread.
     {
         const __nv_bfloat16* q_tok_base = a.q_in + (static_cast<uint64_t>(t) * kQsaQHeads + h_base) * kQsaHeadDim;
@@ -4304,15 +4330,6 @@ template <int KV_MODE> __device__ __forceinline__ void qsa_sparse_gqa_attn_mma_i
             *reinterpret_cast<const uint4*>(q_tok_base + static_cast<uint64_t>(qh) * kQsaHeadDim + 128u + qc);
     }
 
-    int32_t q_pos = a.position[t];
-    if (q_pos < 0) {
-        q_pos = 0;
-    }
-    if (static_cast<uint32_t>(q_pos) >= a.max_context) {
-        q_pos = static_cast<int32_t>(a.max_context - 1u);
-    }
-
-    int32_t topk_cnt = a.topk_counts[t];
     uint32_t n_grp = 0u;
     if (topk_cnt > 0) {
         n_grp = (topk_cnt > static_cast<int32_t>(kQsaGroupBudget)) ? kQsaGroupBudget : static_cast<uint32_t>(topk_cnt);
