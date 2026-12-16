@@ -4300,7 +4300,7 @@ template <int KV_MODE> __device__ __forceinline__ void qsa_sparse_gqa_attn_mma_i
     if (static_cast<uint32_t>(q_pos) >= a.max_context) {
         q_pos = static_cast<int32_t>(a.max_context - 1u);
     }
-    int32_t topk_cnt = a.topk_counts[t];
+    int32_t topk_cnt = (static_cast<uint32_t>(q_pos + 1) > kQsaGroupBudget * kQsaCompressRatio) ? a.topk_counts[t] : 0;
     uint32_t total_kv_chk = static_cast<uint32_t>(q_pos + 1);
     uint32_t tail_cnt_chk = total_kv_chk & 3u;
     uint32_t total_grp_chk =
@@ -4355,6 +4355,7 @@ template <int KV_MODE> __device__ __forceinline__ void qsa_sparse_gqa_attn_mma_i
     float l_e = 0.0f;
     float m_o = -1e30f;
     float l_o = 0.0f;
+    bool single_warp = true;
 
     uint32_t num_seqs = (a.seqs > 0u) ? a.seqs : 1u;
     uint32_t seq_idx =
@@ -4411,6 +4412,7 @@ template <int KV_MODE> __device__ __forceinline__ void qsa_sparse_gqa_attn_mma_i
         if (s_hi > n_tiles) {
             s_hi = n_tiles;
         }
+        single_warp = (s_hi <= s_lo + 1u);
         bool has_tail = (split_id == 0u && warp == 0u && tail_cnt > 0u);
 
         uint32_t norm_cnt = (s_lo + warp < s_hi) ? (((s_hi - 1u - (s_lo + warp)) >> 2u) + 1u) : 0u;
@@ -4807,6 +4809,34 @@ template <int KV_MODE> __device__ __forceinline__ void qsa_sparse_gqa_attn_mma_i
         }
     }
 
+    // Fast path when at most 1 warp (warp 0) ran tiles in this split (`s_hi <= s_lo + 1u`, true for ALL ctx <= 512
+    // at split_k=32!): bypass 32 KiB SMEM `merge_acc`, CTA barrier, and 4-warp expf merge completely (bit-exact!).
+    if (gridDim.z > 1u && single_warp) {
+        if (warp == 0u) {
+            uint64_t slot_idx = static_cast<uint64_t>(t) * gridDim.z + split_id;
+            uint64_t sh_e = slot_idx * kQsaQHeads + (h_base + h_even);
+            uint64_t sh_o = slot_idx * kQsaQHeads + (h_base + h_odd);
+            float* acc_e = a.partial_acc + sh_e * kQsaHeadDim;
+            float* acc_o = a.partial_acc + sh_o * kQsaHeadDim;
+#pragma unroll
+            for (uint32_t mt = 0u; mt < 16u; ++mt) {
+                uint32_t d0_w = mt * 16u + group_id;
+                uint32_t d1_w = d0_w + 8u;
+                acc_e[d0_w] = o0[mt];
+                acc_o[d0_w] = o1[mt];
+                acc_e[d1_w] = o2[mt];
+                acc_o[d1_w] = o3[mt];
+            }
+            if (group_id == 0u) {
+                a.partial_ml[sh_e * 2u + 0u] = m_e;
+                a.partial_ml[sh_e * 2u + 1u] = l_e;
+                a.partial_ml[sh_o * 2u + 0u] = m_o;
+                a.partial_ml[sh_o * 2u + 1u] = l_o;
+            }
+        }
+        return;
+    }
+
     // Barrier before reusing `s_u` union as `merge_acc[4][8][256]`.
     __syncthreads();
     if (group_id == 0u) {
@@ -5064,7 +5094,7 @@ template <int KV_MODE> __device__ __forceinline__ void qsa_sparse_gqa_prefill_mm
             if (static_cast<uint32_t>(qp) >= a.max_context) {
                 qp = static_cast<int32_t>(a.max_context - 1u);
             }
-            int32_t tc = a.topk_counts[t];
+            int32_t tc = (static_cast<uint32_t>(qp + 1) > kQsaGroupBudget * kQsaCompressRatio) ? a.topk_counts[t] : 0;
             uint32_t ng = 0u;
             if (tc > 0) {
                 ng = (tc > static_cast<int32_t>(kQsaGroupBudget)) ? kQsaGroupBudget : static_cast<uint32_t>(tc);

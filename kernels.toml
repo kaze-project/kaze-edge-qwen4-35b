@@ -45,7 +45,7 @@ avx512_vnni = ["\\bvdpbf16ps\\b", "\\bvcvtne2ps2bf16\\b", "\\bvcvtneps2bf16\\b",
 avx512_bf16 = ["\\btdpbf16ps\\b", "\\btdpbssd\\b"]
 
 [cuda_kernels.qwen4_core]
-sha256 = { sm_89 = "c45add1dc0d70d9cf98e31c2d9382ba3bd5b3ed9b71e1f69d5292082c778143b" }
+sha256 = { sm_89 = "9ddd4048018a56c1262fa4997c24fb37f779670fd8b28367f873d54db791e94c" }
 source = "kernels/cuda/qwen4_core.cu"
 includes = ["kernels/cpu"]
 entries = [
@@ -64,7 +64,7 @@ entries = [
 ]
 
 [cuda_kernels.qwen4_gdn]
-sha256 = { sm_89 = "f9a59b407814125d30b0ce352878391ec3544bffe58b150409804f7f8b3063cc" }
+sha256 = { sm_89 = "385096ab7a148834cbcf9d3ada293fea2aef3e2b16b3465b0fdd1e3c1f9c4adf" }
 source = "kernels/cuda/qwen4_gdn.cu"
 includes = ["kernels/cpu"]
 entries = [
@@ -73,7 +73,7 @@ entries = [
 ]
 
 [cuda_kernels.qwen4_qsa]
-sha256 = { sm_89 = "cefea4e6ae2ff6785e3f79d50baa197ceb52aece46e999b87430461da8d3283b" }
+sha256 = { sm_89 = "f8a91ffae63dba7aeceaeb1619a658fdf4f454cc3f78235943e18ad86158c58b" }
 source = "kernels/cuda/qwen4_qsa.cu"
 includes = ["kernels/cpu"]
 entries = [
@@ -84,7 +84,7 @@ entries = [
 ]
 
 [cuda_kernels.qwen4_moe]
-sha256 = { sm_89 = "dc7683f6c2ec98158844a0fe103b63a8d64dd553c749e30086ab6fc5a3355c54" }
+sha256 = { sm_89 = "4cc1e3baa5a4bc42d10b421f149d8b511f5a97e73b2c8e1832f693a890a37579" }
 source = "kernels/cuda/qwen4_moe.cu"
 includes = ["kernels/cpu"]
 entries = [
@@ -99,7 +99,7 @@ entries = [
 ]
 
 [cuda_kernels.qwen4_dflash2]
-sha256 = { sm_89 = "4115e5cd67dd581a27b9023bce3dfe02b2fb327e752e315421f87eef98e208c2" }
+sha256 = { sm_89 = "7c4fe277a6056ee35b54f414973a1524f665dd926e647fb2145a149e18f69975" }
 source = "kernels/cuda/qwen4_dflash2.cu"
 includes = ["kernels/cpu"]
 entries = [
@@ -124,7 +124,7 @@ entries = [
 ]
 
 [cpu_kernels.qwen4_moe_cpu]
-sha256 = { avx512_vnni = "086b26d8c5c936cad45347bea0f141516198af5e4feea55e381cd06204b17a63" }
+sha256 = { avx512_vnni = "0528649b1da72753ed62b81cdf9786faaac7f68e02b055767cd79c5f8086996a" }
 source = "kernels/cpu/qwen4_moe_cpu.c"
 entries = ["kern_cpu_qwen4_moe_nvfp4"]
 abi = "cpu_cabi"

@@ -16,8 +16,8 @@ extern "C" {
 #define QWEN4_SHARED_INTER 512u
 #define QWEN4_NUM_EXPERTS 256u
 #define QWEN4_TOP_K 8u
-#define QWEN4_MAX_TOKENS 1024u
-#define QWEN4_MAX_ASSIGN (QWEN4_MAX_TOKENS * QWEN4_TOP_K) // 8192
+#define QWEN4_MAX_TOKENS 2048u
+#define QWEN4_MAX_ASSIGN (QWEN4_MAX_TOKENS * QWEN4_TOP_K) // 16384
 #define QWEN4_VOCAB_SIZE 248320u
 #define QWEN4_EOS_TOKEN_ID 248044LL
 
@@ -55,7 +55,7 @@ typedef struct Qwen4CpuExpertTask {
 } Qwen4CpuExpertTask;
 
 // Host-mapped plan written by GPU `moe_plan_and_publish` and read by `kern_cpu_qwen4_moe_nvfp4`.
-// Total size = 16 + 256*16 + 8192*4*3 + 8192 + 48 = 110,656 bytes (64B aligned).
+// Total size = 16 + 256*16 + 16384*4*3 + 16384 + 48 = 217,152 bytes (64B aligned).
 typedef struct Qwen4CpuMoePlan {
     uint32_t layer;
     uint32_t tokens;
@@ -78,7 +78,7 @@ typedef struct Qwen4GpuExpertTask {
 } Qwen4GpuExpertTask;
 
 // Device-side plan written by GPU `moe_plan_and_publish` and consumed by GPU gather/MoE/combine.
-// Total size = 16 + 256*4*2 + 256*16 + 8192*12 + 8192 + 48 = 112,704 bytes (64B aligned).
+// Total size = 16 + 256*4*2 + 256*16 + 16384*12 + 16384 + 48 = 219,200 bytes (64B aligned).
 typedef struct Qwen4GpuMoePlan {
     uint32_t num_fetch;
     uint32_t num_gpu_experts;
@@ -109,15 +109,15 @@ typedef struct Qwen4CpuMoeArgs {
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(Qwen4CpuExpertTask) == 16u, "Qwen4CpuExpertTask size mismatch");
-_Static_assert(sizeof(Qwen4CpuMoePlan) == 110656u, "Qwen4CpuMoePlan size mismatch");
+_Static_assert(sizeof(Qwen4CpuMoePlan) == 217152u, "Qwen4CpuMoePlan size mismatch");
 _Static_assert(sizeof(Qwen4GpuExpertTask) == 16u, "Qwen4GpuExpertTask size mismatch");
-_Static_assert(sizeof(Qwen4GpuMoePlan) == 112704u, "Qwen4GpuMoePlan size mismatch");
+_Static_assert(sizeof(Qwen4GpuMoePlan) == 219200u, "Qwen4GpuMoePlan size mismatch");
 _Static_assert(sizeof(Qwen4CpuMoeArgs) == 72u, "Qwen4CpuMoeArgs size mismatch");
 #elif defined(__cplusplus) && __cplusplus >= 201103L
 static_assert(sizeof(Qwen4CpuExpertTask) == 16u, "Qwen4CpuExpertTask size mismatch");
-static_assert(sizeof(Qwen4CpuMoePlan) == 110656u, "Qwen4CpuMoePlan size mismatch");
+static_assert(sizeof(Qwen4CpuMoePlan) == 217152u, "Qwen4CpuMoePlan size mismatch");
 static_assert(sizeof(Qwen4GpuExpertTask) == 16u, "Qwen4GpuExpertTask size mismatch");
-static_assert(sizeof(Qwen4GpuMoePlan) == 112704u, "Qwen4GpuMoePlan size mismatch");
+static_assert(sizeof(Qwen4GpuMoePlan) == 219200u, "Qwen4GpuMoePlan size mismatch");
 static_assert(sizeof(Qwen4CpuMoeArgs) == 72u, "Qwen4CpuMoeArgs size mismatch");
 #endif
 

@@ -483,7 +483,11 @@ def test_dflash_selector_stoch_and_adaptive(cu: CudaDriver, rng: np.random.Gener
         )
         launch_pack(cu, "qwen4_dflash2", "dflash_selector_walk_stoch", (1, 1, 1), (SEL_RANK, 1, 1), pack_adapt)
         cu.synchronize()
-        assert int(np.frombuffer(cu.copy_dtoh(d_active_k, 4), dtype=np.int32)[0]) == 1
+        ak_flat = int(np.frombuffer(cu.copy_dtoh(d_active_k, 4), dtype=np.int32)[0])
+        if tv_a > 0.0:
+            assert 1 <= ak_flat <= 3, f"expected trimmed T>0 active_k <= 3 on flat logits, got {ak_flat}"
+        else:
+            assert ak_flat == 1, f"expected T=0 active_k == 1 on flat logits, got {ak_flat}"
 
         peaked = np.full((PRED_ROWS, TOP_K16), -20.0, dtype=np.float32)
         peaked[:, 0] = 20.0
@@ -515,8 +519,8 @@ def test_dflash_verify_lossless_speculative(cu: CudaDriver, rng: np.random.Gener
     d_ak = cu.alloc(4)
     d_pred = cu.alloc(BLOCK * 8)
     d_acc = cu.alloc(BLOCK * 4)
-    d_ws_max = cu.alloc(BLOCK * 32 * 4)
-    d_ws_id = cu.alloc(BLOCK * 16 * 4)
+    d_ws_max = cu.alloc(BLOCK * 544 * 4)
+    d_ws_id = cu.alloc(BLOCK * 544 * 4)
     d_done = cu.alloc(BLOCK * 4)
     d_out_toks = cu.alloc(BLOCK * 8)
     d_nacc = cu.alloc(4)
@@ -583,6 +587,7 @@ def test_dflash_verify_lossless_speculative(cu: CudaDriver, rng: np.random.Gener
     lossless_cases = [
         ("unconstrained_t08", t_logits, draft_cids, q_probs, 0.8, 0, 1.0, 0.0),
         ("filtered_minp_topk_topp", t_logits, draft_cids, q_probs, 0.7, 16, 0.90, 0.02),
+        ("fast_topk20_topp95_t1", t_logits, draft_cids, q_probs, 1.0, 20, 0.95, 0.0),
         ("large_support_1024_flat", flat_t, flat_draft_cids, flat_q, 1.0, 1024, 0.95, 0.0),
     ]
 
@@ -703,6 +708,7 @@ def test_active_k_kernel_parity(cu: CudaDriver, rng: np.random.Generator) -> Non
             0,
         )
 
+    d_vsync = cu.alloc(320 * 4)
     for k in (2, 5, 8):
         cu.copy_htod(d_ak, np.array([k], dtype=np.int32).tobytes())
         launch_pack(cu, "qwen4_gdn", "gdn_recurrence_vsplit_f32", (v_heads, 4, 1), (256, 1, 1), make_gdn_pack(d_out_ref, k))
@@ -713,6 +719,34 @@ def test_active_k_kernel_parity(cu: CudaDriver, rng: np.random.Generator) -> Non
         ref = np.frombuffer(cu.copy_dtoh(d_out_ref, k * v_heads * v_dim * 2), dtype=np.uint16)
         got = np.frombuffer(cu.copy_dtoh(d_out_ak, k * v_heads * v_dim * 2), dtype=np.uint16)
         assert np.array_equal(got, ref), f"gdn_recurrence_vsplit_f32_ak mismatch at k={k}"
+
+        # Fused `gdn_recurrence_vsplit_f32_gated_ak` bit-exact parity vs unfused `vsplit + gdn_rmsnorm_gated` + sync self-reset!
+        cu.launch(
+            "qwen4_gdn",
+            "gdn_rmsnorm_gated",
+            (k, v_heads, 1),
+            (32, 1, 1),
+            [
+                ctypes.c_uint64(d_out_ref),
+                ctypes.c_uint64(d_in + conv_dim * 2),
+                ctypes.c_uint64(d_nw),
+                ctypes.c_uint32(k),
+                ctypes.c_uint32(in_all),
+            ],
+        )
+        cu.launch(
+            "qwen4_gdn",
+            "gdn_recurrence_vsplit_f32_gated_ak",
+            (v_heads, 4, 1),
+            (256, 1, 1),
+            [arg_p, ctypes.c_uint64(d_ak), ctypes.c_uint64(d_vsync)],
+        )
+        cu.synchronize()
+        ref_g = np.frombuffer(cu.copy_dtoh(d_out_ref, k * v_heads * v_dim * 2), dtype=np.uint16)
+        got_g = np.frombuffer(cu.copy_dtoh(d_out_ak, k * v_heads * v_dim * 2), dtype=np.uint16)
+        assert np.array_equal(got_g, ref_g), f"gdn_recurrence_vsplit_f32_gated_ak mismatch at k={k}"
+        sync_after = np.frombuffer(cu.copy_dtoh(d_vsync, 320 * 4), dtype=np.uint32)
+        assert np.all(sync_after == 0), f"vsplit_sync not self-reset after gated_ak k={k}: {np.nonzero(sync_after)}"
 
     # 2. `moe_topk_plan_and_publish_ak` vs `moe_topk_plan_and_publish`
     num_exp = 256
@@ -735,10 +769,10 @@ def test_active_k_kernel_parity(cu: CudaDriver, rng: np.random.Generator) -> Non
     d_slu2 = cu.alloc(1024 * 8)
     d_clk1 = cu.alloc(16)
     d_clk2 = cu.alloc(16)
-    d_gplan1 = cu.alloc(65536)
-    d_gplan2 = cu.alloc(65536)
-    d_cplan1 = cu.alloc(65536)
-    d_cplan2 = cu.alloc(65536)
+    d_gplan1 = cu.alloc(219200)
+    d_gplan2 = cu.alloc(219200)
+    d_cplan1 = cu.alloc(217152)
+    d_cplan2 = cu.alloc(217152)
     d_iox1 = cu.alloc(BLOCK * hidden * 2)
     d_iox2 = cu.alloc(BLOCK * hidden * 2)
     d_done1 = cu.alloc(64)
@@ -848,7 +882,7 @@ def test_draft_head_and_topk16_parity(cu: CudaDriver, rng: np.random.Generator) 
 
     x = round_bf16(rng.normal(0.0, 0.3, size=(tokens, k_dim)).astype(np.float32))
     w_q8 = rng.integers(-64, 65, size=(full_vocab, k_dim), dtype=np.int8)
-    w_sc = rng.uniform(0.005, 0.02, size=(k_dim // 128, full_vocab)).astype(np.float32)
+    w_sc = f32_to_bf16_u16(rng.uniform(0.005, 0.02, size=(k_dim // 128, full_vocab)).astype(np.float32))
 
     d_x = cu.alloc(x.size * 2, zero=False)
     cu.copy_htod(d_x, f32_to_bf16_u16(x).tobytes())

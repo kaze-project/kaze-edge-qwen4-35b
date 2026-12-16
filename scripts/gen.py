@@ -64,8 +64,8 @@ PLE_TOTAL_ROWS = PLE_SHARDS * PLE_SHARD_ROWS  # 160,003,584
 PLE_ROW_BYTES = 128
 PLE_RAM_THRESHOLD_MIB = 65536  # >= 64 GiB host RAM -> keep 19.07 GiB w.ple.table RAM-resident (with ssd_ro overflow)
 
-GPU_PLAN_BYTES = 112704
-CPU_PLAN_BYTES = 110656
+GPU_PLAN_BYTES = 219200
+CPU_PLAN_BYTES = 217152
 
 # Stage 2 DFlash2 speculative drafter constants (`Qwen4-35B-A3B-Dflash2`).
 DFLASH_BLOCK = 8
@@ -576,7 +576,7 @@ def add_hc_calls(
                     {"buf": "hc_low"},
                     {"buf": f"{w_prefix}.up"},
                     {"buf": f"{w_prefix}.up.scale"},
-                    {"buf": "hc_up"},
+                    {"buf": "gdn_qkv_conv"},
                     {"buf": "act_q8"},
                     {"buf": "act_q8_scale"},
                     tok_arg,
@@ -594,7 +594,7 @@ def add_hc_calls(
                 "args": [
                     {"buf": "hc_low"},
                     {"buf": f"{w_prefix}.up"},
-                    {"buf": "hc_up"},
+                    {"buf": "gdn_qkv_conv"},
                     tok_arg,
                     {"constant": "HC_HIDDEN"},
                     {"constant": "HC_LOWRANK"},
@@ -609,7 +609,7 @@ def add_hc_calls(
                 "lane": 0,
                 "args": [
                     {"buf": "h_normed"},
-                    {"buf": "hc_up"},
+                    {"buf": "gdn_qkv_conv"},
                     {"buf": f"{w_prefix}.inject"},
                     {"buf": "x_mixed"},
                     {"buf": "inj_w"},
@@ -625,7 +625,7 @@ def add_hc_calls(
                 "lane": 0,
                 "args": [
                     {"buf": "h_normed"},
-                    {"buf": "hc_up"},
+                    {"buf": "gdn_qkv_conv"},
                     {"buf": "x_mixed"},
                     tok_arg,
                 ],
@@ -928,8 +928,6 @@ def build_step_calls(
         "op": "embed_expand_4x",
         "lane": 0,
     }
-    if update_max_ctx_on_embed:
-        embed_call["update_on"] = ["max_ctx"]
     embed_call["args"] = [
         {"buf": tok_buf},
         {"buf": "w.embed"},
@@ -995,35 +993,25 @@ def build_step_calls(
                     ],
                 }
             )
-            calls.append(
-                {
-                    "label": "l1.ple.key_proj",
-                    "op": gemm_op,
-                    "lane": 0,
-                    "args": [
-                        {"buf": "ple_emb"},
-                        {"buf": "w.ple.key_proj"},
-                        {"buf": "ple_key"},
-                        tok_arg,
-                        {"constant": "HC_HIDDEN"},
-                        {"constant": "HIDDEN"},
-                    ],
-                }
+            add_dense_gemm(
+                "l1.ple.key_proj",
+                "ple_emb",
+                "w.ple.key_proj",
+                "gdn_in_all",
+                tok_arg,
+                "HC_HIDDEN",
+                "HIDDEN",
+                use_q8_hc,
             )
-            calls.append(
-                {
-                    "label": "l1.ple.val_proj",
-                    "op": gemm_op,
-                    "lane": 0,
-                    "args": [
-                        {"buf": "ple_emb"},
-                        {"buf": "w.ple.value_proj"},
-                        {"buf": "ple_val"},
-                        tok_arg,
-                        {"constant": "HIDDEN"},
-                        {"constant": "HIDDEN"},
-                    ],
-                }
+            add_dense_gemm(
+                "l1.ple.val_proj",
+                "ple_emb",
+                "w.ple.value_proj",
+                "ple_val",
+                tok_arg,
+                "HIDDEN",
+                "HIDDEN",
+                use_q8_hc,
             )
             calls.append(
                 {
@@ -1031,13 +1019,13 @@ def build_step_calls(
                     "op": "ple_gate_norm",
                     "lane": 0,
                     "args": [
-                        {"buf": "ple_key"},
+                        {"buf": "gdn_in_all"},
                         {"buf": "h_streams"},
                         {"buf": "ple_val"},
                         {"buf": "w.ple.norm_key"},
                         {"buf": "w.ple.norm_query"},
                         {"buf": "w.ple.norm_conv"},
-                        {"buf": "ple_gv"},
+                        {"buf": "gdn_qkv_conv"},
                         {"buf": "ple_gv_norm"},
                         tok_arg,
                     ],
@@ -1049,7 +1037,7 @@ def build_step_calls(
                     "op": "ple_dilated_conv_add",
                     "lane": 0,
                     "args": [
-                        {"buf": "ple_gv"},
+                        {"buf": "gdn_qkv_conv"},
                         {"buf": "ple_gv_norm"},
                         {"buf": "w.ple.conv1d"},
                         {"buf": "position"},
@@ -1197,8 +1185,8 @@ def build_step_calls(
                             {"u32": gdn_idx},
                             tok_arg,
                             {"u32": commit_state},
-                            *(({"buf": "gdn_wy_ws"},) if is_prefill else ()),
-                            *(({"buf": "d_active_k"},) if stage_for_spec_commit else ()),
+                            *(({"buf": "gpu_slot_out"},) if is_prefill else ()),
+                            *(({"buf": "d_active_k"}, {"buf": "gdn_vsplit_sync"}) if stage_for_spec_commit else ()),
                         ],
                     }
                 )
@@ -1239,7 +1227,7 @@ def build_step_calls(
                     f"l{layer}.gdn.out_proj",
                     "gdn_out",
                     f"w.l{layer}.gdn.out_proj",
-                    "block_out",
+                    "gdn_qkv_conv",
                     tok_arg,
                     "HIDDEN",
                     "GDN_V_DIM",
@@ -1248,44 +1236,47 @@ def build_step_calls(
             gdn_idx += 1
         else:
             # ---- Qwen Sparse Attention (QSA) ----
+            qkv_idx_proj_idx = len(calls)
             add_dense_gemm(
                 f"l{layer}.qsa.qkv_idx_proj",
                 "x_mixed",
                 f"w.l{layer}.qsa.qkv_idx",
-                "qsa_qkv_idx",
+                "gdn_in_all",
                 tok_arg,
                 "QSA_QKV_IDX",
                 "HIDDEN",
                 fp8_qsa,
             )
-            calls.append(
-                {
-                    "label": f"l{layer}.qsa.qk_norm_rope",
-                    "op": "qsa_qk_norm_rope_cache_ak" if stage_for_spec_commit else "qsa_qk_norm_rope_cache",
-                    "lane": 0,
-                    "args": [
-                        {"buf": "qsa_qkv_idx"},
-                        {"buf": "qsa_qkv_idx", "offset": QSA_Q_OUT * 2},
-                        {"buf": "qsa_qkv_idx", "offset": (QSA_Q_OUT + QSA_KV_OUT) * 2},
-                        {"buf": f"w.l{layer}.qsa.q_norm"},
-                        {"buf": f"w.l{layer}.qsa.k_norm"},
-                        {"buf": "position"},
-                        {"buf": "slot"},
-                        {"state": "kv_cache"},
-                        {"state": "kv_cache"},
-                        {"buf": "kv_cap"},
-                        {"buf": "qsa_q"},
-                        {"buf": "qsa_gate"},
-                        {"u32": qsa_idx},
-                        tok_arg,
-                        {"buf": "token_to_seq"},
-                        {"buf": "seq_len"},
-                        {"buf": "page_table"},
-                        {"u32": 1} if stage_for_spec_commit else {"var": "seqs"},
-                        *(({"buf": "d_active_k"},) if stage_for_spec_commit else ()),
-                    ],
-                }
-            )
+            qk_norm_idx = len(calls)
+            qk_norm_call: dict[str, Any] = {
+                "label": f"l{layer}.qsa.qk_norm_rope",
+                "op": "qsa_qk_norm_rope_cache_ak" if stage_for_spec_commit else "qsa_qk_norm_rope_cache",
+                "lane": 0 if is_prefill else 1,
+                "args": [
+                    {"buf": "gdn_in_all"},
+                    {"buf": "gdn_in_all", "offset": QSA_Q_OUT * 2},
+                    {"buf": "gdn_in_all", "offset": (QSA_Q_OUT + QSA_KV_OUT) * 2},
+                    {"buf": f"w.l{layer}.qsa.q_norm"},
+                    {"buf": f"w.l{layer}.qsa.k_norm"},
+                    {"buf": "position"},
+                    {"buf": "slot"},
+                    {"state": "kv_cache"},
+                    {"state": "kv_cache"},
+                    {"buf": "kv_cap"},
+                    {"buf": "gdn_qkv_conv"},
+                    {"buf": "h_normed"},
+                    {"u32": qsa_idx},
+                    tok_arg,
+                    {"buf": "token_to_seq"},
+                    {"buf": "seq_len"},
+                    {"buf": "page_table"},
+                    {"u32": 1} if stage_for_spec_commit else {"var": "seqs"},
+                    *(({"buf": "d_active_k"},) if stage_for_spec_commit else ()),
+                ],
+            }
+            if not is_prefill:
+                qk_norm_call["after"] = [qkv_idx_proj_idx]
+            calls.append(qk_norm_call)
             qsa_idx_off = (QSA_Q_OUT + 2 * QSA_KV_OUT) * 2
             if stage_for_spec_commit:
                 calls.append(
@@ -1294,7 +1285,7 @@ def build_step_calls(
                         "op": "qsa_indexer_update_k_stage",
                         "lane": 0,
                         "args": [
-                            {"buf": "qsa_qkv_idx", "offset": qsa_idx_off},
+                            {"buf": "gdn_in_all", "offset": qsa_idx_off},
                             {"buf": f"w.l{layer}.qsa.idx_k_norm"},
                             {"buf": "position"},
                             {"buf": "slot"},
@@ -1318,7 +1309,7 @@ def build_step_calls(
                         "op": "qsa_indexer_update_k",
                         "lane": 0,
                         "args": [
-                            {"buf": "qsa_qkv_idx", "offset": qsa_idx_off},
+                            {"buf": "gdn_in_all", "offset": qsa_idx_off},
                             {"buf": f"w.l{layer}.qsa.idx_k_norm"},
                             {"buf": "position"},
                             {"buf": "slot"},
@@ -1339,17 +1330,21 @@ def build_step_calls(
             calls.append(
                 {
                     "label": f"l{layer}.qsa.idx_topk",
-                    "op": "qsa_indexer_score_topk_ak" if stage_for_spec_commit else "qsa_indexer_score_topk",
+                    "op": (
+                        "qsa_indexer_score_topk_prefill"
+                        if is_prefill
+                        else ("qsa_indexer_score_topk_ak" if stage_for_spec_commit else "qsa_indexer_score_topk")
+                    ),
                     "lane": 0,
                     "args": [
-                        {"buf": "qsa_qkv_idx", "offset": qsa_idx_off},
+                        {"buf": "gdn_in_all", "offset": qsa_idx_off},
                         {"buf": f"w.l{layer}.qsa.idx_q_norm"},
                         {"buf": "position"},
                         {"buf": "slot"},
                         {"state": "qsa_idx_cache"},
                         {"state": "qsa_idx_cache"},
                         {"buf": "idx_cap"},
-                        {"buf": "qsa_scores"},
+                        {"buf": "gpu_slot_out"},
                         {"buf": "qsa_topk_groups"},
                         {"buf": "qsa_topk_counts"},
                         {"u32": qsa_idx},
@@ -1363,36 +1358,37 @@ def build_step_calls(
                     ],
                 }
             )
-            calls.append(
-                {
-                    "label": f"l{layer}.qsa.sparse_attn",
-                    "op": (
-                        "qsa_sparse_gqa_attn_and_gate_prefill"
-                        if is_prefill
-                        else ("qsa_sparse_gqa_attn_and_gate_ak" if stage_for_spec_commit else "qsa_sparse_gqa_attn_and_gate")
-                    ),
-                    "lane": 0,
-                    "args": [
-                        {"buf": "qsa_q"},
-                        {"buf": "qsa_gate"},
-                        {"state": "kv_cache"},
-                        {"state": "kv_cache"},
-                        {"buf": "kv_cap"},
-                        {"buf": "position"},
-                        {"buf": "slot"},
-                        {"buf": "qsa_topk_groups"},
-                        {"buf": "qsa_topk_counts"},
-                        {"buf": "qsa_attn_out"},
-                        {"u32": qsa_idx},
-                        tok_arg,
-                        {"buf": "token_to_seq"},
-                        {"buf": "seq_len"},
-                        {"buf": "page_table"},
-                        {"u32": 1} if stage_for_spec_commit else {"var": "seqs"},
-                        *(({"buf": "d_active_k"},) if stage_for_spec_commit else ()),
-                    ],
-                }
-            )
+            sparse_attn_call: dict[str, Any] = {
+                "label": f"l{layer}.qsa.sparse_attn",
+                "op": (
+                    "qsa_sparse_gqa_attn_and_gate_prefill"
+                    if is_prefill
+                    else ("qsa_sparse_gqa_attn_and_gate_ak" if stage_for_spec_commit else "qsa_sparse_gqa_attn_and_gate")
+                ),
+                "lane": 0,
+                "args": [
+                    {"buf": "gdn_qkv_conv"},
+                    {"buf": "h_normed"},
+                    {"state": "kv_cache"},
+                    {"state": "kv_cache"},
+                    {"buf": "kv_cap"},
+                    {"buf": "position"},
+                    {"buf": "slot"},
+                    {"buf": "qsa_topk_groups"},
+                    {"buf": "qsa_topk_counts"},
+                    {"buf": "gdn_out"},
+                    {"u32": qsa_idx},
+                    tok_arg,
+                    {"buf": "token_to_seq"},
+                    {"buf": "seq_len"},
+                    {"buf": "page_table"},
+                    {"u32": 1} if stage_for_spec_commit else {"var": "seqs"},
+                    *(({"buf": "d_active_k"},) if stage_for_spec_commit else ()),
+                ],
+            }
+            if not is_prefill:
+                sparse_attn_call["after"] = [qk_norm_idx]
+            calls.append(sparse_attn_call)
             if not is_prefill:
                 if fp8_qsa:
                     calls.append(
@@ -1401,7 +1397,7 @@ def build_step_calls(
                             "op": "out_proj_hc_combine_q8b128" if use_q8 else "out_proj_hc_combine_fp8",
                             "lane": 0,
                             "args": [
-                                {"buf": "qsa_attn_out"},
+                                {"buf": "gdn_out"},
                                 {"buf": f"w.l{layer}.qsa.o_proj"},
                                 {"buf": f"w.l{layer}.qsa.o_proj.scale"},
                                 {"buf": "h_streams"},
@@ -1417,7 +1413,7 @@ def build_step_calls(
                             "op": "out_proj_hc_combine_bf16",
                             "lane": 0,
                             "args": [
-                                {"buf": "qsa_attn_out"},
+                                {"buf": "gdn_out"},
                                 {"buf": f"w.l{layer}.qsa.o_proj"},
                                 {"buf": "h_streams"},
                                 {"buf": "inj_w"},
@@ -1428,9 +1424,9 @@ def build_step_calls(
             else:
                 add_dense_gemm(
                     f"l{layer}.qsa.o_proj",
-                    "qsa_attn_out",
+                    "gdn_out",
                     f"w.l{layer}.qsa.o_proj",
-                    "block_out",
+                    "gdn_qkv_conv",
                     tok_arg,
                     "HIDDEN",
                     "QSA_O_IN",
@@ -1446,7 +1442,7 @@ def build_step_calls(
                     "lane": 0,
                     "args": [
                         {"buf": "h_streams"},
-                        {"buf": "block_out"},
+                        {"buf": "gdn_qkv_conv"},
                         {"buf": "inj_w"},
                         tok_arg,
                     ],
@@ -1498,7 +1494,7 @@ def build_step_calls(
                             {"buf": f"w.l{layer}.moe.router"},
                             {"buf": f"w.l{layer}.moe.sh_gate_w"},
                             {"buf": "sh_gate_scalar"},
-                            {"buf": "gdn_vsplit_sync", "offset": 200 * 4},
+                            {"buf": "gdn_vsplit_sync", "offset": 312 * 4},
                             {"buf": "d_active_k"},
                         ],
                     }
@@ -1534,7 +1530,7 @@ def build_step_calls(
                             {"buf": f"w.l{layer}.moe.router"},
                             {"buf": f"w.l{layer}.moe.sh_gate_w"},
                             {"buf": "sh_gate_scalar"},
-                            {"buf": "gdn_vsplit_sync", "offset": 200 * 4},
+                            {"buf": "gdn_vsplit_sync", "offset": 312 * 4},
                         ],
                     }
                 )
@@ -1728,7 +1724,7 @@ def build_step_calls(
                         {"state": "expert_cache"},
                         {"buf": "w.moe_scale2"},
                         {"buf": "gpu_plan"},
-                        {"buf": "gpu_inter"},
+                        {"buf": "gdn_out"},
                         {"u32": layer},
                     ],
                 }
@@ -1745,7 +1741,7 @@ def build_step_calls(
                         {"state": "expert_cache"},
                         {"buf": "w.moe_scale2"},
                         {"buf": "gpu_plan"},
-                        {"buf": "gpu_inter"},
+                        {"buf": "gdn_out"},
                         {"buf": "ram.moe_weights"},
                         {"buf": "ram.moe_scales"},
                         {"u32": layer},
@@ -1764,7 +1760,7 @@ def build_step_calls(
                         {"state": "expert_cache"},
                         {"buf": "w.moe_scale2"},
                         {"buf": "gpu_plan"},
-                        {"buf": "gpu_inter"},
+                        {"buf": "gdn_out"},
                         {"u32": layer},
                     ],
                 }
@@ -1776,7 +1772,7 @@ def build_step_calls(
                     "op": "moe_gpu_nvfp4_down_prefill",
                     "lane": 0,
                     "args": [
-                        {"buf": "gpu_inter"},
+                        {"buf": "gdn_out"},
                         {"state": "expert_cache"},
                         {"buf": "w.moe_scale2"},
                         {"buf": "gpu_plan"},
@@ -1834,7 +1830,7 @@ def build_step_calls(
                     "lane": 0,
                     "after": [wait_cpu_idx],
                     "args": [
-                        {"buf": "gpu_inter"},
+                        {"buf": "gdn_out"},
                         {"state": "expert_cache"},
                         {"buf": "w.moe_scale2"},
                         {"buf": "gpu_plan"},
@@ -1948,7 +1944,7 @@ def build_spec_decode_calls(
     target_fp8_groups: frozenset[str] = frozenset(),
     target_w8_dtype: str = "q8b128",
     use_draft_head_subset: bool = False,
-    draft_vocab_bpe: int = 65536,
+    draft_vocab_bpe: int = 98304,
 ) -> list[dict[str, Any]]:
     """Fused single-graph Stage 2 DFlash2 draft + 8-token target verify + exact `nacc` state commit."""
     calls: list[dict[str, Any]] = []
@@ -1998,7 +1994,6 @@ def build_spec_decode_calls(
             "label": "df.embed_block",
             "op": "dflash_embed_block",
             "lane": 0,
-            "update_on": ["max_ctx"],
             "args": [
                 {"buf": "token_ids"},
                 {"buf": "w.embed"},
@@ -2501,6 +2496,7 @@ def generate_qwen4_manifest(
     ple_tier_override: str | None = None,
     adaptive_draft_thresh_override: float | None = None,
     draft_vocab_bpe_override: int | None = None,
+    gpu_vram_mib: int = 0,
 ) -> dict[str, Any]:
     num_layers = int(num_layers_override or profile_cfg.get("num_layers", 40))
     topology = str(topology_override or profile_cfg.get("topology", "uva")).strip().lower()
@@ -2567,15 +2563,16 @@ def generate_qwen4_manifest(
     max_seqs = int(max_seqs_override or profile_cfg.get("max_seqs", 4))
     if max_seqs < 1 or max_seqs > 16:
         raise SystemExit(f"max_seqs must be in [1, 16] (got {max_seqs}).")
-    max_tokens = int(max_tokens_override or profile_cfg.get("max_tokens", 1024))
+    max_tokens = int(max_tokens_override or profile_cfg.get("max_tokens", 2048))
     max_context = int(max_context_override or profile_cfg.get("max_context", 1048576))
     if max_context < 4096 or (max_context % QSA_PAGE_TOKENS) != 0:
         raise SystemExit(f"max_context must be >= 4096 and a multiple of {QSA_PAGE_TOKENS} (got {max_context}).")
     max_comp_groups = max_context // QSA_COMPRESS_RATIO
     max_pages = max_context // QSA_PAGE_TOKENS
     kv_min_pages = 0
-    kv_max_vram_pages = min(16384, max_pages)
-    default_kv_pages = max(1, min(2560, kv_max_vram_pages))
+    kv_max_vram_pages = min(36864, max_pages)
+    default_kv_pages_base = 9216 if (gpu_vram_mib >= 22000 and num_layers >= 40) else 2560
+    default_kv_pages = max(1, min(default_kv_pages_base, kv_max_vram_pages))
     max_assign = max_tokens * TOP_K
 
     num_gdn = sum(1 for l in range(num_layers) if l % 4 != 3)
@@ -2594,7 +2591,7 @@ def generate_qwen4_manifest(
     draft_vocab_bpe = int(
         draft_vocab_bpe_override
         if draft_vocab_bpe_override is not None
-        else profile_cfg.get("draft_vocab_bpe", 65536)
+        else profile_cfg.get("draft_vocab_bpe", 98304)
     )
     use_draft_head_subset = (
         has_dflash
@@ -2654,7 +2651,6 @@ def generate_qwen4_manifest(
         "GDN_V_DIM": GDN_V_DIM,
         "GDN_V_HEADS": GDN_V_HEADS,
         "GDN_IN_ALL": GDN_IN_ALL,
-        "GDN_WY_WS_ELEMS": ((max_tokens + 63) // 64) * GDN_V_HEADS * 10432,
         "QSA_O_IN": QSA_O_IN,
         "QSA_QKV_IDX": QSA_QKV_IDX,
         "MAX_TOKENS": max_tokens,
@@ -2804,7 +2800,8 @@ def generate_qwen4_manifest(
         "max_ctx",
         {
             "role": "max_context",
-            "graph_mode": "update_node",
+            "graph_mode": "bucket",
+            "buckets": sorted({b for b in (2048, max_context) if b <= max_context}),
             "max": max_context,
         },
     )
@@ -3012,22 +3009,24 @@ def generate_qwen4_manifest(
     mb.add_buffer(
         "output_tokens",
         {
-            "arena": "vram",
+            "arena": "mailbox",
             "dtype": "i64",
             "shape": ["seqs", "DFLASH_BLOCK"] if has_dflash else ["seqs"],
             "kind": "output",
             "fill": "output_tokens",
+            "align": 64,
         },
     )
     if has_dflash:
         mb.add_buffer(
             "accepted_count",
             {
-                "arena": "vram",
+                "arena": "mailbox",
                 "dtype": "i32",
                 "shape": ["seqs"],
                 "kind": "output",
                 "fill": "accepted_count",
+                "align": 64,
             },
         )
 
@@ -3089,7 +3088,7 @@ def generate_qwen4_manifest(
         {
             "arena": "vram",
             "dtype": "u32",
-            "shape": [256],
+            "shape": [320],
             "kind": "carry",
             "preserve_on_reset": True,
             "align": 64,
@@ -3100,7 +3099,7 @@ def generate_qwen4_manifest(
         {
             "arena": "vram",
             "dtype": "f32",
-            "shape": [4],
+            "shape": [8],
             "kind": "workspace",
             "align": 64,
         },
@@ -3218,27 +3217,18 @@ def generate_qwen4_manifest(
         ("h_normed", "bf16", ["MAX_TOKENS", "HC_HIDDEN"]),
         ("hc_low", "bf16", ["MAX_TOKENS", "HC_LOWRANK"]),
         ("hc_splitk_part", "f32", [17, 2048]),
-        ("hc_up", "bf16", ["MAX_TOKENS", "HC_HIDDEN"]),
         ("x_mixed", "bf16", ["MAX_TOKENS", "HIDDEN"]),
         ("inj_w", "f32", ["MAX_TOKENS", "HC_COUNT"]),
-        ("block_out", "bf16", ["MAX_TOKENS", "HIDDEN"]),
         ("final_x", "bf16", [1, "HIDDEN"]),
         ("gdn_in_all", "bf16", ["MAX_TOKENS", "GDN_IN_ALL"]),
         ("gdn_qkv_conv", "bf16", ["MAX_TOKENS", "GDN_CONV_DIM"]),
         ("gdn_out", "bf16", ["MAX_TOKENS", "GDN_V_DIM"]),
-        ("gdn_wy_ws", "f32", ["GDN_WY_WS_ELEMS"]),
-        ("qsa_qkv_idx", "bf16", ["MAX_TOKENS", "QSA_QKV_IDX"]),
-        ("qsa_q", "bf16", ["MAX_TOKENS", "QSA_O_IN"]),
-        ("qsa_gate", "bf16", ["MAX_TOKENS", "QSA_O_IN"]),
-        ("qsa_scores", "f32", [64, "MAX_COMP_GROUPS"]),
         ("qsa_topk_groups", "i32", ["MAX_TOKENS", 512]),
         ("qsa_topk_counts", "i32", ["MAX_TOKENS"]),
-        ("qsa_attn_out", "bf16", ["MAX_TOKENS", "QSA_O_IN"]),
         ("router_logits", "f32", ["MAX_TOKENS", "NUM_EXPERTS"]),
         ("top_ids", "i32", ["MAX_TOKENS", "TOP_K"]),
         ("top_weights", "f32", ["MAX_TOKENS", "TOP_K"]),
         ("gpu_plan", "u8", ["GPU_PLAN_BYTES"]),
-        ("gpu_inter", "bf16", ["MAX_ASSIGN", "MOE_INTER"]),
         ("gpu_slot_out", "f32", ["MAX_ASSIGN", "HIDDEN"]),
         ("sh_gate_up", "bf16", ["MAX_TOKENS", "MOE_SH_GATE_UP"]),
         ("sh_inter", "bf16", ["MAX_TOKENS", "MOE_INTER"]),
@@ -3249,9 +3239,7 @@ def generate_qwen4_manifest(
     if has_ple:
         for bname, dtype, shape in (
             ("ple_emb", "bf16", ["MAX_TOKENS", "HIDDEN"]),
-            ("ple_key", "bf16", ["MAX_TOKENS", "HC_HIDDEN"]),
             ("ple_val", "bf16", ["MAX_TOKENS", "HIDDEN"]),
-            ("ple_gv", "bf16", ["MAX_TOKENS", "HC_HIDDEN"]),
             ("ple_gv_norm", "bf16", ["MAX_TOKENS", "HC_HIDDEN"]),
         ):
             mb.add_buffer(bname, {"arena": "vram", "dtype": dtype, "shape": shape, "kind": "workspace", "align": 64})
@@ -3283,8 +3271,8 @@ def generate_qwen4_manifest(
             ("spec_verify_logits", "f32", ["DFLASH_BLOCK", "VOCAB"]),
             ("spec_verify_pred", "i64", ["DFLASH_BLOCK"]),
             ("spec_verify_accept", "u32", ["DFLASH_BLOCK"]),
-            ("spec_verify_ws_max", "f32", ["DFLASH_BLOCK", 32]),
-            ("spec_verify_ws_id", "i32", ["DFLASH_BLOCK", 16]),
+            ("spec_verify_ws_max", "f32", ["DFLASH_BLOCK", 544]),
+            ("spec_verify_ws_id", "i32", ["DFLASH_BLOCK", 544]),
             ("spec_gdn_qkv", "bf16", ["NUM_GDN_LAYERS", "DFLASH_BLOCK", "GDN_CONV_DIM"]),
             ("spec_gdn_qkv_conv", "bf16", ["NUM_GDN_LAYERS", "DFLASH_BLOCK", "GDN_CONV_DIM"]),
             ("spec_gdn_a", "bf16", ["NUM_GDN_LAYERS", "DFLASH_BLOCK", "GDN_V_HEADS"]),
@@ -3372,7 +3360,7 @@ def generate_qwen4_manifest(
             {"arena": arena, "dtype": dtype, "shape": shape, "kind": "weight", "bind": bind_list, "align": align},
         )
 
-    def add_fp8_derived_w(name: str, shape_nk: list[Any], bind: Any, align: int = 64) -> None:
+    def add_fp8_derived_w(name: str, shape_nk: list[Any], bind: Any, align: int = 64, arena: str = "vram") -> None:
         bind_list = [bind] if isinstance(bind, str) else bind
         src_name = f"src.{name}"
         sc_name = f"{name}.scale"
@@ -3382,18 +3370,19 @@ def generate_qwen4_manifest(
         )
         mb.add_buffer(
             name,
-            {"arena": "vram", "dtype": "fp8e4m3", "shape": shape_nk, "kind": "weight", "align": align},
+            {"arena": arena, "dtype": "fp8e4m3", "shape": shape_nk, "kind": "weight", "align": align},
         )
         mb.add_buffer(
             sc_name,
-            {"arena": "vram", "dtype": "f32", "shape": [shape_nk[0]], "kind": "weight", "align": align},
+            {"arena": arena, "dtype": "f32", "shape": [shape_nk[0]], "kind": "weight", "align": align},
         )
         n_arg = {"constant": shape_nk[0]} if isinstance(shape_nk[0], str) else {"u32": int(shape_nk[0])}
         k_arg = {"constant": shape_nk[1]} if isinstance(shape_nk[1], str) else {"u32": int(shape_nk[1])}
+        derive_op = "derive_bf16_to_fp8_rowwise_host" if arena == "ram_pool" else "derive_bf16_to_fp8_rowwise"
         derive_calls.append(
             {
                 "label": f"derive.{name}",
-                "op": "derive_bf16_to_fp8_rowwise",
+                "op": derive_op,
                 "lane": 0,
                 "args": [{"buf": src_name}, {"buf": name}, {"buf": sc_name}, n_arg, k_arg],
             }
@@ -3416,7 +3405,7 @@ def generate_qwen4_manifest(
         )
         mb.add_buffer(
             sc_name,
-            {"arena": "vram", "dtype": "f32", "shape": [k_val // 128, shape_nk[0]], "kind": "weight", "align": align},
+            {"arena": "vram", "dtype": "bf16", "shape": [k_val // 128, shape_nk[0]], "kind": "weight", "align": align},
         )
         n_arg = {"constant": shape_nk[0]} if isinstance(shape_nk[0], str) else {"u32": int(shape_nk[0])}
         k_arg = {"constant": shape_nk[1]} if isinstance(shape_nk[1], str) else {"u32": int(shape_nk[1])}
@@ -3435,7 +3424,7 @@ def generate_qwen4_manifest(
         else:
             add_fp8_derived_w(name, shape_nk, bind)
 
-    add_w("w.embed", "vram", "bf16", ["VOCAB", "HIDDEN"], "model.language_model.embed_tokens.weight")
+    add_w("w.embed", "ram_pool", "bf16", ["VOCAB", "HIDDEN"], "model.language_model.embed_tokens.weight")
     if fp8_lm_head:
         add_target_w8_w("w.lm_head", ["VOCAB", "HIDDEN"], "lm_head.weight")
     else:
@@ -3470,8 +3459,12 @@ def generate_qwen4_manifest(
         add_w("w.ple.multipliers", "vram", "i64", [3], f"{ple_p}.ple_embedding.layer_multipliers")
         add_w("w.ple.offsets", "vram", "i64", [16], f"{ple_p}.ple_embedding.ngram_heads_offsets")
         add_w("w.ple.vocabs", "vram", "i64", [16], f"{ple_p}.ple_embedding.ngram_heads_vocab_sizes")
-        add_w("w.ple.key_proj", "vram", "bf16", ["HC_HIDDEN", "HIDDEN"], f"{ple_p}.key_proj.weight")
-        add_w("w.ple.value_proj", "vram", "bf16", ["HIDDEN", "HIDDEN"], f"{ple_p}.value_proj.weight")
+        if use_q8_hc:
+            add_q8b128_derived_w("w.ple.key_proj", ["HC_HIDDEN", "HIDDEN"], f"{ple_p}.key_proj.weight")
+            add_q8b128_derived_w("w.ple.value_proj", ["HIDDEN", "HIDDEN"], f"{ple_p}.value_proj.weight")
+        else:
+            add_w("w.ple.key_proj", "vram", "bf16", ["HC_HIDDEN", "HIDDEN"], f"{ple_p}.key_proj.weight")
+            add_w("w.ple.value_proj", "vram", "bf16", ["HIDDEN", "HIDDEN"], f"{ple_p}.value_proj.weight")
         add_w("w.ple.norm_key", "vram", "bf16", ["HC_HIDDEN"], f"{ple_p}.norm_key.weight")
         add_w("w.ple.norm_query", "vram", "bf16", ["HC_HIDDEN"], f"{ple_p}.norm_query.weight")
         add_w("w.ple.norm_conv", "vram", "bf16", ["HC_HIDDEN"], f"{ple_p}.norm_conv.weight")
@@ -3587,11 +3580,11 @@ def generate_qwen4_manifest(
         add_w("w.gdn_dt_bias_all", "vram", "bf16", ["NUM_GDN_LAYERS", "GDN_V_HEADS"], gdn_dt_bind)
         add_w("w.qsa_idx_knorm_all", "vram", "bf16", ["NUM_QSA_LAYERS", 128], qsa_knorm_bind)
 
-        def add_df_w(name: str, shape_nk: list[Any], bind: Any) -> None:
+        def add_df_w(name: str, shape_nk: list[Any], bind: Any, arena: str = "vram") -> None:
             if use_dflash_fp8:
-                add_fp8_derived_w(name, shape_nk, bind)
+                add_fp8_derived_w(name, shape_nk, bind, arena=arena)
             else:
-                add_w(name, "vram", "bf16", shape_nk, bind)
+                add_w(name, arena, "bf16", shape_nk, bind)
 
         add_df_w("w.df.fc", ["HIDDEN", "DFLASH_TAP_WIDTH"], "draft::fc.weight")
         add_w("w.df.hidden_norm", "vram", "bf16", ["HIDDEN"], "draft::hidden_norm.weight")
@@ -3652,13 +3645,15 @@ def generate_qwen4_manifest(
     # Prefill clamps GEMM M >= 8 (`add(clamp(tokens, 8, MAX_TOKENS), 8)`) so chunk boundaries
     # stay on the same sm_89 Tensor Core HMMA kernel family with 0 overhead for tokens >= 8.
     prefill_m_expr = {"add": [{"clamp": ["tokens", 8, "MAX_TOKENS"]}, 8]}
-    mb.add_op(
-        "gemm_bf16_tn",
-        {
-            "params": ["in buffer<bf16>@vram", "in buffer<bf16>@vram", "out buffer<bf16>@vram", "u32", "u32", "u32"],
-            "impl": {"launches": [{"entry": "extern:cublaslt_bf16_tn"}]},
-        },
-    )
+    need_bf16_gemm = (not use_q8_hc) or (not fp8_shared) or (not fp8_gdn) or (not fp8_qsa) or (has_dflash and not use_dflash_fp8)
+    if need_bf16_gemm:
+        mb.add_op(
+            "gemm_bf16_tn",
+            {
+                "params": ["in buffer<bf16>@vram", "in buffer<bf16>@vram", "out buffer<bf16>@vram", "u32", "u32", "u32"],
+                "impl": {"launches": [{"entry": "extern:cublaslt_bf16_tn"}]},
+            },
+        )
     if not fp8_lm_head:
         mb.add_op(
             "gemm_bf16_tn_f32",
@@ -3667,22 +3662,23 @@ def generate_qwen4_manifest(
                 "impl": {"launches": [{"entry": "extern:cublaslt_bf16_tn_f32"}]},
             },
         )
-    mb.add_op(
-        "gemm_bf16_tn_prefill",
-        {
-            "params": ["in buffer<bf16>@vram", "in buffer<bf16>@vram", "out buffer<bf16>@vram", "u32", "u32", "u32"],
-            "impl": {
-                "launches": [
-                    {
-                        "module": "qwen4_core",
-                        "entry": "gemm_bf16_tn_prefill_mma",
-                        "grid": [256, 1, 1],
-                        "block": [256, 1, 1],
-                    }
-                ]
+    if need_bf16_gemm:
+        mb.add_op(
+            "gemm_bf16_tn_prefill",
+            {
+                "params": ["in buffer<bf16>@vram", "in buffer<bf16>@vram", "out buffer<bf16>@vram", "u32", "u32", "u32"],
+                "impl": {
+                    "launches": [
+                        {
+                            "module": "qwen4_core",
+                            "entry": "gemm_bf16_tn_prefill_mma",
+                            "grid": [256, 1, 1],
+                            "block": [256, 1, 1],
+                        }
+                    ]
+                },
             },
-        },
-    )
+        )
     mb.add_op(
         "moe_router_gemm_prefill_f32",
         {
@@ -3731,6 +3727,34 @@ def generate_qwen4_manifest(
             },
         },
     )
+    if topology != "dma":
+        mb.add_op(
+            "moe_prewarm_cache_uva",
+            {
+                "params": [
+                    "in buffer<u8>@ram_pool",
+                    "in buffer<fp8e4m3>@ram_pool",
+                    "inout state@vram_vmm",
+                    "in buffer<u64>@vram",
+                    "inout buffer<i32>@vram",
+                    "inout buffer<i32>@vram",
+                    "inout buffer<u64>@vram",
+                    "inout buffer<u64>@vram",
+                    "u32",
+                    "u32",
+                ],
+                "impl": {
+                    "launches": [
+                        {
+                            "module": "qwen4_moe",
+                            "entry": "moe_prewarm_cache_uva",
+                            "grid": [128, 1, 1],
+                            "block": [256, 1, 1],
+                        }
+                    ]
+                },
+            },
+        )
     mb.add_op(
         "init_zero_u32",
         {
@@ -3775,7 +3799,7 @@ def generate_qwen4_manifest(
                 "in buffer<f32>@vram",
                 "in buffer<i64>@vram",
                 "in buffer<i32>@vram",
-                "out buffer<i64>@vram",
+                "out buffer<i64>@mailbox",
                 "inout buffer<f32>@vram",
                 "inout buffer<i32>@vram",
                 "inout buffer<u32>@vram",
@@ -3859,6 +3883,29 @@ def generate_qwen4_manifest(
                 },
             },
         )
+        if any(c["op"] == "derive_bf16_to_fp8_rowwise_host" for c in derive_calls):
+            mb.add_op(
+                "derive_bf16_to_fp8_rowwise_host",
+                {
+                    "params": [
+                        "in buffer<bf16>@ram_pool",
+                        "out buffer<fp8e4m3>@ram_pool",
+                        "out buffer<f32>@ram_pool",
+                        "u32",
+                        "u32",
+                    ],
+                    "impl": {
+                        "launches": [
+                            {
+                                "module": "qwen4_core",
+                                "entry": "derive_bf16_to_fp8_rowwise",
+                                "grid": [1024, 1, 1],
+                                "block": [256, 1, 1],
+                            }
+                        ]
+                    },
+                },
+            )
 
         def add_fp8_m8_op(n_const: str, f32_out: bool = False) -> None:
             op_name = f"gemm_fp8_m8_{n_const}_f32" if f32_out else f"gemm_fp8_m8_{n_const}"
@@ -4041,7 +4088,7 @@ def generate_qwen4_manifest(
                 "params": [
                     "in buffer<bf16>@ram_pool",
                     "out buffer<i8>@vram",
-                    "out buffer<f32>@vram",
+                    "out buffer<bf16>@vram",
                     "u32",
                     "u32",
                 ],
@@ -4063,52 +4110,32 @@ def generate_qwen4_manifest(
             entry = "gemm_bf16_q8b128_m8_tn_f32" if f32_out else "gemm_bf16_q8b128_m8_tn"
             out_ty = "out buffer<f32>@vram" if f32_out else "out buffer<bf16>@vram"
             launches: list[dict[str, Any]] = []
-            if not f32_out:
-                if n_const == "HIDDEN":
-                    launches.append(
-                        {
-                            "module": "qwen4_core",
-                            "entry": "gemm_bf16_q8b128_m1_tn_r1",
-                            "grid": [{"ceil_div": [n_const, 4]}, 1, 1],
-                            "block": [128, 1, 1],
-                            "when": {"var": "tokens", "max": 1},
-                        }
-                    )
-                else:
-                    launches.append(
-                        {
-                            "module": "qwen4_core",
-                            "entry": "gemm_bf16_q8b128_m1_tn",
-                            "grid": [{"ceil_div": [n_const, 8]}, 1, 1],
-                            "block": [128, 1, 1],
-                            "when": {"var": "tokens", "max": 1},
-                        }
-                    )
-                launches.append(
-                    {
-                        "module": "qwen4_core",
-                        "entry": entry,
-                        "grid": [{"ceil_div": [n_const, 16]}, 1, 1],
-                        "block": [256, 1, 1],
-                        "when": {"var": "tokens", "min": 2},
-                    }
-                )
-            else:
-                launches.append(
-                    {
-                        "module": "qwen4_core",
-                        "entry": entry,
-                        "grid": [{"ceil_div": [n_const, 16]}, 1, 1],
-                        "block": [256, 1, 1],
-                    }
-                )
+            m1_entry = "gemm_bf16_q8b128_m1_tn_f32" if f32_out else "gemm_bf16_q8b128_m1_tn_r1"
+            launches.append(
+                {
+                    "module": "qwen4_core",
+                    "entry": m1_entry,
+                    "grid": [{"ceil_div": [n_const, 4]}, 1, 1],
+                    "block": [128, 1, 1],
+                    "when": {"var": "tokens", "max": 1},
+                }
+            )
+            launches.append(
+                {
+                    "module": "qwen4_core",
+                    "entry": entry,
+                    "grid": [{"ceil_div": [n_const, 16]}, 1, 1],
+                    "block": [256, 1, 1],
+                    "when": {"var": "tokens", "min": 2},
+                }
+            )
             mb.add_op(
                 op_name,
                 {
                     "params": [
                         "in buffer<bf16>@vram",
                         "in buffer<i8>@vram",
-                        "in buffer<f32>@vram",
+                        "in buffer<bf16>@vram",
                         out_ty,
                         "u32",
                         "u32",
@@ -4129,7 +4156,7 @@ def generate_qwen4_manifest(
                     "params": [
                         "in buffer<bf16>@vram",
                         "in buffer<i8>@vram",
-                        "in buffer<f32>@vram",
+                        "in buffer<bf16>@vram",
                         "out buffer<bf16>@vram",
                         "inout buffer<i8>@vram",
                         "inout buffer<f32>@vram",
@@ -4160,7 +4187,7 @@ def generate_qwen4_manifest(
                                     "in buffer<i8>@vram",
                                     "in buffer<f32>@vram",
                                     "in buffer<i8>@vram",
-                                    "in buffer<f32>@vram",
+                                    "in buffer<bf16>@vram",
                                     "out buffer<bf16>@vram",
                                     "u32",
                                     "u32",
@@ -4196,7 +4223,7 @@ def generate_qwen4_manifest(
                     "params": [
                         "in buffer<bf16>@vram",
                         "in buffer<i8>@vram",
-                        "in buffer<f32>@vram",
+                        "in buffer<bf16>@vram",
                         "out buffer<bf16>@vram",
                         "u32",
                         "u32",
@@ -4208,13 +4235,13 @@ def generate_qwen4_manifest(
                                 "module": "qwen4_core",
                                 "entry": "gemm_bf16_q8b128_m1_silu_mul",
                                 "grid": ["MOE_INTER", 1, 1],
-                                "block": [128, 1, 1],
+                                "block": [256, 1, 1],
                                 "when": {"var": "tokens", "max": 1},
                             },
                             {
                                 "module": "qwen4_core",
                                 "entry": "gemm_bf16_q8b128_m8_silu_mul",
-                                "grid": [{"ceil_div": ["MOE_INTER", 8]}, 1, 1],
+                                "grid": [{"ceil_div": ["MOE_INTER", 4]}, 1, 1],
                                 "block": [256, 1, 1],
                                 "when": {"var": "tokens", "min": 2},
                             },
@@ -4231,7 +4258,8 @@ def generate_qwen4_manifest(
         if fp8_lm_head:
             q8_m8_f32_consts.append("VOCAB")
         if use_q8_hc:
-            q8_pf_consts.extend(["HC_LOWRANK", "HC_HIDDEN"])
+            q8_m8_consts.extend(["HC_HIDDEN", "HIDDEN"])
+            q8_pf_consts.extend(["HC_LOWRANK", "HC_HIDDEN", "HIDDEN"])
             mb.add_op(
                 "hc_down_silu_inj_q8b128",
                 {
@@ -4240,7 +4268,7 @@ def generate_qwen4_manifest(
                         "in buffer<bf16>@vram",
                         "inout buffer<bf16>@vram",
                         "in buffer<i8>@vram",
-                        "in buffer<f32>@vram",
+                        "in buffer<bf16>@vram",
                         "in buffer<bf16>@vram",
                         "out buffer<bf16>@vram",
                         "out buffer<f32>@vram",
@@ -4255,7 +4283,7 @@ def generate_qwen4_manifest(
                                 "entry": "hc_norm_down_silu_inj_q8b128_m1",
                                 "params": ["bytes<72>"],
                                 "grid": [256, 1, 1],
-                                "block": [256, 1, 1],
+                                "block": [512, 1, 1],
                                 "when": {"var": "tokens", "max": 1},
                                 "args": [
                                     {
@@ -4330,7 +4358,7 @@ def generate_qwen4_manifest(
                         "in buffer<bf16>@vram",
                         "inout buffer<bf16>@vram",
                         "in buffer<i8>@vram",
-                        "in buffer<f32>@vram",
+                        "in buffer<bf16>@vram",
                         "out buffer<bf16>@vram",
                         "inout buffer<f32>@vram",
                         "inout buffer<u32>@vram",
@@ -4343,7 +4371,7 @@ def generate_qwen4_manifest(
                                 "entry": "hc_norm_down_silu_inj_q8b128_m1",
                                 "params": ["bytes<72>"],
                                 "grid": [256, 1, 1],
-                                "block": [256, 1, 1],
+                                "block": [512, 1, 1],
                                 "when": {"var": "tokens", "max": 1},
                                 "args": [
                                     {
@@ -4416,7 +4444,7 @@ def generate_qwen4_manifest(
                     "params": [
                         "in buffer<bf16>@vram",
                         "in buffer<i8>@vram",
-                        "in buffer<f32>@vram",
+                        "in buffer<bf16>@vram",
                         "in buffer<bf16>@vram",
                         "out buffer<bf16>@vram",
                         "u32",
@@ -4429,7 +4457,7 @@ def generate_qwen4_manifest(
                                 "params": [
                                     "in buffer<bf16>@vram",
                                     "in buffer<i8>@vram",
-                                    "in buffer<f32>@vram",
+                                    "in buffer<bf16>@vram",
                                     "in buffer<bf16>@vram",
                                     "out buffer<bf16>@vram",
                                 ],
@@ -4463,7 +4491,7 @@ def generate_qwen4_manifest(
                     "params": [
                         "in buffer<bf16>@vram",
                         "in buffer<i8>@vram",
-                        "in buffer<f32>@vram",
+                        "in buffer<bf16>@vram",
                         "inout buffer<bf16>@vram",
                         "in buffer<f32>@vram",
                         "u32",
@@ -4476,7 +4504,7 @@ def generate_qwen4_manifest(
                                 "params": [
                                     "in buffer<bf16>@vram",
                                     "in buffer<i8>@vram",
-                                    "in buffer<f32>@vram",
+                                    "in buffer<bf16>@vram",
                                     "inout buffer<bf16>@vram",
                                     "in buffer<f32>@vram",
                                 ],
@@ -4501,7 +4529,7 @@ def generate_qwen4_manifest(
     mb.add_op(
         "embed_expand_4x",
         {
-            "params": ["in buffer<i64>@vram", "in buffer<bf16>@vram", "out buffer<bf16>@vram", "u32"],
+            "params": ["in buffer<i64>@vram", "in buffer<bf16>@ram_pool", "out buffer<bf16>@vram", "u32"],
             "impl": {
                 "launches": [
                     {
@@ -4509,6 +4537,7 @@ def generate_qwen4_manifest(
                         "entry": "embed_expand_4x",
                         "grid": [{"ceil_div": [{"mul": ["tokens", "HIDDEN"]}, 256]}, 1, 1],
                         "block": [256, 1, 1],
+                        "when": {"var": "max_ctx", "min": 1},
                     }
                 ]
             },
@@ -5282,7 +5311,7 @@ def generate_qwen4_manifest(
                         "module": "qwen4_gdn",
                         "entry": "gdn_conv_recurrence_m1",
                         "params": ["bytes<112>"],
-                        "grid": [GDN_V_HEADS, 4, 1],
+                        "grid": [GDN_V_HEADS, 8, 1],
                         "block": [256, 1, 1],
                         "when": {"var": "tokens", "max": 1},
                         "args": [gdn_conv_rec_m1_pack],
@@ -5329,6 +5358,7 @@ def generate_qwen4_manifest(
                     "u32",
                     "u32",
                     "in buffer<i32>@vram",
+                    "inout buffer<u32>@vram",
                 ],
                 "impl": {
                     "launches": [
@@ -5343,27 +5373,12 @@ def generate_qwen4_manifest(
                         },
                         {
                             "module": "qwen4_gdn",
-                            "entry": "gdn_recurrence_vsplit_f32_ak",
-                            "params": ["bytes<144>", "in buffer<i32>@vram"],
+                            "entry": "gdn_recurrence_vsplit_f32_gated_ak",
+                            "params": ["bytes<144>", "in buffer<i32>@vram", "inout buffer<u32>@vram"],
                             "grid": [GDN_V_HEADS, 4, 1],
                             "block": [256, 1, 1],
                             "when": {"var": "tokens", "min": 2},
-                            "args": [gdn_rec_pack, {"param": 14}],
-                        },
-                        {
-                            "module": "qwen4_gdn",
-                            "entry": "gdn_rmsnorm_gated",
-                            "params": [
-                                "inout buffer<bf16>@vram",
-                                "in buffer<bf16>@vram",
-                                "in buffer<bf16>@vram",
-                                "u32",
-                                "u32",
-                            ],
-                            "grid": ["tokens", GDN_V_HEADS, 1],
-                            "block": [32, 1, 1],
-                            "when": {"var": "tokens", "min": 2},
-                            "args": [{"param": 10}, {"param": 1}, {"param": 6}, {"param": 12}, {"constant": "GDN_IN_ALL"}],
+                            "args": [gdn_rec_pack, {"param": 14}, {"param": 15}],
                         },
                     ]
                 },
@@ -5794,7 +5809,7 @@ def generate_qwen4_manifest(
                         "params": ["bytes<136>"],
                         "grid": ["seqs", 128, 1],
                         "block": [128, 1, 1],
-                        "when": {"var": "tokens", "max": 8},
+                        "when": {"var": "max_ctx", "min": 2049},
                         "args": [qsa_idx_pack],
                     },
                     {
@@ -5803,7 +5818,7 @@ def generate_qwen4_manifest(
                         "params": ["bytes<136>", "inout buffer<u32>@vram"],
                         "grid": ["tokens", 32, 1],
                         "block": [256, 1, 1],
-                        "when": {"var": "tokens", "max": 8},
+                        "when": {"var": "max_ctx", "min": 2049},
                         "args": [qsa_idx_pack, {"param": 16}],
                     },
                     {
@@ -5812,16 +5827,44 @@ def generate_qwen4_manifest(
                         "params": ["bytes<136>", "inout buffer<u32>@vram"],
                         "grid": ["tokens", 32, 1],
                         "block": [256, 1, 1],
-                        "when": {"var": "tokens", "max": 8},
+                        "when": {"var": "max_ctx", "min": 2049},
                         "args": [qsa_idx_pack, {"param": 16}],
                     },
+                ]
+            },
+        },
+    )
+    mb.add_op(
+        "qsa_indexer_score_topk_prefill",
+        {
+            "params": [
+                "in buffer<bf16>@vram",
+                "in buffer<bf16>@vram",
+                "in buffer<i32>@vram",
+                "in buffer<i32>@vram",
+                "in state@vram_vmm",
+                "in state@ram_pool",
+                "in buffer<u64>@vram",
+                "out buffer<f32>@vram",
+                "out buffer<i32>@vram",
+                "out buffer<i32>@vram",
+                "u32",
+                "u32",
+                "in buffer<i32>@vram",
+                "in buffer<i32>@vram",
+                "in buffer<u32>@vram",
+                "u32",
+                "inout buffer<u32>@vram",
+            ],
+            "impl": {
+                "launches": [
                     {
                         "module": "qwen4_qsa",
                         "entry": qsa_idx_split_entry,
                         "params": ["bytes<136>"],
                         "grid": [{"ceil_div": ["tokens", 8]}, 8, 1],
                         "block": [128, 1, 1],
-                        "when": {"var": "tokens", "min": 9},
+                        "when": {"var": "max_ctx", "min": 2049},
                         "args": [qsa_idx_pack],
                     },
                     {
@@ -5830,7 +5873,7 @@ def generate_qwen4_manifest(
                         "params": ["bytes<136>"],
                         "grid": ["tokens", 1, 1],
                         "block": [512, 1, 1],
-                        "when": {"var": "tokens", "min": 9},
+                        "when": {"var": "max_ctx", "min": 2049},
                         "args": [qsa_idx_pack],
                     },
                     {
@@ -5839,7 +5882,7 @@ def generate_qwen4_manifest(
                         "params": ["bytes<136>"],
                         "grid": [128, 1, 1] if use_fp8_idx else [64, 1, 1],
                         "block": [256, 1, 1],
-                        "when": {"var": "tokens", "min": 9},
+                        "when": {"var": "max_ctx", "min": 2049},
                         "args": [qsa_idx_pack],
                     },
                 ]
@@ -5878,6 +5921,7 @@ def generate_qwen4_manifest(
                             "params": ["bytes<136>", "in buffer<i32>@vram"] if use_fp8_idx else ["bytes<136>"],
                             "grid": ["seqs", 128, 1],
                             "block": [128, 1, 1],
+                            "when": {"var": "max_ctx", "min": 2049},
                             "args": [qsa_idx_pack, {"param": 17}] if use_fp8_idx else [qsa_idx_pack],
                         },
                         {
@@ -5886,6 +5930,7 @@ def generate_qwen4_manifest(
                             "params": ["bytes<136>", "inout buffer<u32>@vram", "in buffer<i32>@vram"],
                             "grid": ["tokens", 32, 1],
                             "block": [256, 1, 1],
+                            "when": {"var": "max_ctx", "min": 2049},
                             "args": [qsa_idx_pack, {"param": 16}, {"param": 17}],
                         },
                         {
@@ -5894,6 +5939,7 @@ def generate_qwen4_manifest(
                             "params": ["bytes<136>", "inout buffer<u32>@vram", "in buffer<i32>@vram"],
                             "grid": ["tokens", 32, 1],
                             "block": [256, 1, 1],
+                            "when": {"var": "max_ctx", "min": 2049},
                             "args": [qsa_idx_pack, {"param": 16}, {"param": 17}],
                         },
                     ]
@@ -6442,7 +6488,7 @@ def generate_qwen4_manifest(
                             "module": "qwen4_moe",
                             "entry": "moe_gpu_nvfp4_gate_up_m1",
                             "params": ["bytes<72>"],
-                            "grid": [512, 1, 1],
+                            "grid": [256, 1, 1],
                             "block": [256, 1, 1],
                             "when": {"var": "tokens", "max": 1},
                             "args": [
@@ -6467,24 +6513,26 @@ def generate_qwen4_manifest(
                         },
                         {
                             "module": "qwen4_moe",
-                            "entry": "moe_gpu_nvfp4_gate_up",
-                            "params": ["bytes<56>"],
-                            "grid": [512, 1, 1],
-                            "block": [256, 1, 1],
+                            "entry": "moe_gpu_nvfp4_gate_up_mma",
+                            "params": ["bytes<72>"],
+                            "grid": [64, 64, 1],
+                            "block": [128, 1, 1],
                             "when": {"var": "tokens", "min": 2},
                             "args": [
                                 {
                                     "pack": {
-                                        "size": 56,
+                                        "size": 72,
                                         "fields": [
                                             {"at": 0, "param": 0},
                                             {"at": 8, "param": 1},
                                             {"at": 16, "param": 2},
                                             {"at": 24, "param": 3},
                                             {"at": 32, "param": 4},
-                                            {"at": 40, "param": 5},
-                                            {"at": 44, "u32": 0},
+                                            {"at": 40, "u64": 0},
                                             {"at": 48, "u64": 0},
+                                            {"at": 56, "param": 5},
+                                            {"at": 60, "u32": 0},
+                                            {"at": 64, "u64": 0},
                                         ],
                                     }
                                 }
@@ -6514,7 +6562,7 @@ def generate_qwen4_manifest(
                             "module": "qwen4_moe",
                             "entry": "moe_gpu_nvfp4_gate_up_m1",
                             "params": ["bytes<72>"],
-                            "grid": [512, 1, 1],
+                            "grid": [256, 1, 1],
                             "block": [256, 1, 1],
                             "when": {"var": "tokens", "max": 1},
                             "args": [
@@ -6539,39 +6587,26 @@ def generate_qwen4_manifest(
                         },
                         {
                             "module": "qwen4_moe",
-                            "entry": "moe_uva_gather_experts",
-                            "params": [
-                                "in buffer<u8>@ram_pool",
-                                "in buffer<fp8e4m3>@ram_pool",
-                                "inout state@vram_vmm",
-                                "in buffer<u8>@vram",
-                                "u32",
-                            ],
-                            "grid": [64, 1, 1],
-                            "block": [256, 1, 1],
-                            "when": {"var": "tokens", "min": 2},
-                            "args": [{"param": 5}, {"param": 6}, {"param": 1}, {"param": 3}, {"param": 7}],
-                        },
-                        {
-                            "module": "qwen4_moe",
-                            "entry": "moe_gpu_nvfp4_gate_up",
-                            "params": ["bytes<56>"],
-                            "grid": [512, 1, 1],
-                            "block": [256, 1, 1],
+                            "entry": "moe_gpu_nvfp4_gate_up_mma",
+                            "params": ["bytes<72>"],
+                            "grid": [64, 64, 1],
+                            "block": [128, 1, 1],
                             "when": {"var": "tokens", "min": 2},
                             "args": [
                                 {
                                     "pack": {
-                                        "size": 56,
+                                        "size": 72,
                                         "fields": [
                                             {"at": 0, "param": 0},
                                             {"at": 8, "param": 1},
                                             {"at": 16, "param": 2},
                                             {"at": 24, "param": 3},
                                             {"at": 32, "param": 4},
-                                            {"at": 40, "param": 7},
-                                            {"at": 44, "u32": 0},
-                                            {"at": 48, "u64": 0},
+                                            {"at": 40, "param": 5},
+                                            {"at": 48, "param": 6},
+                                            {"at": 56, "param": 7},
+                                            {"at": 60, "u32": 0},
+                                            {"at": 64, "u64": 0},
                                         ],
                                     }
                                 }
@@ -6635,52 +6670,29 @@ def generate_qwen4_manifest(
                     },
                     {
                         "module": "qwen4_moe",
-                        "entry": "moe_gpu_nvfp4_down",
-                        "params": ["bytes<56>"],
-                        "grid": [512, 1, 1],
-                        "block": [256, 1, 1],
+                        "entry": "moe_gpu_nvfp4_down_combine_mma",
+                        "params": ["bytes<96>"],
+                        "grid": [128, 1, 1],
+                        "block": [512, 1, 1],
                         "when": {"var": "tokens", "min": 2},
                         "args": [
                             {
                                 "pack": {
-                                    "size": 56,
+                                    "size": 96,
                                     "fields": [
                                         {"at": 0, "param": 0},
                                         {"at": 8, "param": 1},
                                         {"at": 16, "param": 2},
                                         {"at": 24, "param": 3},
-                                        {"at": 32, "param": 4},
-                                        {"at": 40, "param": 13},
-                                        {"at": 44, "u32": 0},
-                                        {"at": 48, "u64": 0},
-                                    ],
-                                }
-                            }
-                        ],
-                    },
-                    {
-                        "module": "qwen4_moe",
-                        "entry": "moe_combine_shared_hc",
-                        "params": ["bytes<80>"],
-                        "grid": ["tokens", 4, 1],
-                        "block": [256, 1, 1],
-                        "when": {"var": "tokens", "min": 2},
-                        "args": [
-                            {
-                                "pack": {
-                                    "size": 80,
-                                    "fields": [
-                                        {"at": 0, "param": 5},
-                                        {"at": 8, "param": 6},
-                                        {"at": 16, "param": 7},
-                                        {"at": 24, "param": 4},
-                                        {"at": 32, "param": 8},
-                                        {"at": 40, "param": 3},
-                                        {"at": 48, "param": 9},
-                                        {"at": 56, "param": 10},
-                                        {"at": 64, "param": 11},
-                                        {"at": 72, "param": 14},
-                                        {"at": 76, "u32": 0},
+                                        {"at": 32, "param": 12},
+                                        {"at": 40, "param": 6},
+                                        {"at": 48, "param": 7},
+                                        {"at": 56, "param": 8},
+                                        {"at": 64, "param": 9},
+                                        {"at": 72, "param": 10},
+                                        {"at": 80, "param": 11},
+                                        {"at": 88, "param": 13},
+                                        {"at": 92, "u32": 0},
                                     ],
                                 }
                             }
@@ -6793,7 +6805,7 @@ def generate_qwen4_manifest(
                         "module": "qwen4_moe",
                         "entry": "moe_combine_shared_hc",
                         "params": ["bytes<80>"],
-                        "grid": ["tokens", 4, 1],
+                        "grid": ["tokens", 16, 1],
                         "block": [256, 1, 1],
                         "args": [
                             {
@@ -6869,7 +6881,7 @@ def generate_qwen4_manifest(
         mb.add_op(
             "dflash_embed_block",
             {
-                "params": ["in buffer<i64>@vram", "in buffer<bf16>@vram", "out buffer<bf16>@vram", "u32"],
+                "params": ["in buffer<i64>@vram", "in buffer<bf16>@ram_pool", "out buffer<bf16>@vram", "u32"],
                 "impl": {
                     "launches": [
                         {
@@ -7144,7 +7156,7 @@ def generate_qwen4_manifest(
                     "in buffer<bf16>@vram",
                     "in buffer<i32>@vram",
                     "in buffer<i32>@vram",
-                    "in buffer<i32>@vram",
+                    "in buffer<i32>@mailbox",
                     "inout state@vram_vmm",
                     "u32",
                     "u32",
@@ -7210,7 +7222,7 @@ def generate_qwen4_manifest(
                     "params": [
                         "in buffer<bf16>@vram",
                         "in buffer<i8>@vram",
-                        "in buffer<f32>@vram",
+                        "in buffer<bf16>@vram",
                         "out buffer<f32>@vram",
                         "u32",
                         "u32",
@@ -7511,8 +7523,8 @@ def generate_qwen4_manifest(
                     "in buffer<f32>@vram",
                     "in buffer<i32>@vram",
                     "in buffer<i32>@vram",
-                    "out buffer<i64>@vram",
-                    "out buffer<i32>@vram",
+                    "out buffer<i64>@mailbox",
+                    "out buffer<i32>@mailbox",
                     "out buffer<f32>@vram",
                 ],
                 "impl": {
@@ -7558,7 +7570,7 @@ def generate_qwen4_manifest(
                     "in buffer<bf16>@vram",
                     "in buffer<i32>@vram",
                     "in buffer<i32>@vram",
-                    "in buffer<i32>@vram",
+                    "in buffer<i32>@mailbox",
                     "inout state@vram_vmm",
                 ],
                 "impl": {
@@ -7599,7 +7611,7 @@ def generate_qwen4_manifest(
                     "in buffer<bf16>@vram",
                     "in buffer<i32>@vram",
                     "in buffer<i32>@vram",
-                    "in buffer<i32>@vram",
+                    "in buffer<i32>@mailbox",
                     "inout state@vram_vmm",
                 ],
                 "impl": {
@@ -7644,7 +7656,7 @@ def generate_qwen4_manifest(
                     "in buffer<bf16>@vram",
                     "in buffer<i32>@vram",
                     "in buffer<i32>@vram",
-                    "in buffer<i32>@vram",
+                    "in buffer<i32>@mailbox",
                     "inout state@vram_vmm",
                 ],
                 "impl": {
@@ -7690,7 +7702,7 @@ def generate_qwen4_manifest(
                     "in buffer<bf16>@vram",
                     "in buffer<i32>@vram",
                     "in buffer<i32>@vram",
-                    "in buffer<i32>@vram",
+                    "in buffer<i32>@mailbox",
                     "inout state@vram_vmm",
                     "inout state@vram_vmm",
                     "inout state@ram_pool",
@@ -7838,7 +7850,7 @@ def generate_qwen4_manifest(
             "preserve_on_reset": True,
             "args": [
                 {"buf": "gdn_vsplit_sync"},
-                {"u32": 256},
+                {"u32": 320},
             ],
         },
         {
@@ -7860,6 +7872,27 @@ def generate_qwen4_manifest(
             ],
         },
     ]
+    if topology != "dma":
+        init_calls.insert(
+            1,
+            {
+                "label": "prewarm_moe_cache",
+                "op": "moe_prewarm_cache_uva",
+                "preserve_on_reset": True,
+                "args": [
+                    {"buf": "ram.moe_weights"},
+                    {"buf": "ram.moe_scales"},
+                    {"state": "expert_cache"},
+                    {"buf": "expert_cap"},
+                    {"buf": "cache_slot_owner"},
+                    {"buf": "expert_to_slot"},
+                    {"buf": "slot_last_used"},
+                    {"buf": "lru_clock"},
+                    {"constant": "MAX_CACHE_SLOTS"},
+                    {"constant": "NUM_LAYERS"},
+                ],
+            },
+        )
     if has_dflash:
         init_calls.append(
             {
@@ -8120,6 +8153,10 @@ def main() -> None:
 
     gpu_arch, cpu_isa = resolve_targets(args.machine, args.arch, args.cpu_isa, model_cfg)
     ple_tier = resolve_ple_tier(args.ple_tier, args.machine, profile_cfg)
+    gpu_vram_mib = 0
+    eff_machine_cfg_path = args.machine if (args.machine and args.machine.is_file()) else (ROOT / "machine.toml")
+    if eff_machine_cfg_path.is_file():
+        gpu_vram_mib = int(load_toml(eff_machine_cfg_path).get("gpu", {}).get("vram_mib", 0))
     target_triple = f"{gpu_arch}-{cpu_isa}"
 
     index_path = args.build_index or (ROOT / "build" / target_triple / "build_index.json")
@@ -8151,6 +8188,7 @@ def main() -> None:
         ple_tier_override=ple_tier,
         adaptive_draft_thresh_override=args.adaptive_draft_thresh,
         draft_vocab_bpe_override=args.draft_vocab_bpe,
+        gpu_vram_mib=gpu_vram_mib,
     )
 
     out_path = args.out or (ROOT / "artifacts" / "manifests" / target_triple / f"{args.profile}.json")
