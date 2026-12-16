@@ -1947,6 +1947,8 @@ def build_spec_decode_calls(
     use_dflash_fp8: bool = False,
     target_fp8_groups: frozenset[str] = frozenset(),
     target_w8_dtype: str = "q8b128",
+    use_draft_head_subset: bool = False,
+    draft_vocab_bpe: int = 65536,
 ) -> list[dict[str, Any]]:
     """Fused single-graph Stage 2 DFlash2 draft + 8-token target verify + exact `nacc` state commit."""
     calls: list[dict[str, Any]] = []
@@ -2184,7 +2186,27 @@ def build_spec_decode_calls(
             "args": [{"buf": "df_h"}, {"buf": "df_pred_h"}],
         }
     )
-    if fp8_lm_head:
+    if use_draft_head_subset:
+        calls.append(
+            {
+                "label": "df.pred_lm_head",
+                "op": "gemm_q8_m8_draft_head_f32",
+                "lane": 0,
+                "args": [
+                    {"buf": "df_pred_h"},
+                    {"buf": "w.lm_head"},
+                    {"buf": "w.lm_head.scale"},
+                    {"buf": "df_pred_logits"},
+                    t7,
+                    {"u32": draft_vocab_bpe},
+                    {"u32": 248044},
+                    {"u32": 32},
+                    {"constant": "VOCAB"},
+                    {"constant": "HIDDEN"},
+                ],
+            }
+        )
+    elif fp8_lm_head:
         calls.append(
             {
                 "label": "df.pred_lm_head",
@@ -2478,6 +2500,7 @@ def generate_qwen4_manifest(
     numa_override: str | None = None,
     ple_tier_override: str | None = None,
     adaptive_draft_thresh_override: float | None = None,
+    draft_vocab_bpe_override: int | None = None,
 ) -> dict[str, Any]:
     num_layers = int(num_layers_override or profile_cfg.get("num_layers", 40))
     topology = str(topology_override or profile_cfg.get("topology", "uva")).strip().lower()
@@ -2566,8 +2589,22 @@ def generate_qwen4_manifest(
     adaptive_draft_thresh = float(
         adaptive_draft_thresh_override
         if adaptive_draft_thresh_override is not None
-        else profile_cfg.get("adaptive_draft_thresh", 0.08)
+        else profile_cfg.get("adaptive_draft_thresh", 1.4)
     )
+    draft_vocab_bpe = int(
+        draft_vocab_bpe_override
+        if draft_vocab_bpe_override is not None
+        else profile_cfg.get("draft_vocab_bpe", 65536)
+    )
+    use_draft_head_subset = (
+        has_dflash
+        and use_target_q8
+        and ("lm_head" in target_fp8_groups)
+        and draft_vocab_bpe > 0
+        and draft_vocab_bpe < VOCAB
+        and (draft_vocab_bpe % 16 == 0)
+    )
+    draft_logits_cols: int | str = (draft_vocab_bpe + 32) if use_draft_head_subset else "VOCAB"
 
     if num_qsa == 0 or num_gdn == 0:
         raise SystemExit(f"Profile `{profile_name}` must include both GDN and QSA layers (got num_layers={num_layers}).")
@@ -3236,7 +3273,7 @@ def generate_qwen4_manifest(
             ("df_mlp_inter", "bf16", ["DFLASH_BLOCK", "DFLASH_MLP_INTER"]),
             ("df_mlp_out", "bf16", ["DFLASH_BLOCK", "HIDDEN"]),
             ("df_pred_h", "bf16", ["DFLASH_PRED_ROWS", "HIDDEN"]),
-            ("df_pred_logits", "f32", ["DFLASH_PRED_ROWS", "VOCAB"]),
+            ("df_pred_logits", "f32", ["DFLASH_PRED_ROWS", draft_logits_cols]),
             ("df_hidden_r", "bf16", ["DFLASH_PRED_ROWS", "DFLASH_SEL_RANK"]),
             ("df_cand_ids", "i64", ["DFLASH_PRED_ROWS", "DFLASH_TOP_K"]),
             ("df_cand_vals", "f32", ["DFLASH_PRED_ROWS", "DFLASH_TOP_K"]),
@@ -3246,7 +3283,7 @@ def generate_qwen4_manifest(
             ("spec_verify_logits", "f32", ["DFLASH_BLOCK", "VOCAB"]),
             ("spec_verify_pred", "i64", ["DFLASH_BLOCK"]),
             ("spec_verify_accept", "u32", ["DFLASH_BLOCK"]),
-            ("spec_verify_ws_max", "f32", ["DFLASH_BLOCK", 16]),
+            ("spec_verify_ws_max", "f32", ["DFLASH_BLOCK", 32]),
             ("spec_verify_ws_id", "i32", ["DFLASH_BLOCK", 16]),
             ("spec_gdn_qkv", "bf16", ["NUM_GDN_LAYERS", "DFLASH_BLOCK", "GDN_CONV_DIM"]),
             ("spec_gdn_qkv_conv", "bf16", ["NUM_GDN_LAYERS", "DFLASH_BLOCK", "GDN_CONV_DIM"]),
@@ -7166,6 +7203,34 @@ def generate_qwen4_manifest(
                 },
             },
         )
+        if use_draft_head_subset:
+            mb.add_op(
+                "gemm_q8_m8_draft_head_f32",
+                {
+                    "params": [
+                        "in buffer<bf16>@vram",
+                        "in buffer<i8>@vram",
+                        "in buffer<f32>@vram",
+                        "out buffer<f32>@vram",
+                        "u32",
+                        "u32",
+                        "u32",
+                        "u32",
+                        "u32",
+                        "u32",
+                    ],
+                    "impl": {
+                        "launches": [
+                            {
+                                "module": "qwen4_core",
+                                "entry": "gemm_bf16_q8b128_m8_draft_head_f32",
+                                "grid": [(draft_vocab_bpe + 32 + 15) // 16, 1, 1],
+                                "block": [256, 1, 1],
+                            }
+                        ]
+                    },
+                },
+            )
         mb.add_op(
             "dflash_logits_topk16",
             {
@@ -7179,40 +7244,71 @@ def generate_qwen4_manifest(
                     "scratch_ids": {
                         "arena": "vram",
                         "dtype": "i64",
-                        "shape": [DFLASH_PRED_ROWS, 32, DFLASH_TOP_K],
+                        "shape": [DFLASH_PRED_ROWS, 16 if use_draft_head_subset else 32, DFLASH_TOP_K],
                         "align": 64,
                     },
                     "scratch_vals": {
                         "arena": "vram",
                         "dtype": "f32",
-                        "shape": [DFLASH_PRED_ROWS, 32, DFLASH_TOP_K],
+                        "shape": [DFLASH_PRED_ROWS, 16 if use_draft_head_subset else 32, DFLASH_TOP_K],
                         "align": 64,
                     },
                 },
                 "impl": {
                     "launches": [
-                        {
-                            "module": "qwen4_dflash2",
-                            "entry": "dflash_logits_topk16_split16",
-                            "params": [
-                                "in buffer<f32>@vram",
-                                "out buffer<i64>@vram",
-                                "out buffer<f32>@vram",
-                                "inout buffer<i64>@vram",
-                                "inout buffer<f32>@vram",
-                                "inout buffer<u32>@vram",
-                            ],
-                            "grid": [DFLASH_PRED_ROWS, 32, 1],
-                            "block": [128, 1, 1],
-                            "args": [
-                                {"param": 0},
-                                {"param": 1},
-                                {"param": 2},
-                                {"scratch": "scratch_ids"},
-                                {"scratch": "scratch_vals"},
-                                {"param": 3},
-                            ],
-                        }
+                        (
+                            {
+                                "module": "qwen4_dflash2",
+                                "entry": "dflash_logits_topk16_draft_split16",
+                                "params": [
+                                    "in buffer<f32>@vram",
+                                    "out buffer<i64>@vram",
+                                    "out buffer<f32>@vram",
+                                    "inout buffer<i64>@vram",
+                                    "inout buffer<f32>@vram",
+                                    "inout buffer<u32>@vram",
+                                    "u32",
+                                    "u32",
+                                    "u32",
+                                ],
+                                "grid": [DFLASH_PRED_ROWS, 16, 1],
+                                "block": [128, 1, 1],
+                                "args": [
+                                    {"param": 0},
+                                    {"param": 1},
+                                    {"param": 2},
+                                    {"scratch": "scratch_ids"},
+                                    {"scratch": "scratch_vals"},
+                                    {"param": 3},
+                                    {"u32": draft_vocab_bpe},
+                                    {"u32": 248044},
+                                    {"u32": 32},
+                                ],
+                            }
+                            if use_draft_head_subset
+                            else {
+                                "module": "qwen4_dflash2",
+                                "entry": "dflash_logits_topk16_split16",
+                                "params": [
+                                    "in buffer<f32>@vram",
+                                    "out buffer<i64>@vram",
+                                    "out buffer<f32>@vram",
+                                    "inout buffer<i64>@vram",
+                                    "inout buffer<f32>@vram",
+                                    "inout buffer<u32>@vram",
+                                ],
+                                "grid": [DFLASH_PRED_ROWS, 32, 1],
+                                "block": [128, 1, 1],
+                                "args": [
+                                    {"param": 0},
+                                    {"param": 1},
+                                    {"param": 2},
+                                    {"scratch": "scratch_ids"},
+                                    {"scratch": "scratch_vals"},
+                                    {"param": 3},
+                                ],
+                            }
+                        )
                     ]
                 },
             },
@@ -7851,6 +7947,8 @@ def generate_qwen4_manifest(
             use_dflash_fp8=use_dflash_fp8,
             target_fp8_groups=target_fp8_groups,
             target_w8_dtype=target_w8_dtype,
+            use_draft_head_subset=use_draft_head_subset,
+            draft_vocab_bpe=draft_vocab_bpe,
         )
         mb.add_program(
             "spec_decode",
@@ -7998,7 +8096,13 @@ def main() -> None:
         "--adaptive-draft-thresh",
         type=float,
         default=None,
-        help="DFlash2 T>0 confidence-chain adaptive draft length P_alive threshold (default: 0.08; <=0 disables)",
+        help="DFlash2 confidence calibration temp for lossless adaptive verify length m* (default: 1.4; <=0 disables)",
+    )
+    ap.add_argument(
+        "--draft-vocab-bpe",
+        type=int,
+        default=None,
+        help="Zero-VRAM DFlash2 draft head leading BPE rows + 32 special rows (default: 65536; 0 = full 248320)",
     )
     ap.add_argument("--build-index", type=Path, default=None, help="Optional explicit build_index.json path")
     ap.add_argument("--write-config", action="store_true", help="Write local gitignored kern-edge.toml")
@@ -8046,6 +8150,7 @@ def main() -> None:
         numa_override=args.numa,
         ple_tier_override=ple_tier,
         adaptive_draft_thresh_override=args.adaptive_draft_thresh,
+        draft_vocab_bpe_override=args.draft_vocab_bpe,
     )
 
     out_path = args.out or (ROOT / "artifacts" / "manifests" / target_triple / f"{args.profile}.json")

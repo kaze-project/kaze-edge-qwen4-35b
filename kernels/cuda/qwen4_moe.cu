@@ -3481,7 +3481,6 @@ __global__ void moe_combine_shared(MoeCombineArgs a) {
     }
     float sg = sigmoid_dev(block_reduce_sum_256(dot, s_red));
 
-    uint32_t has_cpu = (a.cpu_plan->num_cpu_experts > 0u) ? 1u : 0u;
     const uint8_t* gpu_mask = a.gpu_plan->gpu_slot_mask + static_cast<uint64_t>(t) * QWEN4_TOP_K;
     uint32_t gmask = 0u;
 #pragma unroll
@@ -3490,6 +3489,7 @@ __global__ void moe_combine_shared(MoeCombineArgs a) {
             gmask |= (1u << k);
         }
     }
+    uint32_t has_cpu = (gmask != 0xFFu && a.cpu_plan->num_cpu_experts > 0u) ? 1u : 0u;
 
     uint32_t f4_idx = tid * 2u;
     float4 a0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -3700,7 +3700,6 @@ __global__ void moe_combine_shared_hc(MoeCombineHcArgs a) {
     }
     float sg = sigmoid_dev(block_reduce_sum_256(dot, s_red));
 
-    uint32_t has_cpu = (a.cpu_plan->num_cpu_experts > 0u) ? 1u : 0u;
     const uint8_t* gpu_mask = a.gpu_plan->gpu_slot_mask + static_cast<uint64_t>(t) * QWEN4_TOP_K;
     uint32_t gmask = 0u;
 #pragma unroll
@@ -3709,6 +3708,7 @@ __global__ void moe_combine_shared_hc(MoeCombineHcArgs a) {
             gmask |= (1u << k);
         }
     }
+    uint32_t has_cpu = (gmask != 0xFFu && a.cpu_plan->num_cpu_experts > 0u) ? 1u : 0u;
 
     if (num_chunks > 1u) {
         // Multi-CTA path (e.g., grid = (tokens, 4, 1)): 512 dims/CTA -> 2 dims/thread (coalesced float2 / bf16x2).

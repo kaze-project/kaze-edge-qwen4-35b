@@ -469,26 +469,29 @@ def test_dflash_selector_stoch_and_adaptive(cu: CudaDriver, rng: np.random.Gener
     tol_sel = 0.25 if n_sel <= 1024 else 0.025
     assert tvd_sel < tol_sel, f"selector row-0 TVD={tvd_sel:.4f} >= {tol_sel}"
 
-    # 3. Adaptive draft length `d_active_k`: uniform unary (zero hidden_r) -> 2; peaked unary -> 8
+    # 3. Adaptive draft length `d_active_k` (BOTH T>0 and T=0 greedy!): uniform -> 1; peaked -> 8
     cu.copy_htod(d_hr, np.zeros(hidden_r.size * 2, dtype=np.uint8).tobytes())
-    cu.copy_htod(d_cval, np.zeros((PRED_ROWS, TOP_K16), dtype=np.float32).tobytes())
-    pack_unif = struct.pack(
-        "<14QfIQ",
-        d_cids, d_cval, d_hr, d_pcb, d_scb, d_in_toks, d_spec_got,
-        d_temp, d_topk, d_seed, d_pos, d_qprobs, d_qchosen, d_active_k,
-        0.5, 0, 0,
-    )
-    launch_pack(cu, "qwen4_dflash2", "dflash_selector_walk_stoch", (1, 1, 1), (SEL_RANK, 1, 1), pack_unif)
-    cu.synchronize()
-    assert int(np.frombuffer(cu.copy_dtoh(d_active_k, 4), dtype=np.int32)[0]) == 2
+    for tv_a, tkv_a in ((0.8, 0), (0.0, 0)):
+        cu.copy_htod(d_temp, np.array([tv_a], dtype=np.float32).tobytes())
+        cu.copy_htod(d_topk, np.array([tkv_a], dtype=np.int32).tobytes())
+        cu.copy_htod(d_cval, np.zeros((PRED_ROWS, TOP_K16), dtype=np.float32).tobytes())
+        pack_adapt = struct.pack(
+            "<14QfIQ",
+            d_cids, d_cval, d_hr, d_pcb, d_scb, d_in_toks, d_spec_got,
+            d_temp, d_topk, d_seed, d_pos, d_qprobs, d_qchosen, d_active_k,
+            1.0, 0, 0,
+        )
+        launch_pack(cu, "qwen4_dflash2", "dflash_selector_walk_stoch", (1, 1, 1), (SEL_RANK, 1, 1), pack_adapt)
+        cu.synchronize()
+        assert int(np.frombuffer(cu.copy_dtoh(d_active_k, 4), dtype=np.int32)[0]) == 1
 
-    peaked = np.full((PRED_ROWS, TOP_K16), -20.0, dtype=np.float32)
-    peaked[:, 0] = 20.0
-    cu.copy_htod(d_cval, peaked.tobytes())
-    launch_pack(cu, "qwen4_dflash2", "dflash_selector_walk_stoch", (1, 1, 1), (SEL_RANK, 1, 1), pack_unif)
-    cu.synchronize()
-    assert int(np.frombuffer(cu.copy_dtoh(d_active_k, 4), dtype=np.int32)[0]) == 8
-    print(f"[PASS] dflash_selector_walk_stoch greedy parity + TVD={tvd_sel:.4f} + adaptive d_active_k")
+        peaked = np.full((PRED_ROWS, TOP_K16), -20.0, dtype=np.float32)
+        peaked[:, 0] = 20.0
+        cu.copy_htod(d_cval, peaked.tobytes())
+        launch_pack(cu, "qwen4_dflash2", "dflash_selector_walk_stoch", (1, 1, 1), (SEL_RANK, 1, 1), pack_adapt)
+        cu.synchronize()
+        assert int(np.frombuffer(cu.copy_dtoh(d_active_k, 4), dtype=np.int32)[0]) == 8
+    print(f"[PASS] dflash_selector_walk_stoch greedy parity + TVD={tvd_sel:.4f} + T=0/T>0 adaptive d_active_k")
 
 
 def test_dflash_verify_lossless_speculative(cu: CudaDriver, rng: np.random.Generator, n_trials: int) -> None:
@@ -512,7 +515,7 @@ def test_dflash_verify_lossless_speculative(cu: CudaDriver, rng: np.random.Gener
     d_ak = cu.alloc(4)
     d_pred = cu.alloc(BLOCK * 8)
     d_acc = cu.alloc(BLOCK * 4)
-    d_ws_max = cu.alloc(BLOCK * 16 * 4)
+    d_ws_max = cu.alloc(BLOCK * 32 * 4)
     d_ws_id = cu.alloc(BLOCK * 16 * 4)
     d_done = cu.alloc(BLOCK * 4)
     d_out_toks = cu.alloc(BLOCK * 8)
@@ -525,7 +528,7 @@ def test_dflash_verify_lossless_speculative(cu: CudaDriver, rng: np.random.Gener
     cu.copy_htod(d_minp, np.array([0.0], dtype=np.float32).tobytes())
 
     for match_len in (0, 2, 7):
-        for ak in (2, 4, 6, 8):
+        for ak in (1, 2, 4, 6, 8):
             spec_t = np.array([999] + [int(true_argmax[i]) if i < match_len else (int(true_argmax[i]) + 1) % VOCAB for i in range(7)], dtype=np.int64)
             cu.copy_htod(d_spec_toks, spec_t.tobytes())
             cu.copy_htod(d_ak, np.array([ak], dtype=np.int32).tobytes())
@@ -834,6 +837,112 @@ def test_active_k_kernel_parity(cu: CudaDriver, rng: np.random.Generator) -> Non
     print("[PASS] _ak kernel parity (GDN vsplit + MoE plan + QSA prep/KV-immute) for k=[2,5,8]")
 
 
+def test_draft_head_and_topk16_parity(cu: CudaDriver, rng: np.random.Generator) -> None:
+    """Verify zero-VRAM draft head GEMM + draft-vocab split-16 top-16 match full-vocab reference bit-for-bit."""
+    tokens, k_dim = PRED_ROWS, 512
+    full_vocab = 2048
+    n_bpe = 256
+    special_base = 1920
+    special_cnt = 32
+    n_out = n_bpe + special_cnt
+
+    x = round_bf16(rng.normal(0.0, 0.3, size=(tokens, k_dim)).astype(np.float32))
+    w_q8 = rng.integers(-64, 65, size=(full_vocab, k_dim), dtype=np.int8)
+    w_sc = rng.uniform(0.005, 0.02, size=(k_dim // 128, full_vocab)).astype(np.float32)
+
+    d_x = cu.alloc(x.size * 2, zero=False)
+    cu.copy_htod(d_x, f32_to_bf16_u16(x).tobytes())
+    d_wq = cu.alloc(w_q8.nbytes, zero=False)
+    cu.copy_htod(d_wq, w_q8.tobytes())
+    d_ws = cu.alloc(w_sc.nbytes, zero=False)
+    cu.copy_htod(d_ws, w_sc.tobytes())
+    d_full_out = cu.alloc(tokens * full_vocab * 4)
+    d_draft_out = cu.alloc(tokens * n_out * 4)
+
+    cu.launch(
+        "qwen4_core",
+        "gemm_bf16_q8b128_m8_tn_f32",
+        ((full_vocab + 15) // 16, 1, 1),
+        (256, 1, 1),
+        [
+            ctypes.c_uint64(d_x),
+            ctypes.c_uint64(d_wq),
+            ctypes.c_uint64(d_ws),
+            ctypes.c_uint64(d_full_out),
+            ctypes.c_uint32(tokens),
+            ctypes.c_uint32(full_vocab),
+            ctypes.c_uint32(k_dim),
+        ],
+    )
+    cu.launch(
+        "qwen4_core",
+        "gemm_bf16_q8b128_m8_draft_head_f32",
+        ((n_out + 15) // 16, 1, 1),
+        (256, 1, 1),
+        [
+            ctypes.c_uint64(d_x),
+            ctypes.c_uint64(d_wq),
+            ctypes.c_uint64(d_ws),
+            ctypes.c_uint64(d_draft_out),
+            ctypes.c_uint32(tokens),
+            ctypes.c_uint32(n_bpe),
+            ctypes.c_uint32(special_base),
+            ctypes.c_uint32(special_cnt),
+            ctypes.c_uint32(full_vocab),
+            ctypes.c_uint32(k_dim),
+        ],
+    )
+    cu.synchronize()
+
+    full_got = np.frombuffer(cu.copy_dtoh(d_full_out, tokens * full_vocab * 4), dtype=np.float32).reshape(tokens, full_vocab)
+    draft_got = np.frombuffer(cu.copy_dtoh(d_draft_out, tokens * n_out * 4), dtype=np.float32).reshape(tokens, n_out)
+    ref_slice = np.concatenate([full_got[:, :n_bpe], full_got[:, special_base : special_base + special_cnt]], axis=1)
+    assert np.array_equal(draft_got, ref_slice), (
+        f"draft_head_f32 mismatch: max_err={np.max(np.abs(draft_got - ref_slice))}"
+    )
+
+    # Plant strong peaks in both leading BPE rows and special token range, verify top-16 ID mapping!
+    logits_in = rng.normal(0.0, 1.0, size=(PRED_ROWS, n_out)).astype(np.float32)
+    for r in range(PRED_ROWS):
+        logits_in[r, n_bpe + (r * 3) % special_cnt] = 25.0 + r
+        logits_in[r, 7 + r * 5] = 20.0 + r
+    cu.copy_htod(d_draft_out, logits_in.tobytes())
+    d_cids = cu.alloc(PRED_ROWS * TOP_K16 * 8)
+    d_cvals = cu.alloc(PRED_ROWS * TOP_K16 * 4)
+    d_sids = cu.alloc(PRED_ROWS * 16 * TOP_K16 * 8)
+    d_svals = cu.alloc(PRED_ROWS * 16 * TOP_K16 * 4)
+    d_done = cu.alloc(PRED_ROWS * 4)
+
+    cu.launch(
+        "qwen4_dflash2",
+        "dflash_logits_topk16_draft_split16",
+        (PRED_ROWS, 16, 1),
+        (128, 1, 1),
+        [
+            ctypes.c_uint64(d_draft_out),
+            ctypes.c_uint64(d_cids),
+            ctypes.c_uint64(d_cvals),
+            ctypes.c_uint64(d_sids),
+            ctypes.c_uint64(d_svals),
+            ctypes.c_uint64(d_done),
+            ctypes.c_uint32(n_bpe),
+            ctypes.c_uint32(special_base),
+            ctypes.c_uint32(special_cnt),
+        ],
+    )
+    cu.synchronize()
+    got_ids = np.frombuffer(cu.copy_dtoh(d_cids, PRED_ROWS * TOP_K16 * 8), dtype=np.int64).reshape(PRED_ROWS, TOP_K16)
+    got_vals = np.frombuffer(cu.copy_dtoh(d_cvals, PRED_ROWS * TOP_K16 * 4), dtype=np.float32).reshape(PRED_ROWS, TOP_K16)
+    id_map = np.concatenate([np.arange(n_bpe, dtype=np.int64), np.arange(special_base, special_base + special_cnt, dtype=np.int64)])
+    for r in range(PRED_ROWS):
+        order = sorted(range(n_out), key=lambda idx: (-float(logits_in[r, idx]), int(id_map[idx])))[:TOP_K16]
+        ref_ids = np.array([id_map[idx] for idx in order], dtype=np.int64)
+        ref_vals = np.array([logits_in[r, idx] for idx in order], dtype=np.float32)
+        assert np.array_equal(got_ids[r], ref_ids), f"row {r} topk16_draft IDs mismatch: {got_ids[r]} vs {ref_ids}"
+        assert np.array_equal(got_vals[r], ref_vals), f"row {r} topk16_draft vals mismatch"
+    print("[PASS] gemm_bf16_q8b128_m8_draft_head_f32 + dflash_logits_topk16_draft_split16 bit-exact parity")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--kernels", type=Path, default=None)
@@ -861,6 +970,7 @@ def main() -> None:
         test_dflash_selector_stoch_and_adaptive(cu, rng, n_trials=n_trials)
         test_dflash_verify_lossless_speculative(cu, rng, n_trials=n_trials)
         test_active_k_kernel_parity(cu, rng)
+        test_draft_head_and_topk16_parity(cu, rng)
     print("ALL test_stochastic_dflash.py TESTS PASSED!")
 
 

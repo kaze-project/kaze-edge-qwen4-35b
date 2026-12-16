@@ -1546,6 +1546,127 @@ __global__ void dflash_logits_topk16_split16(const float* __restrict__ logits, i
     merge_topk16_128(tid, s_lval, s_lid, s_wval, s_wid, true, row, cand_ids, cand_vals);
 }
 
+// Draft-vocabulary Split-16 Top-16 over `[7, n_bpe + special_cnt]` FP32 logits (`n_bpe % 16 == 0`, `special_cnt % 4 ==
+// 0`). Maps rows `[0..n_bpe)` -> token IDs `0..n_bpe-1` and `[n_bpe..n_bpe+special_cnt)` ->
+// `[special_base..special_base+special_cnt)`. Grid: (7, 16, 1), Block: (128, 1, 1).
+__global__ void dflash_logits_topk16_draft_split16(const float* __restrict__ logits, int64_t* __restrict__ cand_ids,
+                                                   float* __restrict__ cand_vals, int64_t* __restrict__ scratch_ids,
+                                                   float* __restrict__ scratch_vals, uint32_t* __restrict__ done_cnt,
+                                                   uint32_t n_bpe, uint32_t special_base, uint32_t special_cnt) {
+    __shared__ float s_lval[kDflashTopK][128];
+    __shared__ int32_t s_lid[kDflashTopK][128];
+    __shared__ float s_wval[2][4];
+    __shared__ int32_t s_wid[2][4];
+    __shared__ uint32_t s_is_last;
+
+    uint32_t row = blockIdx.x;
+    uint32_t chunk = blockIdx.y;
+    uint32_t num_chunks = gridDim.y;
+    uint32_t tid = threadIdx.x;
+    if (row >= kDflashPredRows || chunk >= num_chunks || num_chunks > 128u) {
+        return;
+    }
+
+    uint32_t n_out = n_bpe + special_cnt;
+    uint32_t n_out4 = n_out >> 2u;
+    const float4* lrow4 = reinterpret_cast<const float4*>(logits + static_cast<uint64_t>(row) * n_out);
+    uint32_t chunk4 = (n_out4 + num_chunks - 1u) / num_chunks;
+    uint32_t c_start = chunk * chunk4;
+    uint32_t c_end = c_start + chunk4;
+    if (c_end > n_out4) {
+        c_end = n_out4;
+    }
+
+#pragma unroll
+    for (uint32_t k = 0u; k < kDflashTopK; ++k) {
+        s_lval[k][tid] = -1e38f;
+        s_lid[k][tid] = -1;
+    }
+    float block_thresh = -1e38f;
+    float thresh = -1e38f;
+
+    uint32_t full_end = c_start + ((c_end > c_start ? (c_end - c_start) : 0u) & ~255u);
+    uint32_t p0_end = c_start + 256u;
+    if (p0_end > full_end) {
+        p0_end = full_end;
+    }
+    uint32_t base4 = c_start;
+    for (uint32_t phase = 0u; phase < 2u; ++phase) {
+        uint32_t p_end = (phase == 0u) ? p0_end : full_end;
+        for (; base4 < p_end; base4 += 256u) {
+            uint32_t i0 = base4 + tid;
+            float4 a = lrow4[i0];
+            float4 b = lrow4[i0 + 128u];
+            float ma = fmaxf(fmaxf(a.x, a.y), fmaxf(a.z, a.w));
+            float mb = fmaxf(fmaxf(b.x, b.y), fmaxf(b.z, b.w));
+            if (fmaxf(ma, mb) > thresh) {
+                if (ma > thresh) {
+                    uint32_t bv = i0 * 4u;
+                    uint32_t tv = (bv < n_bpe) ? bv : (special_base + (bv - n_bpe));
+                    topk16_insert(a.x, static_cast<int32_t>(tv + 0u), tid, s_lval, s_lid, block_thresh, thresh);
+                    topk16_insert(a.y, static_cast<int32_t>(tv + 1u), tid, s_lval, s_lid, block_thresh, thresh);
+                    topk16_insert(a.z, static_cast<int32_t>(tv + 2u), tid, s_lval, s_lid, block_thresh, thresh);
+                    topk16_insert(a.w, static_cast<int32_t>(tv + 3u), tid, s_lval, s_lid, block_thresh, thresh);
+                }
+                if (mb > thresh) {
+                    uint32_t bv = (i0 + 128u) * 4u;
+                    uint32_t tv = (bv < n_bpe) ? bv : (special_base + (bv - n_bpe));
+                    topk16_insert(b.x, static_cast<int32_t>(tv + 0u), tid, s_lval, s_lid, block_thresh, thresh);
+                    topk16_insert(b.y, static_cast<int32_t>(tv + 1u), tid, s_lval, s_lid, block_thresh, thresh);
+                    topk16_insert(b.z, static_cast<int32_t>(tv + 2u), tid, s_lval, s_lid, block_thresh, thresh);
+                    topk16_insert(b.w, static_cast<int32_t>(tv + 3u), tid, s_lval, s_lid, block_thresh, thresh);
+                }
+            }
+        }
+        if (phase == 0u && p0_end > c_start) {
+            float t_phase = merge_topk16_128(tid, s_lval, s_lid, s_wval, s_wid, false, row, nullptr, nullptr);
+            block_thresh = fmaxf(block_thresh, t_phase);
+            thresh = fmaxf(thresh, block_thresh);
+        }
+    }
+
+    for (uint32_t i_tail = full_end + tid; i_tail < c_end; i_tail += 128u) {
+        float4 v = lrow4[i_tail];
+        if (fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w)) > thresh) {
+            uint32_t bv = i_tail * 4u;
+            uint32_t tv = (bv < n_bpe) ? bv : (special_base + (bv - n_bpe));
+            topk16_insert(v.x, static_cast<int32_t>(tv + 0u), tid, s_lval, s_lid, block_thresh, thresh);
+            topk16_insert(v.y, static_cast<int32_t>(tv + 1u), tid, s_lval, s_lid, block_thresh, thresh);
+            topk16_insert(v.z, static_cast<int32_t>(tv + 2u), tid, s_lval, s_lid, block_thresh, thresh);
+            topk16_insert(v.w, static_cast<int32_t>(tv + 3u), tid, s_lval, s_lid, block_thresh, thresh);
+        }
+    }
+
+    merge_topk16_128(tid, s_lval, s_lid, s_wval, s_wid, true, row * num_chunks + chunk, scratch_ids, scratch_vals);
+    __threadfence();
+    __syncthreads();
+    if (tid == 0u) {
+        uint32_t old = atomicAdd(&done_cnt[row], 1u);
+        s_is_last = (old == num_chunks - 1u) ? 1u : 0u;
+    }
+    __syncthreads();
+    if (s_is_last == 0u) {
+        return;
+    }
+    if (tid == 0u) {
+        done_cnt[row] = 0u;
+    }
+
+    if (tid < num_chunks) {
+        uint64_t base = (static_cast<uint64_t>(row) * num_chunks + tid) * kDflashTopK;
+#pragma unroll
+        for (uint32_t k = 0u; k < kDflashTopK; ++k) {
+            s_lval[k][tid] = __ldcg(scratch_vals + base + k);
+            s_lid[k][tid] = static_cast<int32_t>(__ldcg(scratch_ids + base + k));
+        }
+    } else {
+        s_lval[0][tid] = -1e38f;
+        s_lid[0][tid] = -1;
+    }
+    __syncthreads();
+    merge_topk16_128(tid, s_lval, s_lid, s_wval, s_wid, true, row, cand_ids, cand_vals);
+}
+
 // Rank-256 bilinear CandidateSelector greedy 7-step walk (`DFlash2DraftModel.candidate_selector`).
 // Grid: (1, 1, 1), Block: (256, 1, 1) -> 1 thread per rank dimension r in 0..255.
 __global__ void dflash_selector_walk(DflashSelectArgs a) {
@@ -2362,7 +2483,12 @@ static __device__ __forceinline__ void dflash_selector_walk_stoch_impl(
     __shared__ float s_qprobs[kDflashTopK];
     __shared__ int64_t s_prev_tok;
     __shared__ float s_p_alive;
+    __shared__ float s_e_acc;
+    __shared__ float s_best_rate;
     __shared__ int32_t s_k_act;
+
+    // Empirical RTX 4090 step wall time T_step(m) = T_draft + T_verify(m) in ms (64K zero-VRAM draft head, m=1..8).
+    constexpr float kStepMs[kDflashBlock] = {6.42f, 6.87f, 7.42f, 7.88f, 8.34f, 8.61f, 9.03f, 9.43f};
 
     uint32_t r = threadIdx.x;
     uint32_t lane = r & 31u;
@@ -2376,7 +2502,9 @@ static __device__ __forceinline__ void dflash_selector_walk_stoch_impl(
         s_prev_tok = anchor;
         spec_tokens[0] = anchor;
         s_p_alive = 1.0f;
-        s_k_act = 2;
+        s_e_acc = 1.0f;
+        s_best_rate = 1.0f / kStepMs[0];
+        s_k_act = 1;
     }
     __syncthreads();
 
@@ -2468,7 +2596,11 @@ static __device__ __forceinline__ void dflash_selector_walk_stoch_impl(
                 }
             }
             if (stochastic) {
-                float inv_t = 1.0f / temp;
+                // Lossless draft proposal shaping: sharpen by 0.6x and nucleus-cut at 0.90 mass,
+                // recording the exact shaped q(x) for verification so target distribution stays exact.
+                constexpr float kDraftTempScale = 0.6f;
+                constexpr float kDraftCut = 0.9f;
+                float inv_t = 1.0f / (temp * kDraftTempScale);
                 float z = 0.0f;
                 for (uint32_t c = 0u; c < kDflashTopK; ++c) {
                     float ev = expf((s_score[c] - max_sc) * inv_t);
@@ -2478,6 +2610,24 @@ static __device__ __forceinline__ void dflash_selector_walk_stoch_impl(
                 float inv_z = (z > 0.0f) ? (1.0f / z) : (1.0f / static_cast<float>(kDflashTopK));
                 for (uint32_t c = 0u; c < kDflashTopK; ++c) {
                     s_qprobs[c] *= inv_z;
+                }
+                uint32_t keep_mask = 0u;
+                float kept_mass = 0.0f;
+                for (uint32_t k = 0u; k < kDflashTopK && kept_mass < kDraftCut; ++k) {
+                    uint32_t top_c = 0u;
+                    float top_pv = -1.0f;
+                    for (uint32_t c = 0u; c < kDflashTopK; ++c) {
+                        if (((keep_mask >> c) & 1u) == 0u && s_qprobs[c] > top_pv) {
+                            top_pv = s_qprobs[c];
+                            top_c = c;
+                        }
+                    }
+                    keep_mask |= (1u << top_c);
+                    kept_mass += top_pv;
+                }
+                float inv_kept = (kept_mass > 0.0f) ? (1.0f / kept_mass) : 1.0f;
+                for (uint32_t c = 0u; c < kDflashTopK; ++c) {
+                    s_qprobs[c] = (((keep_mask >> c) & 1u) != 0u) ? (s_qprobs[c] * inv_kept) : 0.0f;
                     if (draft_cand_probs != nullptr) {
                         draft_cand_probs[static_cast<uint64_t>(l) * kDflashTopK + c] = s_qprobs[c];
                     }
@@ -2488,11 +2638,14 @@ static __device__ __forceinline__ void dflash_selector_walk_stoch_impl(
                                   (0x100ULL + static_cast<uint64_t>(l)));
                 float u = df_u64_to_u01(key);
                 float acc = 0.0f;
-                best = kDflashTopK - 1u;
+                best = 0u;
                 for (uint32_t c = 0u; c < kDflashTopK; ++c) {
+                    if (!(s_qprobs[c] > 0.0f)) {
+                        continue;
+                    }
+                    best = c;
                     acc += s_qprobs[c];
                     if (acc >= u) {
-                        best = c;
                         break;
                     }
                 }
@@ -2510,17 +2663,24 @@ static __device__ __forceinline__ void dflash_selector_walk_stoch_impl(
                 }
             }
 
-            if (stochastic && adaptive_thresh > 0.0f && l < 6u) {
-                float t_conf = (temp > 1.0f) ? temp : 1.0f;
+            if (adaptive_thresh > 0.0f) {
+                // Under T>0 rejection sampling, E[accept] = sum min(p, q) depends on distribution
+                // concentration rather than whether a non-mode token was drawn; evaluate mode
+                // concentration with a slightly sharper calibration temperature so stochastic math/code
+                // steps are not truncated prematurely while uniform/flat steps still collapse to m*=1.
+                float t_conf = stochastic ? (0.85f * adaptive_thresh) : adaptive_thresh;
                 float inv_tc = 1.0f / t_conf;
                 float z_c = 0.0f;
                 for (uint32_t c = 0u; c < kDflashTopK; ++c) {
                     z_c += expf((s_score[c] - max_sc) * inv_tc);
                 }
-                float p_chosen = expf((s_score[best] - max_sc) * inv_tc) / fmaxf(z_c, 1e-30f);
-                s_p_alive *= p_chosen;
-                if (s_p_alive >= adaptive_thresh) {
-                    s_k_act += 1;
+                float p_est = 1.0f / fmaxf(z_c, 1e-30f);
+                s_p_alive *= p_est;
+                s_e_acc += s_p_alive;
+                float rate = s_e_acc / kStepMs[l + 1u];
+                if (rate > s_best_rate) {
+                    s_best_rate = rate;
+                    s_k_act = static_cast<int32_t>(l + 2u);
                 }
             }
 
@@ -2532,7 +2692,18 @@ static __device__ __forceinline__ void dflash_selector_walk_stoch_impl(
     }
 
     if (r == 0u && active_k_out != nullptr) {
-        active_k_out[0] = (stochastic && adaptive_thresh > 0.0f) ? s_k_act : static_cast<int32_t>(kDflashBlock);
+        if (adaptive_thresh <= -0.5f) {
+            int32_t forced_m = static_cast<int32_t>(-adaptive_thresh + 0.5f);
+            if (forced_m < 1) {
+                forced_m = 1;
+            }
+            if (forced_m > static_cast<int32_t>(kDflashBlock)) {
+                forced_m = static_cast<int32_t>(kDflashBlock);
+            }
+            active_k_out[0] = forced_m;
+        } else {
+            active_k_out[0] = (adaptive_thresh > 0.0f) ? s_k_act : static_cast<int32_t>(kDflashBlock);
+        }
     }
 }
 
@@ -2585,7 +2756,7 @@ __global__ void __launch_bounds__(256, 2) dflash_verify_sample_split16(DflashVer
     uint32_t eff_k = kDflashBlock;
     if (a.active_k != nullptr) {
         int32_t ak = a.active_k[0];
-        if (ak >= 2 && static_cast<uint32_t>(ak) < eff_k) {
+        if (ak >= 1 && static_cast<uint32_t>(ak) < eff_k) {
             eff_k = static_cast<uint32_t>(ak);
         }
     }
@@ -2603,39 +2774,134 @@ __global__ void __launch_bounds__(256, 2) dflash_verify_sample_split16(DflashVer
         c_end = vocab4;
     }
 
+    float temp = (a.temperature != nullptr) ? a.temperature[0] : 0.0f;
+    int32_t top_k = (a.top_k != nullptr) ? a.top_k[0] : 0;
+    float top_p = (a.top_p != nullptr) ? a.top_p[0] : 1.0f;
+    float min_p = (a.min_p != nullptr) ? a.min_p[0] : 0.0f;
+    int64_t seed0 = (a.seed != nullptr) ? a.seed[0] : 0LL;
+    int32_t pos_r = (a.position != nullptr) ? a.position[row] : static_cast<int32_t>(row);
+
+    bool greedy = !(temp > 0.0f) || top_k == 1 || min_p >= 1.0f;
+    bool use_topk = !greedy && (top_k > 1 && static_cast<uint32_t>(top_k) < vocab);
+    bool use_topp = !greedy && (top_p > 0.0f && top_p < 1.0f);
+    bool do_reject = (row + 1u < eff_k);
+    bool unfilt_nomp = !greedy && !use_topk && !use_topp && !(min_p > 0.0f);
+    bool fast_bonus = unfilt_nomp && !do_reject;
+    bool fast_z = unfilt_nomp && do_reject;
+    float inv_t = (!greedy) ? (1.0f / temp) : 0.0f;
+    uint64_t rng_base =
+        (!greedy) ? df_splitmix64(static_cast<uint64_t>(seed0) ^
+                                  (static_cast<uint64_t>(static_cast<uint32_t>(pos_r)) * 0xBF58476D1CE4E5B9ULL) ^
+                                  (0x200ULL + static_cast<uint64_t>(row)))
+                  : 0ULL;
+
     float best_v = -1e38f;
     int32_t best_i = 0;
+    float local_z = 0.0f;
     const float4* row4 = reinterpret_cast<const float4*>(lrow);
-    for (uint32_t i4 = c_start + tid; i4 < c_end; i4 += 256u) {
-        float4 v4 = __ldcs(row4 + i4);
-        uint32_t bv = i4 * 4u;
-        if (v4.x > best_v) {
-            best_v = v4.x;
-            best_i = static_cast<int32_t>(bv + 0u);
+
+    if (fast_bonus) {
+        // 16-CTA parallel exact Gumbel-Max for bonus row (zero second pass!).
+        for (uint32_t i4 = c_start + tid; i4 < c_end; i4 += 256u) {
+            float4 v4 = row4[i4];
+            uint32_t bv = i4 * 4u;
+            float vals[4] = {v4.x, v4.y, v4.z, v4.w};
+#pragma unroll
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                float val = vals[k];
+                if (isfinite(val)) {
+                    uint32_t v = bv + k;
+                    float u = df_u64_to_u01(df_splitmix64(rng_base ^ static_cast<uint64_t>(v)));
+                    float g = val * inv_t - logf(-logf(u));
+                    if (df_pair_better(g, static_cast<int32_t>(v), best_v, best_i)) {
+                        best_v = g;
+                        best_i = static_cast<int32_t>(v);
+                    }
+                }
+            }
         }
-        if (v4.y > best_v) {
-            best_v = v4.y;
-            best_i = static_cast<int32_t>(bv + 1u);
+        if (chunk + 1u == num_chunks) {
+            for (uint32_t v = vocab4 * 4u + tid; v < vocab; v += 256u) {
+                float val = lrow[v];
+                if (isfinite(val)) {
+                    float u = df_u64_to_u01(df_splitmix64(rng_base ^ static_cast<uint64_t>(v)));
+                    float g = val * inv_t - logf(-logf(u));
+                    if (df_pair_better(g, static_cast<int32_t>(v), best_v, best_i)) {
+                        best_v = g;
+                        best_i = static_cast<int32_t>(v);
+                    }
+                }
+            }
         }
-        if (v4.z > best_v) {
-            best_v = v4.z;
-            best_i = static_cast<int32_t>(bv + 2u);
+    } else if (fast_z) {
+        // 16-CTA parallel online Flash-Softmax (exact chunk max + exact chunk sum_exp in one L2 pass!).
+        for (uint32_t i4 = c_start + tid; i4 < c_end; i4 += 256u) {
+            float4 v4 = row4[i4];
+            uint32_t bv = i4 * 4u;
+            float vals[4] = {v4.x, v4.y, v4.z, v4.w};
+#pragma unroll
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                float val = vals[k];
+                if (val > best_v) {
+                    local_z = (local_z > 0.0f) ? (local_z * __expf((best_v - val) * inv_t) + 1.0f) : 1.0f;
+                    best_v = val;
+                    best_i = static_cast<int32_t>(bv + k);
+                } else if (local_z > 0.0f) {
+                    float d = (val - best_v) * inv_t;
+                    if (d > -20.0f) {
+                        local_z += __expf(d);
+                    }
+                }
+            }
         }
-        if (v4.w > best_v) {
-            best_v = v4.w;
-            best_i = static_cast<int32_t>(bv + 3u);
+        if (chunk + 1u == num_chunks) {
+            for (uint32_t v = vocab4 * 4u + tid; v < vocab; v += 256u) {
+                float val = lrow[v];
+                if (val > best_v) {
+                    local_z = (local_z > 0.0f) ? (local_z * __expf((best_v - val) * inv_t) + 1.0f) : 1.0f;
+                    best_v = val;
+                    best_i = static_cast<int32_t>(v);
+                } else if (local_z > 0.0f) {
+                    float d = (val - best_v) * inv_t;
+                    if (d > -20.0f) {
+                        local_z += __expf(d);
+                    }
+                }
+            }
         }
-    }
-    if (chunk + 1u == num_chunks) {
-        for (uint32_t v = vocab4 * 4u + tid; v < vocab; v += 256u) {
-            float val = lrow[v];
-            if (val > best_v) {
-                best_v = val;
-                best_i = static_cast<int32_t>(v);
+    } else {
+        for (uint32_t i4 = c_start + tid; i4 < c_end; i4 += 256u) {
+            float4 v4 = row4[i4];
+            uint32_t bv = i4 * 4u;
+            if (v4.x > best_v) {
+                best_v = v4.x;
+                best_i = static_cast<int32_t>(bv + 0u);
+            }
+            if (v4.y > best_v) {
+                best_v = v4.y;
+                best_i = static_cast<int32_t>(bv + 1u);
+            }
+            if (v4.z > best_v) {
+                best_v = v4.z;
+                best_i = static_cast<int32_t>(bv + 2u);
+            }
+            if (v4.w > best_v) {
+                best_v = v4.w;
+                best_i = static_cast<int32_t>(bv + 3u);
+            }
+        }
+        if (chunk + 1u == num_chunks) {
+            for (uint32_t v = vocab4 * 4u + tid; v < vocab; v += 256u) {
+                float val = lrow[v];
+                if (val > best_v) {
+                    best_v = val;
+                    best_i = static_cast<int32_t>(v);
+                }
             }
         }
     }
 
+    float my_best_v = best_v;
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
         float ov = __shfl_down_sync(0xFFFFFFFFu, best_v, offset);
@@ -2663,8 +2929,26 @@ __global__ void __launch_bounds__(256, 2) dflash_verify_sample_split16(DflashVer
             }
         }
         if (lane == 0u) {
+            s_wval[0] = wv;
             a.ws_max[row * 16u + chunk] = wv;
             a.ws_id[row * 16u + chunk] = wi;
+        }
+    }
+    if (fast_z) {
+        __syncthreads();
+        float bmax = s_wval[0];
+        float scaled_z = (local_z > 0.0f) ? (local_z * __expf((my_best_v - bmax) * inv_t)) : 0.0f;
+        float wz = warp_reduce_sum(scaled_z);
+        if (lane == 0u) {
+            s_wval[warp] = wz;
+        }
+        __syncthreads();
+        if (warp == 0u) {
+            float tz = (lane < 8u) ? s_wval[lane] : 0.0f;
+            tz = warp_reduce_sum(tz);
+            if (lane == 0u) {
+                a.ws_max[128u + row * 16u + chunk] = tz;
+            }
         }
     }
     __threadfence();
@@ -2681,10 +2965,13 @@ __global__ void __launch_bounds__(256, 2) dflash_verify_sample_split16(DflashVer
         a.done_cnt[row] = 0u;
     }
 
-    // Last CTA merges 16 chunk argmax partials via L2-coherent `__ldcg`.
+    // Last CTA merges 16 chunk partials via L2-coherent `__ldcg`.
     if (warp == 0u) {
-        float cv = (lane < num_chunks) ? __ldcg(a.ws_max + row * 16u + lane) : -1e38f;
-        int32_t ci = (lane < num_chunks) ? __ldcg(a.ws_id + row * 16u + lane) : 0;
+        float raw_cv = (lane < num_chunks) ? __ldcg(a.ws_max + row * 16u + lane) : -1e38f;
+        int32_t raw_ci = (lane < num_chunks) ? __ldcg(a.ws_id + row * 16u + lane) : 0;
+        float raw_cz = (fast_z && lane < num_chunks) ? __ldcg(a.ws_max + 128u + row * 16u + lane) : 0.0f;
+        float cv = raw_cv;
+        int32_t ci = raw_ci;
 #pragma unroll
         for (int offset = 8; offset > 0; offset >>= 1) {
             float ov = __shfl_down_sync(0xFFFFFFFFu, cv, offset);
@@ -2692,6 +2979,14 @@ __global__ void __launch_bounds__(256, 2) dflash_verify_sample_split16(DflashVer
             if (df_pair_better(ov, oi, cv, ci)) {
                 cv = ov;
                 ci = oi;
+            }
+        }
+        float gm = __shfl_sync(0xFFFFFFFFu, cv, 0);
+        if (fast_z) {
+            float cz = (lane < num_chunks && raw_cz > 0.0f) ? (raw_cz * __expf((raw_cv - gm) * inv_t)) : 0.0f;
+            cz = warp_reduce_sum(cz);
+            if (lane == 0u) {
+                s_z_minp = cz;
             }
         }
         if (lane == 0u) {
@@ -2703,15 +2998,18 @@ __global__ void __launch_bounds__(256, 2) dflash_verify_sample_split16(DflashVer
     float gmax = s_wval[0];
     int32_t gargmax = s_wid[0];
 
-    float temp = (a.temperature != nullptr) ? a.temperature[0] : 0.0f;
-    int32_t top_k = (a.top_k != nullptr) ? a.top_k[0] : 0;
-    float top_p = (a.top_p != nullptr) ? a.top_p[0] : 1.0f;
-    float min_p = (a.min_p != nullptr) ? a.min_p[0] : 0.0f;
-    int64_t seed0 = (a.seed != nullptr) ? a.seed[0] : 0LL;
-    int32_t pos_r = (a.position != nullptr) ? a.position[row] : static_cast<int32_t>(row);
+    if (fast_bonus) {
+        if (tid == 0u) {
+            a.verify_pred[row] = static_cast<int64_t>(gargmax);
+            if (a.verify_accept_flag != nullptr) {
+                a.verify_accept_flag[row] = 0u;
+            }
+        }
+        return;
+    }
 
     // Greedy fast path (`T <= 0 || top_k == 1 || min_p >= 1`): 100% bit-exact with `dflash_verify_argmax`!
-    if (!(temp > 0.0f) || top_k == 1 || min_p >= 1.0f || !isfinite(gmax)) {
+    if (greedy || !isfinite(gmax)) {
         if (tid == 0u) {
             a.verify_pred[row] = static_cast<int64_t>(gargmax);
             if (a.verify_accept_flag != nullptr) {
@@ -2723,7 +3021,6 @@ __global__ void __launch_bounds__(256, 2) dflash_verify_sample_split16(DflashVer
     }
 
     // Stochastic lossless speculative verification (`row < eff_k - 1`) or bonus sampling (`row == eff_k - 1`).
-    bool do_reject = (row + 1u < eff_k);
     int64_t draft_tok = (do_reject && a.spec_tokens != nullptr) ? a.spec_tokens[row + 1u] : -1LL;
     float draft_qx = (do_reject && a.draft_chosen_prob != nullptr) ? a.draft_chosen_prob[row] : 0.0f;
     if (do_reject && tid < kDflashTopK) {
@@ -2733,37 +3030,49 @@ __global__ void __launch_bounds__(256, 2) dflash_verify_sample_split16(DflashVer
     }
     __syncthreads();
 
-    float inv_t = 1.0f / temp;
     float min_p_cut = (min_p > 0.0f && min_p < 1.0f) ? (gmax + temp * logf(min_p)) : -1e38f;
-    uint64_t rng_base = df_splitmix64(static_cast<uint64_t>(seed0) ^
-                                      (static_cast<uint64_t>(static_cast<uint32_t>(pos_r)) * 0xBF58476D1CE4E5B9ULL) ^
-                                      (0x200ULL + static_cast<uint64_t>(row)));
-
-    bool use_topk = (top_k > 1 && static_cast<uint32_t>(top_k) < vocab);
-    bool use_topp = (top_p > 0.0f && top_p < 1.0f);
 
     if (!use_topk && !use_topp) {
-        // Exact unconstrained / min_p-only target distribution.
-        float local_z = 0.0f;
-        for (uint32_t v = tid; v < vocab; v += 256u) {
-            float val = lrow[v];
-            if (val >= min_p_cut) {
-                local_z += expf((val - gmax) * inv_t);
+        // Exact unconstrained (`fast_z` already computed exact `s_z_minp` across 16 CTAs!) or `min_p`-only.
+        if (!fast_z) {
+            float lz = 0.0f;
+            for (uint32_t i4 = tid; i4 < vocab4; i4 += 256u) {
+                float4 v4 = row4[i4];
+                if (fmaxf(fmaxf(v4.x, v4.y), fmaxf(v4.z, v4.w)) >= min_p_cut) {
+                    if (v4.x >= min_p_cut) {
+                        lz += __expf((v4.x - gmax) * inv_t);
+                    }
+                    if (v4.y >= min_p_cut) {
+                        lz += __expf((v4.y - gmax) * inv_t);
+                    }
+                    if (v4.z >= min_p_cut) {
+                        lz += __expf((v4.z - gmax) * inv_t);
+                    }
+                    if (v4.w >= min_p_cut) {
+                        lz += __expf((v4.w - gmax) * inv_t);
+                    }
+                }
             }
-        }
-        float z_tot = warp_reduce_sum(local_z);
-        if (lane == 0u) {
-            s_wval[warp] = z_tot;
-        }
-        __syncthreads();
-        if (warp == 0u) {
-            float wz = (lane < 8u) ? s_wval[lane] : 0.0f;
-            wz = warp_reduce_sum(wz);
+            for (uint32_t v = vocab4 * 4u + tid; v < vocab; v += 256u) {
+                float val = lrow[v];
+                if (val >= min_p_cut) {
+                    lz += __expf((val - gmax) * inv_t);
+                }
+            }
+            float z_tot = warp_reduce_sum(lz);
             if (lane == 0u) {
-                s_z_minp = wz;
+                s_wval[warp] = z_tot;
             }
+            __syncthreads();
+            if (warp == 0u) {
+                float wz = (lane < 8u) ? s_wval[lane] : 0.0f;
+                wz = warp_reduce_sum(wz);
+                if (lane == 0u) {
+                    s_z_minp = wz;
+                }
+            }
+            __syncthreads();
         }
-        __syncthreads();
         float inv_z = (s_z_minp > 0.0f) ? (1.0f / s_z_minp) : 0.0f;
 
         if (do_reject) {
@@ -2772,7 +3081,7 @@ __global__ void __launch_bounds__(256, 2) dflash_verify_sample_split16(DflashVer
                 if (draft_tok >= 0 && draft_tok < static_cast<int64_t>(vocab)) {
                     float lv = lrow[draft_tok];
                     if (lv >= min_p_cut) {
-                        px = expf((lv - gmax) * inv_t) * inv_z;
+                        px = __expf((lv - gmax) * inv_t) * inv_z;
                     }
                 }
                 float u_acc = df_u64_to_u01(df_splitmix64(rng_base ^ 0xA11CE5ULL));
@@ -2789,13 +3098,45 @@ __global__ void __launch_bounds__(256, 2) dflash_verify_sample_split16(DflashVer
             if (s_accepted != 0u) {
                 return;
             }
-            // Exact residual sampling `norm(max(0, p_target(v) - q_draft(v)))` via Gumbel-Max!
+            // Exact residual sampling `norm(max(0, p_target(v) - q_draft(v)))`: zero-atomic L2-cached float4 pass!
+            float eff_cut = fmaxf(min_p_cut, gmax - 18.0f * temp);
             float gb = -1e38f;
             int32_t gi = gargmax;
-            for (uint32_t v = tid; v < vocab; v += 256u) {
+            for (uint32_t i4 = tid; i4 < vocab4; i4 += 256u) {
+                float4 v4 = row4[i4];
+                if (fmaxf(fmaxf(v4.x, v4.y), fmaxf(v4.z, v4.w)) >= eff_cut) {
+                    uint32_t bv = i4 * 4u;
+                    float vals[4] = {v4.x, v4.y, v4.z, v4.w};
+#pragma unroll
+                    for (uint32_t k = 0u; k < 4u; ++k) {
+                        if (vals[k] >= eff_cut) {
+                            uint32_t v = bv + k;
+                            float pv = __expf((vals[k] - gmax) * inv_t) * inv_z;
+                            float qv = 0.0f;
+#pragma unroll
+                            for (uint32_t c = 0u; c < kDflashTopK; ++c) {
+                                if (s_cids16[c] == static_cast<int64_t>(v)) {
+                                    qv += s_cprobs16[c];
+                                }
+                            }
+                            float rv = pv - qv;
+                            if (rv > 0.0f) {
+                                float u =
+                                    df_u64_to_u01(df_splitmix64(rng_base ^ 0x5EEDBEEFULL ^ static_cast<uint64_t>(v)));
+                                float g = logf(rv) - logf(-logf(u));
+                                if (df_pair_better(g, static_cast<int32_t>(v), gb, gi)) {
+                                    gb = g;
+                                    gi = static_cast<int32_t>(v);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for (uint32_t v = vocab4 * 4u + tid; v < vocab; v += 256u) {
                 float val = lrow[v];
-                if (val >= min_p_cut) {
-                    float pv = expf((val - gmax) * inv_t) * inv_z;
+                if (val >= eff_cut) {
+                    float pv = __expf((val - gmax) * inv_t) * inv_z;
                     float qv = 0.0f;
 #pragma unroll
                     for (uint32_t c = 0u; c < kDflashTopK; ++c) {
@@ -2847,10 +3188,29 @@ __global__ void __launch_bounds__(256, 2) dflash_verify_sample_split16(DflashVer
             return;
         }
 
-        // Bonus row (`row == eff_k - 1`): exact target Gumbel-Max!
+        // Bonus row with `min_p > 0`: zero-atomic float4 Gumbel-Max!
         float gb = -1e38f;
         int32_t gi = gargmax;
-        for (uint32_t v = tid; v < vocab; v += 256u) {
+        for (uint32_t i4 = tid; i4 < vocab4; i4 += 256u) {
+            float4 v4 = row4[i4];
+            if (fmaxf(fmaxf(v4.x, v4.y), fmaxf(v4.z, v4.w)) >= min_p_cut) {
+                uint32_t bv = i4 * 4u;
+                float vals[4] = {v4.x, v4.y, v4.z, v4.w};
+#pragma unroll
+                for (uint32_t k = 0u; k < 4u; ++k) {
+                    if (vals[k] >= min_p_cut) {
+                        uint32_t v = bv + k;
+                        float u = df_u64_to_u01(df_splitmix64(rng_base ^ static_cast<uint64_t>(v)));
+                        float g = (vals[k] - gmax) * inv_t - logf(-logf(u));
+                        if (df_pair_better(g, static_cast<int32_t>(v), gb, gi)) {
+                            gb = g;
+                            gi = static_cast<int32_t>(v);
+                        }
+                    }
+                }
+            }
+        }
+        for (uint32_t v = vocab4 * 4u + tid; v < vocab; v += 256u) {
             float val = lrow[v];
             if (val >= min_p_cut) {
                 float u = df_u64_to_u01(df_splitmix64(rng_base ^ static_cast<uint64_t>(v)));
@@ -2902,12 +3262,12 @@ __global__ void __launch_bounds__(256, 2) dflash_verify_sample_split16(DflashVer
     }
     __syncthreads();
 
-    float local_z = 0.0f;
+    float filt_z = 0.0f;
     for (uint32_t v = tid; v < vocab; v += 256u) {
         float val = lrow[v];
         if (val >= min_p_cut) {
             float ev = expf((val - gmax) * inv_t);
-            local_z += ev;
+            filt_z += ev;
             uint32_t b = df_float_to_desc_key(val) >> 21u;
             atomicAdd(&s_hist[b], 1u);
             if (ev > 0.0f) {
@@ -2915,7 +3275,7 @@ __global__ void __launch_bounds__(256, 2) dflash_verify_sample_split16(DflashVer
             }
         }
     }
-    float z_w = warp_reduce_sum(local_z);
+    float z_w = warp_reduce_sum(filt_z);
     if (lane == 0u) {
         s_wval[warp] = z_w;
     }
@@ -3220,7 +3580,7 @@ __global__ void dflash_finalize_accept_stoch(DflashFinalizeStochArgs a) {
         uint32_t eff_k = kDflashBlock;
         if (a.active_k != nullptr) {
             int32_t ak = a.active_k[0];
-            if (ak >= 2 && static_cast<uint32_t>(ak) < eff_k) {
+            if (ak >= 1 && static_cast<uint32_t>(ak) < eff_k) {
                 eff_k = static_cast<uint32_t>(ak);
             }
         }

@@ -697,11 +697,12 @@ __device__ __forceinline__ void gemm_bf16_fp8_m8_mma_impl(const __nv_bfloat16* _
 // 512B-coalesced W8A16 BF16 Tensor Core MMA GEMM for block-128 Q8_0 (`M = 1..8`, `K % 512 == 0`, 16 rows/CTA, 8 warps).
 // Every warp streams 512 contiguous bytes per row (`ld_cs_u4` register-double-buffered) -> 95%+ DRAM SOL; stages into
 // 16 KiB XOR-swizzled SMEM (0 bank conflicts) -> 8 warps execute m16n8k16 Tensor Core MMA (~10% SM) -> coalesced store.
-template <bool F32_OUT>
-__device__ __forceinline__ void gemm_bf16_q8b128_m8_mma_impl(const __nv_bfloat16* __restrict__ x,
-                                                             const int8_t* __restrict__ w_q8,
-                                                             const float* __restrict__ w_scale, void* __restrict__ out,
-                                                             uint32_t tokens, uint32_t n_rows, uint32_t k_dim) {
+template <bool F32_OUT, bool DRAFT_MAP = false>
+__device__ __forceinline__ void
+gemm_bf16_q8b128_m8_mma_impl(const __nv_bfloat16* __restrict__ x, const int8_t* __restrict__ w_q8,
+                             const float* __restrict__ w_scale, void* __restrict__ out, uint32_t tokens,
+                             uint32_t n_rows, uint32_t k_dim, uint32_t scale_stride = 0u, uint32_t n_bpe = 0u,
+                             uint32_t special_base = 0u) {
     __shared__ alignas(16) union {
         struct {
             uint4 w[16][32]; // 8,192 B (16 rows x 512 int8, XOR-swizzled)
@@ -720,6 +721,14 @@ __device__ __forceinline__ void gemm_bf16_q8b128_m8_mma_impl(const __nv_bfloat16
     uint32_t t = lane & 3u;    // 0..3
 
     uint32_t row_base = blockIdx.x * 16u;
+    uint32_t w_row_base = row_base;
+    uint32_t w_stride = n_rows;
+    if constexpr (DRAFT_MAP) {
+        w_stride = scale_stride;
+        if (row_base >= n_bpe) {
+            w_row_base = special_base + (row_base - n_bpe);
+        }
+    }
     uint32_t ld_r0 = warp * 2u;
     uint32_t ld_r1 = ld_r0 + 1u;
     bool ld_r0_ok = (row_base + ld_r0 < n_rows);
@@ -729,14 +738,14 @@ __device__ __forceinline__ void gemm_bf16_q8b128_m8_mma_impl(const __nv_bfloat16
     uint32_t k_blocks = k_dim >> 9u; // k_dim / 512
     uint64_t k_u4_w = static_cast<uint64_t>(k_dim) >> 4u;
     uint64_t k_u4_x = static_cast<uint64_t>(k_dim) >> 3u;
-    const uint4* w_ld0 = reinterpret_cast<const uint4*>(w_q8) + static_cast<uint64_t>(row_base + ld_r0) * k_u4_w;
-    const uint4* w_ld1 = reinterpret_cast<const uint4*>(w_q8) + static_cast<uint64_t>(row_base + ld_r1) * k_u4_w;
+    const uint4* w_ld0 = reinterpret_cast<const uint4*>(w_q8) + static_cast<uint64_t>(w_row_base + ld_r0) * k_u4_w;
+    const uint4* w_ld1 = reinterpret_cast<const uint4*>(w_q8) + static_cast<uint64_t>(w_row_base + ld_r1) * k_u4_w;
     const uint4* x_ld = reinterpret_cast<const uint4*>(x) + static_cast<uint64_t>(warp) * k_u4_x;
 
-    uint32_t mma_r0 = row_base + g;
-    uint32_t mma_r1 = row_base + g + 8u;
-    bool mma_r0_ok = (mma_r0 < n_rows);
-    bool mma_r1_ok = (mma_r1 < n_rows);
+    uint32_t mma_r0 = w_row_base + g;
+    uint32_t mma_r1 = w_row_base + g + 8u;
+    bool mma_r0_ok = (row_base + g < n_rows);
+    bool mma_r1_ok = (row_base + g + 8u < n_rows);
     uint32_t w_grp_off = warp >> 1u; // 0..3 (128-K group inside 512-K block)
     uint32_t sw_col = warp * 4u + t;
     uint32_t sx_col = warp * 8u + t * 2u;
@@ -752,8 +761,8 @@ __device__ __forceinline__ void gemm_bf16_q8b128_m8_mma_impl(const __nv_bfloat16
     uint4 w1_cur = ld_r1_ok ? ld_cs_u4(w_ld1 + lane) : z4;
     uint4 x0_cur = ld_x_ok ? __ldg(x_ld + lane * 2u) : z4;
     uint4 x1_cur = ld_x_ok ? __ldg(x_ld + lane * 2u + 1u) : z4;
-    float sc0_cur = mma_r0_ok ? __ldg(w_scale + static_cast<uint64_t>(w_grp_off) * n_rows + mma_r0) : 0.0f;
-    float sc1_cur = mma_r1_ok ? __ldg(w_scale + static_cast<uint64_t>(w_grp_off) * n_rows + mma_r1) : 0.0f;
+    float sc0_cur = mma_r0_ok ? __ldg(w_scale + static_cast<uint64_t>(w_grp_off) * w_stride + mma_r0) : 0.0f;
+    float sc1_cur = mma_r1_ok ? __ldg(w_scale + static_cast<uint64_t>(w_grp_off) * w_stride + mma_r1) : 0.0f;
 
     float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
 
@@ -782,10 +791,10 @@ __device__ __forceinline__ void gemm_bf16_q8b128_m8_mma_impl(const __nv_bfloat16
                 x1_nxt = __ldg(x_ld + n_x_off + 1u);
             }
             if (mma_r0_ok) {
-                sc0_nxt = __ldg(w_scale + n_kg * n_rows + mma_r0);
+                sc0_nxt = __ldg(w_scale + n_kg * w_stride + mma_r0);
             }
             if (mma_r1_ok) {
-                sc1_nxt = __ldg(w_scale + n_kg * n_rows + mma_r1);
+                sc1_nxt = __ldg(w_scale + n_kg * w_stride + mma_r1);
             }
         }
 
@@ -2873,6 +2882,19 @@ __global__ void __launch_bounds__(256, 4)
                                const float* __restrict__ w_scale, float* __restrict__ out, uint32_t tokens,
                                uint32_t n_rows, uint32_t k_dim) {
     gemm_bf16_q8b128_m8_mma_impl<true>(x, w_q8, w_scale, out, tokens, n_rows, k_dim);
+}
+
+// Zero-extra-VRAM DFlash2 draft-vocabulary head: evaluates `n_bpe` (multiple of 16) leading BPE rows
+// `[0..n_bpe)` + `special_cnt` special rows `[special_base..special_base+special_cnt)` directly from
+// full `w.lm_head` (`scale_stride = 248320`) into contiguous `[tokens, n_bpe + special_cnt]` FP32 logits.
+// Grid: (ceil_div(n_bpe + special_cnt, 16), 1, 1), Block: (256, 1, 1).
+__global__ void __launch_bounds__(256, 4)
+    gemm_bf16_q8b128_m8_draft_head_f32(const __nv_bfloat16* __restrict__ x, const int8_t* __restrict__ w_q8,
+                                       const float* __restrict__ w_scale, float* __restrict__ out, uint32_t tokens,
+                                       uint32_t n_bpe, uint32_t special_base, uint32_t special_cnt, uint32_t full_vocab,
+                                       uint32_t k_dim) {
+    gemm_bf16_q8b128_m8_mma_impl<true, true>(x, w_q8, w_scale, out, tokens, n_bpe + special_cnt, k_dim, full_vocab,
+                                             n_bpe, special_base);
 }
 
 // Fused 512B-coalesced Q8_0 block-128 gate_up + SiLU*up for shared MoE (`w_q8`: [2*inter, K], `out`: [tokens, inter]).
