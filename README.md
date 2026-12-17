@@ -8,7 +8,7 @@ Model package for **`Qwen4-35B-A3B-NVFP4`** with **`DFlash2`** speculative decod
   - 10 hybrid blocks of 3x Gated DeltaNet (`GDN`, 32 V-heads / 16 K-heads, head_dim=128, FP32 SSM state, 256-CTA v-split fused gated recurrence) + 1x Qwen Sparse Attention (`QSA`, 16 Q-heads / 2 KV-heads, head_dim=256, partial RoPE 64, 4-token `fp8_e4m3` compressed indexer with 32-CTA parallel radix top-512 groups and `max_ctx=2048` short bucket skip, 4-way union streaming prefill, `q8_0` 1M elastic VRAM+DRAM KV cache with `min_pages = 0` / `max_pages = 36864`; opt-in `k8v4` / `bf16`).
   - 4-stream gated residual hyper-connections (`HC`, width 8192, low-rank 256) around every attention/GDN and MoE sublayer plus final mixer, derived at load to `q8_0_b128` (`bf16` scales) with fused `M=1` streaming kernels.
   - 128-shard FP8 Per-Layer Embedding (`PLE`) n-gram table at layer 1 (`19.07 GiB`), placed via `--ple-tier auto` in unpinned `ple_ram` (`FileMmapReadOnly` zero-copy mmap when packed into `.kew`, cutting peak host `VmHWM` by `-57.6%` to `17.7 GiB`) with `nvme_direct` (`O_DIRECT`) overflow on RAM-constrained hosts, overlapped with layer 0 execution.
-  - MoE & Dense: 256 routed NVFP4 experts (top-8, single-copy in `host_pinned` DRAM, 100% VRAM-resident up to 128K on 24 GiB RTX 4090 via GPU VMM LRU cache with startup `moe_prewarm_cache_uva`, fused `moe_router_topk_plan`, inline UVA cold fetch, fused `down_combine`, and unpinned `cpu_ram` scratch for AVX-512/SIMD offload on constrained VRAM) plus 1 dense shared expert overlapped early on CUDA lane 1; dense projections (`shared`, `gdn`, `qsa`, `lm_head`, `hc`) are derived at load from BF16 to `q8_0_b128` (`bf16` scales, `derive: true`; opt-in `--target-fp8 none` for BF16).
+  - MoE & Dense: 256 routed NVFP4 experts (top-8, single-copy in `host_pinned` DRAM, 100% VRAM-resident up to 144K on 24 GiB RTX 4090 — or through 1M with `--preserve-expert-cache` — via GPU VMM LRU cache with startup `moe_prewarm_cache_uva`, fused `moe_router_topk_plan`, inline UVA cold fetch, fused `down_combine`, and unpinned `cpu_ram` scratch for AVX-512/SIMD offload on constrained VRAM) plus 1 dense shared expert overlapped early on CUDA lane 1; dense projections (`shared`, `gdn`, `qsa`, `lm_head`, `hc`) are derived at load from BF16 to `q8_0_b128` (`bf16` scales, `derive: true`; opt-in `--target-fp8 none` for BF16).
   - Serving & Concurrency: Full multi-slot `B = 1/2/4` concurrency (`cu_seqlens`, `token_to_seq`, `seq_len`, `page_table`), `<think>` reasoning + `xml_function` tool-call parsing, and per-sequence GPU sampling (`gpu_sample_logits_split32`) with zero host logits D2H fallback.
 - **Draft Model (`Qwen4-35B-A3B-Dflash2`, Stage 2 `spec_decode`)**:
   - 5 causal sliding-window (2048) GQA layers (`16 Q / 2 KV`, `head_dim=128`, full NeoX RoPE, 2-tap grouped dynamic convolutions; source BF16 derived at load to `fp8_e4m3` Tensor Core MMA weights & zero-extra-VRAM 98,304-token draft head by default, opt-in `--dflash-dtype bf16`), `block_size = 8` (1 anchor + 7 proposals), `mask_token_id = 248077`, rank-256 top-16 bilinear `CandidateSelector`, target taps `[19, 23, 27, 31, 35]`.
@@ -70,22 +70,36 @@ flock /tmp/kern-edge-gpu0.lock kern-edge bench --workload workloads/serve.toml -
 flock /tmp/kern-edge-gpu0.lock kern-edge serve --host 127.0.0.1 --port 8000
 ```
 
-## Performance & Accuracy (`RTX 4090`, 24 GiB VRAM, `perf/serve-v2`)
+## Performance & Accuracy (`RTX 4090`, 24 GiB VRAM, `master`)
+
+Detailed calibration, operator SOL convergence, and external engine comparisons:
+- **[RTX 4090 Four-Engine System Roofline & Operator SOL Analysis](docs/system_roofline.md)**
+- **[RTX 4090 24GB NVFP4 Engine Comparison (`llm-serving-bench v3.3` & `GSM8K-200`)](docs/llm_serving_bench_comparison.md)**
 
 | Benchmark / Metric | Result | Notes |
 | :--- | ---: | :--- |
-| **GSM8K-1319 Accuracy (`T=0`, chat, `spec_decode`)** | **`97.65%` (`1,288 / 1,319`)** | `mean_accept_len = 5.927`, `9.45 ms/round`, 1 graph capture |
-| **GSM8K-1319 Real Effective Decode Throughput** | **`599.83` agg / `627.78` mean tok/s** | `+28.7%` vs previous `master`, `6.43x` vs bring-up |
-| **`workloads/serve.toml` (`spec_decode`, `638467d --preserve-expert-cache`)** | **`626.227` (`+49.0%` vs P1 / `+27.5%` vs `2ab9cf3`)** | `spec_ctx1m = 7.36 ms` (`100%` exp, `CLOSED`), `decode_b4_ctx32k = 618.3 tok/s` (`96.2%` SOL) |
-| **`workloads/guard.toml` (`spec_decode` / `default`, `638467d`)** | **`389.373` / `393.118` (`+19.4%` / `+20.6%` vs `2ab9cf3`)** | `guard_decode_ctx1m = 193.6 / 195.4 tok/s` (`82.1%` SOL), `b4_ctx4k = 636.3 tok/s` (`97.4%` SOL) |
-| **`prefill_4k` / `prefill_tail_64k`** | **`12,598` / `10,405 tok/s`** | `max_tokens = 2048` chunking + `bf16` Q8 scales + 4-way union QSA |
-| **Live `serve` Batch 1 (`bs=1`, `T=0` / `T=1.0`, `638467d` default)** | **`493.5` / `484.4 tok/s` (`Plain 221.0`)** | Cold boot `8.03 s` (`Plain 7.78 s`), `512K` `4,551 / 408.3 tok/s`, GSM8K-200 `98.5% @ 646.2 tok/s` |
-| **Peak Host RSS (`VmHWM`) — Raw vs `.kew` `FileMmapReadOnly`** | **`41.8 GiB` -> `17.7 GiB` (`-57.6%`)** | Post-derive `.kew` (`kern-edge pack --all --run-derive`) |
+| **GSM8K-1319 (`T=0`, chat, `spec_decode`)** | **`97.65%` (`1,288 / 1,319`)** | `599.8` agg / `627.8` mean tok/s (`mean_accept_len = 5.93`, 1 graph capture) |
+| **`workloads/serve.toml` (`638467d --preserve-expert-cache`)** | **`626.2`** (`+49.0%` vs P1) | `spec_ctx1m = 7.36 ms` (`100%` exp, `CLOSED`), `decode_b4_ctx32k = 618.3 tok/s` (`96.2%` SOL) |
+| **`workloads/guard.toml` (`spec_decode` / `default`)** | **`389.4` / `393.1`** | `guard_decode_ctx1m = 193.6 / 195.4 tok/s` (`82.1%` SOL), `b4_ctx4k = 636.3 tok/s` (`97.4%` SOL) |
+| **Live `serve` (`bs=1`, `llm-serving-bench v3.3`)** | **`493.5` (`T=0`) / `484.4` (`T=1.0`) tok/s** | Plain `M=1`: `221.0 tok/s`, boot `8.03 s`, `512K` prefill/decode `4,551 / 408.3 tok/s` |
+| **Peak Host RSS (`VmHWM`) — Raw vs. `.kew` mmap** | **`45.6 GiB` → `17.7 GiB`** | `kern-edge pack --all --run-derive` (`FileMmapReadOnly`) |
 
-See [results/bench-optimized.json](results/bench-optimized.json), [results/eval-optimized.json](results/eval-optimized.json), and [results/roofline-optimized.txt](results/roofline-optimized.txt) for detailed breakdowns.
+### Head-to-Head vs. RTX 4090 (24GB) NVFP4 Engines ([Full Report](docs/llm_serving_bench_comparison.md))
+
+*Identical on-disk `Qwen4-35B-A3B-NVFP4` + `DFlash2` weights, `bs = 1`, `450 W`, `reasoning_effort = high`, `Francesco/llm-serving-bench@v3.3` + `GSM8K-200`.*
+
+| Engine (`1× RTX 4090 24GB`) | Plain `M=1` | DFlash2 `T=0` | DFlash2 `T=1.0` | HumanEval (`T=0/1`) | PF `32K / 512K` | `512K` Decode | Follow TTFT (`Agent/512K`) | GSM8K-200 | Peak VRAM |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`kern-edge` (`master` / `638467d`)** | `221.0` | **`493.5`** | **`484.4`** | **`758 / 822`** | **`10.6K / 4.55K`** | **`408.3`** | **`0.136 / 0.147 s`** | `98.5%` @ **`646.2`** | **`22.45 GiB`** |
+| `qwengine` (`c1a62a3`, `256K` cap) | **`224.5`** | `428.5` | `472.5` | `723 / 704` | `6.84K` / *N/A* | *N/A* | `0.238 s` / *N/A* | **`99.0%`** @ `591.6` | `22.88 GiB` |
+| `SmallTide` (`1eeb36b`, `1M` cap) | `182.7` | `316.6` | `280.5` | `525 / 455` | `3.51K / 1.53K` | `125.0` | `0.303 / 0.321 s` | **`99.0%`** @ `343.0` | `22.65 GiB` |
+| `Extensa` (`bcb1ff3`, `1M` cap) | `148.1` | `287.6` | `270.3` | `508 / 404` | `5.17K / 4.34K` | `347.0` | `0.790 / 125.8 s` | `98.5%` @ `297.5` | `23.51 GiB` |
+
+See [results/bench-optimized.json](results/bench-optimized.json), [results/eval-optimized.json](results/eval-optimized.json), and [results/roofline-optimized.txt](results/roofline-optimized.txt) for machine-readable receipts.
 
 ## Repository Layout
 
+- `docs/` — Four-engine RTX 4090 roofline (`system_roofline.md`), external NVFP4 comparison (`llm_serving_bench_comparison.md`), and charts (`docs/charts/`).
 - `model.toml`, `precision.toml`, `kernels.toml` — Declarative model specs, precision contract, and SHA-256 pinned dual-target kernel build manifest.
 - `kernels/cuda/` — `qwen4_core.cu`, `qwen4_gdn.cu`, `qwen4_qsa.cu`, `qwen4_moe.cu`, `qwen4_dflash2.cu`.
 - `kernels/cpu/` — `qwen4_moe_common.h`, `qwen4_moe_cpu.c` (112-byte `KernCpuCtx`, single-copy NVFP4 weights from `host_pinned`, AVX-512/AVX2/scalar deterministic reductions).
