@@ -1,26 +1,26 @@
 System Profile: NVIDIA GeForce RTX 4090 (sm_89, Gen4x16) · CPU=avx512_vnni (6 local cores, 4 NUMA)
   Ceilings (GB/s): VRAM [R=905.88 / RW50=878.59 / W=957.68 GB/s] · DRAM_eff=27.3 · PCIe_solo=25.3 · PCIe_ov=25.3 · CPU_ov=22.7 · NVMe_rd=4.5 · frac_q16*=34543
 
-== Level 1: Four-Engine System Roofline (perf/serve-v2 @ 2ab9cf3, workloads/serve.toml) ==
--------------------------------------------------------------------------------------------------------------------
-scenario                  wall  T_gpu T_pcie  T_cpu T_dram T_nvme  floor   %SOL  recov bubble        dom  verdict
--------------------------------------------------------------------------------------------------------------------
-decode_b1_ctx32k          5.55   3.87   0.03   0.02   0.05   0.00   3.87  69.7%   1.68   0.01        GPU  GPU-BOUND:HIGH-HEADROOM
-decode_b2_ctx32k          6.10   4.67   0.04   0.04   0.09   0.00   4.67  76.5%   1.43   0.01        GPU  GPU-BOUND:MARGINAL
-decode_b4_ctx32k          7.33   6.22   0.09   0.08   0.16   0.00   6.22  84.9%   1.10   0.01        GPU  GPU-BOUND:MARGINAL
-prefill_4k              344.87 145.01  79.91  74.67 148.73   0.00 148.73  43.1% 196.14   1.02 DRAM_JOINT  DRAM-CONTENTION
-prefill_tail_64k        405.86 148.77  79.91  74.67 148.73   0.00 148.77  36.7% 257.09   0.69        GPU  GPU-BOUND:HIGH-HEADROOM
-spec_ctx128k              9.70   7.89   0.16   0.15   0.30   0.00   7.89  81.3%   1.81   0.01        GPU  GPU-BOUND:MARGINAL
-spec_ctx1m               10.38   8.22   0.16   0.15   0.30   0.00   8.22  79.2%   2.16   0.01        GPU  GPU-BOUND:MARGINAL
-spec_ctx32k              10.63   7.85   0.16   0.15   0.30   0.00   7.85  73.8%   2.78   0.01        GPU  GPU-BOUND:MARGINAL
-spec_ctx4k               10.41   7.84   0.16   0.15   0.30   0.00   7.84  75.3%   2.57   0.01        GPU  GPU-BOUND:MARGINAL
+== Level 1: Four-Engine System Roofline (perf/serve-v2 @ 69a8d32 / kern-edge e285391, workloads/serve.toml) ==
+---------------------------------------------------------------------------------------------------------------
+scenario                wall  T_gpu T_pcie  T_cpu T_dram T_nvme  floor   %SOL  recov bubble        dom  verdict
+---------------------------------------------------------------------------------------------------------------
+prefill_4k            325.25 145.01  79.91  74.67 148.73   0.00 148.73  45.7% 176.51   0.47 DRAM_JOINT  DRAM-CONTENTION
+spec_ctx4k              6.96   7.84   0.16   0.15   0.30   0.00   7.84 112.7%   0.00   0.01        GPU  CLOSED
+decode_b1_ctx32k        4.70   3.87   0.03   0.02   0.05   0.00   3.87  82.3%   0.83   0.01        GPU  GPU-BOUND:MARGINAL
+spec_ctx32k             7.08   7.85   0.16   0.15   0.30   0.00   7.85 110.9%   0.00   0.01        GPU  CLOSED
+prefill_tail_64k      393.70 148.77  79.91  74.67 148.73   0.00 148.77  37.8% 244.93   0.34        GPU  GPU-BOUND:HIGH-HEADROOM
+decode_b2_ctx32k        5.62   4.67   0.04   0.04   0.09   0.00   4.67  83.1%   0.95   0.01        GPU  GPU-BOUND:MARGINAL
+decode_b4_ctx32k        6.47   6.22   0.09   0.08   0.16   0.00   6.22  96.2%   0.25   0.01        GPU  CLOSED
+spec_ctx128k            7.10   7.89   0.16   0.15   0.30   0.00   7.89 111.1%   0.00   0.01        GPU  CLOSED
+spec_ctx1m              9.85   8.22   0.16   0.15   0.30   0.00   8.22  83.5%   1.63   0.01        GPU  GPU-BOUND:MARGINAL
 
-== Level 1: Four-Engine System Roofline (perf/serve-v2 @ 2ab9cf3, workloads/guard.toml) ==
--------------------------------------------------------------------------------------------------------------------
-scenario                  wall  T_gpu T_pcie  T_cpu T_dram T_nvme  floor   %SOL  recov bubble        dom  verdict
--------------------------------------------------------------------------------------------------------------------
-guard_decode_b4_ctx4k     8.10   6.18   0.09   0.08   0.16   0.00   6.18  76.3%   1.92   0.01        GPU  GPU-BOUND:MARGINAL
-guard_decode_ctx128k      5.52   3.90   0.03   0.02   0.05   0.00   3.90  70.8%   1.61   0.01        GPU  GPU-BOUND:MARGINAL
-guard_decode_ctx1k        6.12   3.85   0.03   0.02   0.05   0.00   3.85  62.9%   2.27   0.01        GPU  GPU-BOUND:HIGH-HEADROOM
-guard_decode_ctx1m        5.94   4.24   0.03   0.02   0.05   0.00   4.24  71.4%   1.70   0.01        GPU  GPU-BOUND:MARGINAL
-guard_prefill_256        38.63  27.57   5.00   4.67   9.31   0.00  27.57  71.4%  11.06   0.21        GPU  GPU-BOUND:MARGINAL
+== Level 1: Four-Engine System Roofline (perf/serve-v2 @ 69a8d32 / kern-edge e285391, workloads/guard.toml) ==
+---------------------------------------------------------------------------------------------------------------
+scenario                wall  T_gpu T_pcie  T_cpu T_dram T_nvme  floor   %SOL  recov bubble        dom  verdict
+---------------------------------------------------------------------------------------------------------------
+guard_prefill_256      38.61  27.57   5.00   4.67   9.31   0.00  27.57  71.4%  11.04   0.20        GPU  GPU-BOUND:MARGINAL
+guard_decode_ctx1k      4.57   3.85   0.03   0.02   0.05   0.00   3.85  84.2%   0.72   0.01        GPU  GPU-BOUND:MARGINAL
+guard_decode_b4_ctx4    6.35   6.18   0.09   0.08   0.16   0.00   6.18  97.3%   0.17   0.01        GPU  CLOSED
+guard_decode_ctx128k    4.80   3.90   0.03   0.02   0.05   0.00   3.90  81.4%   0.89   0.01        GPU  GPU-BOUND:MARGINAL
+guard_decode_ctx1m      6.08   4.24   0.03   0.02   0.05   0.00   4.24  69.7%   1.84   0.01        GPU  GPU-BOUND:HIGH-HEADROOM
