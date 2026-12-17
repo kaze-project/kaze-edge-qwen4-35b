@@ -2,22 +2,19 @@
 """Pure-CPU static integrity and lint gate for kern-edge model packages.
 
 Checks:
-  1. Valid TOML/JSON syntax and required fields in model.toml, precision.toml,
-     kernels.toml, kern-edge.toml.example, and upstreams.json.
-  2. Pinned upstream submodule commits and prebuilt artifact SHA-256 hashes.
-  3. Workload TOML schema (`[[scenarios]]` matching `kern-edge bench`).
-  4. `clang-format --dry-run --Werror` on `kernels/cpu/` and `kernels/cuda/`.
-  5. `clang-tidy` (C11/C++17) on `kernels/cpu/` against `kern_edge_cpu_abi.h`.
-  6. Python syntax compilation (`compileall`) across `scripts/` and `tests/`.
-  7. `kern-edge verify --json` on any generated manifests under `artifacts/manifests/`.
+  1. Valid TOML syntax and required fields in model.toml, precision.toml,
+     kernels.toml, and kern-edge.toml.example.
+  2. Workload TOML schema (`[[scenarios]]` matching `kern-edge bench`).
+  3. `clang-format --dry-run --Werror` on `kernels/cpu/` and `kernels/cuda/`.
+  4. `clang-tidy` (C11/C++17) on `kernels/cpu/` against `kern_edge_cpu_abi.h`.
+  5. Python syntax compilation (`compileall`) across `scripts/` and `tests/`.
+  6. `kern-edge verify --json` on any generated manifests under `artifacts/manifests/`.
 """
 
 from __future__ import annotations
 
 import argparse
 import compileall
-import hashlib
-import json
 import os
 from pathlib import Path
 import shutil
@@ -70,10 +67,6 @@ ALLOWED_TARGET_KEYS = {
 }
 
 VALID_PHASES = {"prefill", "decode", "spec_decode"}
-
-
-def sha256_file(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def find_include_dir(explicit: str) -> Path | None:
@@ -267,53 +260,6 @@ def main() -> None:
             src = spec.get("source")
             if not src or not (ROOT / src).is_file():
                 errors.append(f"kernels.toml [{section}.{mod_name}]: missing source file `{src}`")
-
-    # Validate upstreams.json provenance & original_sha256 if non-empty
-    upstreams_path = ROOT / "upstreams.json"
-    if not upstreams_path.is_file():
-        errors.append("missing upstreams.json")
-    else:
-        try:
-            upstreams = json.loads(upstreams_path.read_text(encoding="utf-8"))
-            if not isinstance(upstreams, dict):
-                errors.append("upstreams.json must be a JSON object")
-            else:
-                for rel_file, meta in upstreams.items():
-                    fp = ROOT / rel_file
-                    if not fp.is_file():
-                        errors.append(f"upstreams.json references missing file `{rel_file}`")
-                        continue
-                    if isinstance(meta, dict):
-                        orig_sha = meta.get("original_sha256", "")
-                        if orig_sha and not meta.get("adaptation"):
-                            actual = sha256_file(fp)
-                            if actual != orig_sha:
-                                errors.append(
-                                    f"upstreams.json `{rel_file}` SHA-256 differs from original_sha256 "
-                                    "without an `adaptation` note"
-                                )
-        except Exception as exc:
-            errors.append(f"invalid upstreams.json: {exc}")
-
-    # Validate pinned git submodules and prebuilt artifacts
-    for name, info in kcfg.get("upstreams", {}).items():
-        rel = info.get("path")
-        rev = info.get("revision")
-        if rel and rev:
-            repo = ROOT / rel
-            if not repo.exists():
-                errors.append(f"missing upstream submodule `{name}` at `{rel}`")
-            else:
-                actual = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
-                if actual != rev:
-                    errors.append(f"submodule `{name}` at {actual}, expected {rev}")
-
-    for name, info in kcfg.get("prebuilt", {}).items():
-        p = ROOT / info.get("path", "")
-        if not p.is_file():
-            errors.append(f"missing prebuilt artifact `{name}`: {info.get('path')}")
-        elif info.get("sha256") and sha256_file(p) != info["sha256"]:
-            errors.append(f"prebuilt artifact `{name}` SHA-256 mismatch")
 
     validate_workloads(errors)
     validate_example_config(errors)

@@ -7,8 +7,6 @@ nvcc = ""
 cc = ""
 cxx = ""
 
-[upstreams]
-
 [cuda_flags]
 common = ["-std=c++17", "--expt-relaxed-constexpr", "-O3", "-lineinfo"]
 

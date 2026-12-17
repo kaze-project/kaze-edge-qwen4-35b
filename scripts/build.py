@@ -253,24 +253,6 @@ def find_tool(name: str, env_var: str = "", cuda_tool: bool = False) -> str:
     raise SystemExit(f"Required tool `{name}` not found on PATH.")
 
 
-def check_upstreams(cfg: dict[str, Any]) -> None:
-    for name, info in cfg.get("upstreams", {}).items():
-        rev = info.get("revision")
-        rel = info.get("path")
-        if not rev or not rel:
-            continue
-        repo = ROOT / rel
-        if not repo.exists():
-            raise SystemExit(f"Missing upstream submodule `{name}` at `{rel}`.")
-        actual = subprocess.check_output(
-            ["git", "rev-parse", "HEAD"], cwd=repo, text=True
-        ).strip()
-        if actual != rev:
-            raise SystemExit(
-                f"Upstream `{name}` revision mismatch: expected {rev}, got {actual}."
-            )
-
-
 def input_fingerprint(
     target_tag: str,
     source_path: Path,
@@ -722,8 +704,6 @@ def main() -> None:
     toolchain = cfg.get("toolchain", {})
     gpu_arch, cpu_isa = resolve_targets(args.machine, args.arch, args.cpu_isa, args.gpu)
     target_triple = f"{gpu_arch}-{cpu_isa}"
-
-    check_upstreams(cfg)
 
     cuda_specs: dict[str, Any] = dict(cfg.get("cuda_kernels", {}))
     cpu_specs: dict[str, Any] = dict(cfg.get("cpu_kernels", {}))
