@@ -76,10 +76,10 @@ flock /tmp/kern-edge-gpu0.lock kern-edge serve --host 127.0.0.1 --port 8000
 | :--- | ---: | :--- |
 | **GSM8K-1319 Accuracy (`T=0`, chat, `spec_decode`)** | **`97.65%` (`1,288 / 1,319`)** | `mean_accept_len = 5.927`, `9.45 ms/round`, 1 graph capture |
 | **GSM8K-1319 Real Effective Decode Throughput** | **`599.83` agg / `627.78` mean tok/s** | `+28.7%` vs previous `master`, `6.43x` vs bring-up |
-| **`workloads/serve.toml` (`spec_decode`, `69a8d32`)** | **`617.559` (`+46.9%` vs P1 / `+25.7%` vs `2ab9cf3`)** | `decode_b1_ctx32k = 212.8`, `decode_b4_ctx32k = 618.2 tok/s` (`96.2%` GPU SOL) |
-| **`workloads/guard.toml` (`spec_decode` / `default`, `69a8d32`)** | **`375.632` / `379.169` (`+15.2%` / `+16.3%` vs `2ab9cf3`)** | `guard_decode_ctx1k = 221.2`, `guard_decode_b4_ctx4k = 635.6 tok/s` (`97.3%` SOL) |
-| **`prefill_4k` / `prefill_tail_64k`** | **`12,595` / `10,404 tok/s`** | `max_tokens = 2048` chunking + `bf16` Q8 scales + 4-way union QSA |
-| **Live `serve` Batch 1 (`bs=1`, `T=0` / `T=1.0`, `69a8d32`)** | **`493.1` / `483.0 tok/s` (`Plain 221.1`)** | Short cold TTFT `25–29 ms`, `512K` prefill `4,546` / decode `409.0 tok/s`, GSM8K-200 `98.5% @ 643.0 tok/s` |
+| **`workloads/serve.toml` (`spec_decode`, `638467d --preserve-expert-cache`)** | **`626.227` (`+49.0%` vs P1 / `+27.5%` vs `2ab9cf3`)** | `spec_ctx1m = 7.36 ms` (`100%` exp, `CLOSED`), `decode_b4_ctx32k = 618.3 tok/s` (`96.2%` SOL) |
+| **`workloads/guard.toml` (`spec_decode` / `default`, `638467d`)** | **`389.373` / `393.118` (`+19.4%` / `+20.6%` vs `2ab9cf3`)** | `guard_decode_ctx1m = 193.6 / 195.4 tok/s` (`82.1%` SOL), `b4_ctx4k = 636.3 tok/s` (`97.4%` SOL) |
+| **`prefill_4k` / `prefill_tail_64k`** | **`12,598` / `10,405 tok/s`** | `max_tokens = 2048` chunking + `bf16` Q8 scales + 4-way union QSA |
+| **Live `serve` Batch 1 (`bs=1`, `T=0` / `T=1.0`, `638467d` default)** | **`493.5` / `484.4 tok/s` (`Plain 221.0`)** | Cold boot `8.03 s` (`Plain 7.78 s`), `512K` `4,551 / 408.3 tok/s`, GSM8K-200 `98.5% @ 646.2 tok/s` |
 | **Peak Host RSS (`VmHWM`) — Raw vs `.kew` `FileMmapReadOnly`** | **`41.8 GiB` -> `17.7 GiB` (`-57.6%`)** | Post-derive `.kew` (`kern-edge pack --all --run-derive`) |
 
 See [results/bench-optimized.json](results/bench-optimized.json), [results/eval-optimized.json](results/eval-optimized.json), and [results/roofline-optimized.txt](results/roofline-optimized.txt) for detailed breakdowns.
