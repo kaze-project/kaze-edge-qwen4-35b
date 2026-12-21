@@ -1,7 +1,7 @@
 System Profile: NVIDIA GeForce RTX 4090 (sm_89, Gen4x16) · CPU=avx512_vnni (6 local cores, 4 NUMA)
   Ceilings (GB/s): VRAM [R=905.88 / RW50=878.59 / W=957.68 GB/s] · DRAM_eff=27.3 · PCIe_solo=25.3 · PCIe_ov=25.3 · CPU_ov=22.7 · NVMe_rd=4.5 · frac_q16*=34543
 
-== Level 1: Four-Engine System Roofline (perf/serve-v2 @ 69a8d32 / kern-edge 638467d --preserve-expert-cache, workloads/serve.toml) ==
+== Level 1: Four-Engine System Roofline (perf/serve-v2 @ 69a8d32 / kaze-edge 638467d --preserve-expert-cache, workloads/serve.toml) ==
 ---------------------------------------------------------------------------------------------------------------
 scenario                wall  T_gpu T_pcie  T_cpu T_dram T_nvme  floor   %SOL  recov bubble        dom  verdict
 ---------------------------------------------------------------------------------------------------------------
@@ -15,7 +15,7 @@ decode_b4_ctx32k        6.47   6.22   0.09   0.08   0.16   0.00   6.22  96.2%   
 spec_ctx128k            7.09   7.89   0.16   0.15   0.30   0.00   7.89 111.2%   0.00   0.01        GPU  CLOSED
 spec_ctx1m              7.37   8.22   0.16   0.15   0.30   0.00   8.22 111.6%   0.00   0.01        GPU  CLOSED
 
-== Level 1: Four-Engine System Roofline (perf/serve-v2 @ 69a8d32 / kern-edge 638467d --preserve-expert-cache, workloads/guard.toml) ==
+== Level 1: Four-Engine System Roofline (perf/serve-v2 @ 69a8d32 / kaze-edge 638467d --preserve-expert-cache, workloads/guard.toml) ==
 ---------------------------------------------------------------------------------------------------------------
 scenario                wall  T_gpu T_pcie  T_cpu T_dram T_nvme  floor   %SOL  recov bubble        dom  verdict
 ---------------------------------------------------------------------------------------------------------------

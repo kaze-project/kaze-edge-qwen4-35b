@@ -1,5 +1,5 @@
 # Declarative dual-target AOT build specification for Qwen4-35B-A3B-NVFP4 (+ DFlash2).
-# `kern-edge` never reads this file; it verifies SHA-256 hashes recorded in manifests.
+# `kaze-edge` never reads this file; it verifies SHA-256 hashes recorded in manifests.
 
 [toolchain]
 abi_version = 1
@@ -122,7 +122,7 @@ entries = [
 ]
 
 [cpu_kernels.qwen4_moe_cpu]
-sha256 = { avx512_vnni = "0528649b1da72753ed62b81cdf9786faaac7f68e02b055767cd79c5f8086996a" }
+sha256 = { avx512_vnni = "0fc7579dc2c52d1786fe09e00c666caf4c0cc137b40adf02d46ce45f44e259d3" }
 source = "kernels/cpu/qwen4_moe_cpu.c"
-entries = ["kern_cpu_qwen4_moe_nvfp4"]
+entries = ["kaze_cpu_qwen4_moe_nvfp4"]
 abi = "cpu_cabi"

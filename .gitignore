@@ -1,12 +1,12 @@
 # Local workflow & build artifacts
-.kern-edge/
+.kaze-edge/
 build/
 artifacts/
 out/
 workbench/
 
 # Machine-local configuration & caches
-kern-edge.toml
+kaze-edge.toml
 machine.toml
 *.kew
 *.kew/

@@ -809,12 +809,12 @@ def main() -> None:
     ap.add_argument("--profile", default="default", help="Profile in model.toml (default: default)")
     ap.add_argument("--manifest", type=Path, default=None, help="Optional edge-1 manifest to cross-check op coverage")
     ap.add_argument("--workload", type=Path, default=ROOT / "workloads" / "serve.toml", help="Workload TOML")
-    ap.add_argument("--bench", type=Path, default=None, help="Optional kern-edge bench JSON output")
+    ap.add_argument("--bench", type=Path, default=None, help="Optional kaze-edge bench JSON output")
     ap.add_argument("--machine", type=Path, default=ROOT / "machine.toml", help="Optional machine.toml for frac_q16")
     ap.add_argument(
         "--out",
         type=Path,
-        default=ROOT / ".kern-edge" / "bringup" / "op_specs.json",
+        default=ROOT / ".kaze-edge" / "bringup" / "op_specs.json",
         help="Output op_specs.json path",
     )
     args = ap.parse_args()

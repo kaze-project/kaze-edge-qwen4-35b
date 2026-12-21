@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""L2 end-to-end evaluation harness for kern-edge model packages.
+"""L2 end-to-end evaluation harness for kaze-edge model packages.
 
 Supports two execution modes and built-in progressive GSM8K grading (zero PyTorch):
   1. Offline batch (`--mode batch`):
-     Invokes `kern-edge run --prompts-jsonl <INPUT> --out-jsonl <OUTPUT> [--resume]`
+     Invokes `kaze-edge run --prompts-jsonl <INPUT> --out-jsonl <OUTPUT> [--resume]`
      for deterministic, crash-resumable dataset evaluation without HTTP overhead.
   2. Live HTTP server (`--mode server`):
-     Queries a running `kern-edge serve` instance via OpenAI `/v1/chat/completions`,
+     Queries a running `kaze-edge serve` instance via OpenAI `/v1/chat/completions`,
      Anthropic `/v1/messages`, or optional `lm-eval` (`--lm-eval --tasks <list>`).
 
 Progressive GSM8K bring-up ladder (`--dataset <gsm8k.jsonl>`):
@@ -45,25 +45,25 @@ _FINAL_PHRASE_RE = re.compile(
 )
 
 
-def find_kern_edge_bin(explicit: str = "") -> Path:
+def find_kaze_edge_bin(explicit: str = "") -> Path:
     if explicit:
         p = Path(explicit)
         if not p.is_file():
-            raise SystemExit(f"`--kern-edge-bin` not found: {explicit}")
+            raise SystemExit(f"`--kaze-edge-bin` not found: {explicit}")
         return p
-    env_bin = os.environ.get("KERN_EDGE_BIN", "").strip()
+    env_bin = os.environ.get("KAZE_EDGE_BIN", "").strip()
     if env_bin:
         p = Path(env_bin)
         if p.is_file():
             return p
-    found = shutil.which("kern-edge")
+    found = shutil.which("kaze-edge")
     if found:
         return Path(found)
-    sibling = ROOT.parent / "kern-edge" / "target" / "release" / "kern-edge"
+    sibling = ROOT.parent / "kaze-edge" / "target" / "release" / "kaze-edge"
     if sibling.is_file():
         return sibling
     raise SystemExit(
-        "Could not locate `kern-edge` binary (set `KERN_EDGE_BIN`, pass `--kern-edge-bin`, or add to PATH)."
+        "Could not locate `kaze-edge` binary (set `KAZE_EDGE_BIN`, pass `--kaze-edge-bin`, or add to PATH)."
     )
 
 
@@ -391,7 +391,7 @@ def prepare_batch_prompts_file(
     out_jsonl: Path,
     dataset_items: list[dict[str, Any]] | None,
 ) -> Path:
-    """Create or locate the prompts JSONL consumed by `kern-edge run --prompts-jsonl`."""
+    """Create or locate the prompts JSONL consumed by `kaze-edge run --prompts-jsonl`."""
     if dataset_items is not None:
         prompts_path = out_jsonl.with_name(f"{out_jsonl.stem}.prompts.jsonl")
         with prompts_path.open("w", encoding="utf-8") as fout:
@@ -441,8 +441,8 @@ def run_batch_mode(args: argparse.Namespace) -> dict[str, Any]:
             args.temperature if args.temperature is not None else (0.0 if dataset_items is not None else None)
         )
 
-        kern_edge = find_kern_edge_bin(args.kern_edge_bin)
-        cmd: list[str] = [str(kern_edge)]
+        kaze_edge = find_kaze_edge_bin(args.kaze_edge_bin)
+        cmd: list[str] = [str(kaze_edge)]
         if args.config is not None:
             cmd.extend(["--config", str(args.config)])
         if args.target is not None:
@@ -724,8 +724,8 @@ def main() -> None:
     ap.add_argument("--chat", action="store_true", help="Apply HF chat template in batch mode")
     ap.add_argument("--no-think", action="store_true", help="Disable thinking tags in batch mode")
     ap.add_argument("--speculative", action="store_true", help="Enable speculative decoding in batch mode")
-    ap.add_argument("--config", type=Path, default=None, help="Optional kern-edge.toml path")
-    ap.add_argument("--target", default=None, help="Optional target name in kern-edge.toml")
+    ap.add_argument("--config", type=Path, default=None, help="Optional kaze-edge.toml path")
+    ap.add_argument("--target", default=None, help="Optional target name in kaze-edge.toml")
     ap.add_argument("--manifest", type=Path, default=None, help="Optional manifest JSON path")
     ap.add_argument("--kernels", type=Path, default=None, help="Optional kernels directory")
     ap.add_argument("--weights", type=Path, default=None, help="Optional weights directory")
@@ -739,9 +739,9 @@ def main() -> None:
     ap.add_argument("--max-tokens", type=int, default=None, help="Max decode tokens per prompt (default 1024 for --dataset)")
     ap.add_argument("--temperature", type=float, default=None, help="Sampling temperature (0 = greedy)")
     ap.add_argument("--seed", type=int, default=None, help="Sampling seed")
-    ap.add_argument("--kern-edge-bin", default="", help="Optional path to `kern-edge` binary")
+    ap.add_argument("--kaze-edge-bin", default="", help="Optional path to `kaze-edge` binary")
     # Server mode options
-    ap.add_argument("--url", default="http://127.0.0.1:8000", help="Base URL of `kern-edge serve`")
+    ap.add_argument("--url", default="http://127.0.0.1:8000", help="Base URL of `kaze-edge serve`")
     ap.add_argument("--api", choices=("openai", "anthropic"), default="openai", help="HTTP endpoint schema")
     ap.add_argument("--model", default="default", help="Model name sent to server API")
     ap.add_argument("--timeout", type=float, default=120.0, help="HTTP request timeout in seconds")

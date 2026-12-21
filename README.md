@@ -1,6 +1,6 @@
-# kern-edge-qwen4-35b
+# kaze-edge-qwen4-35b
 
-[`kern-edge`](https://github.com/pegainfer-project/kern-edge) zero-JIT `edge-1` model package for **Qwen4-35B-A3B-NVFP4 + DFlash2** (`RadixArk/Qwen4-35B-A3B-NVFP4` + `RadixArk/Qwen4-35B-A3B-Dflash2`), tuned for single-GPU **NVIDIA RTX 4090 (24 GiB, `sm_89`)** with **1M elastic context** across `VRAM ⇄ DRAM ⇄ NVMe`.
+[`kaze-edge`](https://github.com/kaze-project/kaze-edge) zero-JIT `edge-1` model package for **Qwen4-35B-A3B-NVFP4 + DFlash2** (`RadixArk/Qwen4-35B-A3B-NVFP4` + `RadixArk/Qwen4-35B-A3B-Dflash2`), tuned for single-GPU **NVIDIA RTX 4090 (24 GiB, `sm_89`)** with **1M elastic context** across `VRAM ⇄ DRAM ⇄ NVMe`.
 
 ## Performance Highlights (`RTX 4090 24 GiB`, `sm_89`)
 
@@ -22,7 +22,7 @@ Detailed hardware roofline calibration, operator SOL convergence, and external e
 
 | Engine (`1× RTX 4090 24 GiB`) | Plain `M=1` | DFlash2 `T=0` | DFlash2 `T=1.0` | HumanEval (`T=0/1`) | PF `32K / 512K` | `512K` Decode | Follow TTFT (`Agent/512K`) | GSM8K-200 | Peak VRAM |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`kern-edge` (`master` / `638467d`)** | `221.0` | **`493.5`** | **`484.4`** | **`758 / 822`** | **`10.6K / 4.55K`** | **`408.3`** | **`0.136 / 0.147 s`** | `98.5%` @ **`646.2`** | **`22.45 GiB`** |
+| **`kaze-edge` (`master` / `638467d`)** | `221.0` | **`493.5`** | **`484.4`** | **`758 / 822`** | **`10.6K / 4.55K`** | **`408.3`** | **`0.136 / 0.147 s`** | `98.5%` @ **`646.2`** | **`22.45 GiB`** |
 | `qwengine` (`c1a62a3`, `256K` cap) | **`224.5`** | `428.5` | `472.5` | `723 / 704` | `6.84K` / *N/A* | *N/A* | `0.238 s` / *N/A* | **`99.0%`** @ `591.6` | `22.88 GiB` |
 | `SmallTide` (`1eeb36b`, `1M` cap) | `182.7` | `316.6` | `280.5` | `525 / 455` | `3.51K / 1.53K` | `125.0` | `0.303 / 0.321 s` | **`99.0%`** @ `343.0` | `22.65 GiB` |
 | `Extensa` (`bcb1ff3`, `1M` cap) | `148.1` | `287.6` | `270.3` | `508 / 404` | `5.17K / 4.34K` | `347.0` | `0.790 / 125.8 s` | `98.5%` @ `297.5` | `23.51 GiB` |
@@ -31,22 +31,22 @@ Detailed hardware roofline calibration, operator SOL convergence, and external e
 
 ## Quickstart: Build Artifacts, Generate Manifest & Serve
 
-**Prerequisites:** [`kern-edge`](https://github.com/pegainfer-project/kern-edge) binary on `PATH`, CUDA toolkit (`nvcc`), C compiler, `uv`, and local Hugging Face checkpoints for `Qwen4-35B-A3B-NVFP4` and `Qwen4-35B-A3B-Dflash2`.
+**Prerequisites:** [`kaze-edge`](https://github.com/kaze-project/kaze-edge) binary on `PATH`, CUDA toolkit (`nvcc`), C compiler, `uv`, and local Hugging Face checkpoints for `Qwen4-35B-A3B-NVFP4` and `Qwen4-35B-A3B-Dflash2`.
 
 ```bash
 # 0. Install lean Python tooling (zero PyTorch / transformers)
 uv sync --python 3.12
 
 # 1. Calibrate local GPU / DRAM / PCIe (add --nvme-dir /path/to/spill if <64 GiB RAM)
-kern-edge calibrate --gpu 0 --out machine.toml
+kaze-edge calibrate --gpu 0 --out machine.toml
 
 # 2. Build kernel artifacts -> artifacts/kernels/<sm>-<cpu_isa>/
 #    Emits 5 reproducible CUDA .cubin modules + 1 cpu_cabi .so
-#    (auto-detects ../kern-edge/include; otherwise pass --include-dir /path/to/kern-edge/include)
+#    (auto-detects ../kaze-edge/include; otherwise pass --include-dir /path/to/kaze-edge/include)
 .venv/bin/python scripts/build.py --machine machine.toml
 
 # 3. Generate & statically verify edge-1 manifest -> artifacts/manifests/<sm>-<cpu_isa>/spec_decode.json
-#    Also writes local gitignored kern-edge.toml pointing to your checkpoints and artifacts
+#    Also writes local gitignored kaze-edge.toml pointing to your checkpoints and artifacts
 .venv/bin/python scripts/gen.py \
   --profile spec_decode \
   --machine machine.toml \
@@ -54,15 +54,15 @@ kern-edge calibrate --gpu 0 --out machine.toml
   --draft-checkpoint /path/to/Qwen4-35B-A3B-Dflash2 \
   --write-config
 
-# 4. Serve OpenAI/Anthropic-compatible HTTP/SSE endpoint (uses generated kern-edge.toml)
+# 4. Serve OpenAI/Anthropic-compatible HTTP/SSE endpoint (uses generated kaze-edge.toml)
 #    --kv-backing-pages 32768 allocates 512K host DRAM KV backing (use 65536 for full 1M)
-kern-edge serve --target spec_decode --kv-backing-pages 32768 --host 127.0.0.1 --port 8000
+kaze-edge serve --target spec_decode --kv-backing-pages 32768 --host 127.0.0.1 --port 8000
 ```
 
-Or launch `kern-edge serve` directly from built artifacts without `kern-edge.toml`:
+Or launch `kaze-edge serve` directly from built artifacts without `kaze-edge.toml`:
 
 ```bash
-kern-edge serve \
+kaze-edge serve \
   --manifest artifacts/manifests/sm_89-avx512_vnni/spec_decode.json \
   --kernels artifacts/kernels/sm_89-avx512_vnni \
   --weights /path/to/Qwen4-35B-A3B-NVFP4 \
@@ -75,11 +75,11 @@ kern-edge serve \
 
 ```bash
 # Low-RSS serving (cuts peak host RSS from 45.6 GiB -> 17.7 GiB via FileMmapReadOnly .kew pack)
-kern-edge pack --target spec_decode --all --run-derive --out /path/to/qwen4.kew
-kern-edge serve --target spec_decode --kew-cache /path/to/qwen4.kew --kv-backing-pages 32768 --port 8000
+kaze-edge pack --target spec_decode --all --run-derive --out /path/to/qwen4.kew
+kaze-edge serve --target spec_decode --kew-cache /path/to/qwen4.kew --kv-backing-pages 32768 --port 8000
 
 # >576K-1M context serving (keeps 100% experts resident in VRAM; keep default false for <=512K serve)
-kern-edge serve --target spec_decode --preserve-expert-cache --kv-backing-pages 65536 --port 8000
+kaze-edge serve --target spec_decode --preserve-expert-cache --kv-backing-pages 65536 --port 8000
 
 # Target-only profile (no drafter) or alternative precision / NVMe PLE placement
 .venv/bin/python scripts/gen.py --profile default --machine machine.toml \
@@ -103,16 +103,16 @@ kern-edge serve --target spec_decode --preserve-expert-cache --kv-backing-pages 
 
 ## Verification Gates (`RTX 4090`, `sm_89`)
 
-Guard GPU commands with `flock /tmp/kern-edge-gpu0.lock` on shared hosts.
+Guard GPU commands with `flock /tmp/kaze-edge-gpu0.lock` on shared hosts.
 
 | Gate | Command | Verified Result |
 | :--- | :--- | :--- |
-| **Static Lint & SHA Pin** | `.venv/bin/python scripts/check.py --strict-lint --machine machine.toml` | **PASS** (5 `.cubin` + 1 `.so`, `0 B` stack/local spills, `kern-edge verify` clean) |
+| **Static Lint & SHA Pin** | `.venv/bin/python scripts/check.py --strict-lint --machine machine.toml` | **PASS** (5 `.cubin` + 1 `.so`, `0 B` stack/local spills, `kaze-edge verify` clean) |
 | **Level 0 (Operators)** | `for t in tests/unit/test_*.py; do .venv/bin/python "$t"; done` | **PASS** (CPU + GPU vs. FP32/FP64 NumPy; `memcheck` & `synccheck` `0` errors) |
 | **Level 1 (Invariants)** | `.venv/bin/python tests/invariants/test_invariants.py` | **5/5 PASS** (`0` failed, `0` skipped) |
-| **Frozen Logits** | `kern-edge test logits` (`default.json` & `spec_decode.json`) | **PASS** (`100%` top-1 match, `min cos = 0.9981`, `0` confident flips) |
+| **Frozen Logits** | `kaze-edge test logits` (`default.json` & `spec_decode.json`) | **PASS** (`100%` top-1 match, `min cos = 0.9981`, `0` confident flips) |
 | **Level 2 (GSM8K-1319)** | `.venv/bin/python tests/e2e/run_eval.py --mode batch --dataset <gsm8k> --chat --speculative --temperature 0 --max-tokens 8192` | **`97.65%`** (`1,288 / 1,319`), `627.8` mean tok/s (`AL = 5.93`) |
-| **Roofline Benchmarks** | `kern-edge bench --workload workloads/serve.toml --synthetic-verify --preserve-expert-cache` (and `guard.toml`) | `serve`: **`626.2`** (`+49.0%`), `guard`: **`389.4 / 393.1`** (`B=4` `96.2–97.4%` SOL) |
+| **Roofline Benchmarks** | `kaze-edge bench --workload workloads/serve.toml --synthetic-verify --preserve-expert-cache` (and `guard.toml`) | `serve`: **`626.2`** (`+49.0%`), `guard`: **`389.4 / 393.1`** (`B=4` `96.2–97.4%` SOL) |
 
 Machine-readable receipts: [results/bench-optimized.json](results/bench-optimized.json), [results/eval-optimized.json](results/eval-optimized.json), and [results/roofline-optimized.txt](results/roofline-optimized.txt).
 
@@ -123,7 +123,7 @@ Machine-readable receipts: [results/bench-optimized.json](results/bench-optimize
 - `docs/` — RTX 4090 four-engine roofline ([system_roofline.md](docs/system_roofline.md)), external NVFP4 comparison ([llm_serving_bench_comparison.md](docs/llm_serving_bench_comparison.md)), and charts (`docs/charts/`).
 - `model.toml`, `precision.toml`, `kernels.toml` — Declarative model specs, precision contract, and SHA-256 pinned dual-target kernel build manifest.
 - `kernels/cuda/` — `qwen4_core.cu`, `qwen4_gdn.cu`, `qwen4_qsa.cu`, `qwen4_moe.cu`, `qwen4_dflash2.cu`.
-- `kernels/cpu/` — `qwen4_moe_common.h`, `qwen4_moe_cpu.c` (112-byte `KernCpuCtx`, single-copy NVFP4 weights, AVX-512/AVX2/scalar deterministic reductions).
+- `kernels/cpu/` — `qwen4_moe_common.h`, `qwen4_moe_cpu.c` (112-byte `KazeCpuCtx`, single-copy NVFP4 weights, AVX-512/AVX2/scalar deterministic reductions).
 - `scripts/` — `build.py`, `gen.py`, `check.py`, `pack.py`, `emit_op_specs.py`.
 - `workloads/`, `results/` — `serve.toml` / `guard.toml` benchmark suites and archived benchmark/roofline/GSM8K receipts.
 - `tests/` — `unit/` (L0), `invariants/` (L1), `e2e/` (L2 GSM8K & server evaluation).

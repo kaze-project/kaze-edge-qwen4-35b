@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""L1 reference-free runtime invariants wrapper calling `kern-edge test invariants --json`.
+"""L1 reference-free runtime invariants wrapper calling `kaze-edge test invariants --json`.
 
 Enforces exit code 0 with 0 failed and 0 skipped invariants:
   - Eager == CUDA Graph replay invariance
@@ -23,30 +23,30 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def find_kern_edge_bin(explicit: str = "") -> Path:
+def find_kaze_edge_bin(explicit: str = "") -> Path:
     if explicit:
         p = Path(explicit)
         if not p.is_file():
-            raise SystemExit(f"`--kern-edge-bin` not found: {explicit}")
+            raise SystemExit(f"`--kaze-edge-bin` not found: {explicit}")
         return p
-    env_bin = os.environ.get("KERN_EDGE_BIN", "").strip()
+    env_bin = os.environ.get("KAZE_EDGE_BIN", "").strip()
     if env_bin:
         p = Path(env_bin)
         if p.is_file():
             return p
-    found = shutil.which("kern-edge")
+    found = shutil.which("kaze-edge")
     if found:
         return Path(found)
-    sibling = ROOT.parent / "kern-edge" / "target" / "release" / "kern-edge"
+    sibling = ROOT.parent / "kaze-edge" / "target" / "release" / "kaze-edge"
     if sibling.is_file():
         return sibling
-    raise SystemExit("Could not locate `kern-edge` binary (set `KERN_EDGE_BIN`, pass `--kern-edge-bin`, or add to PATH).")
+    raise SystemExit("Could not locate `kaze-edge` binary (set `KAZE_EDGE_BIN`, pass `--kaze-edge-bin`, or add to PATH).")
 
 
 def run_invariants(argv: list[str] | None = None) -> dict:
-    ap = argparse.ArgumentParser(description="Run `kern-edge test invariants --json` and enforce 0 fail / 0 skip.")
-    ap.add_argument("--config", type=Path, default=None, help="Optional explicit kern-edge.toml path")
-    ap.add_argument("--target", default=None, help="Optional target name in kern-edge.toml")
+    ap = argparse.ArgumentParser(description="Run `kaze-edge test invariants --json` and enforce 0 fail / 0 skip.")
+    ap.add_argument("--config", type=Path, default=None, help="Optional explicit kaze-edge.toml path")
+    ap.add_argument("--target", default=None, help="Optional target name in kaze-edge.toml")
     ap.add_argument("--manifest", type=Path, default=None, help="Manifest JSON path")
     ap.add_argument("--kernels", type=Path, default=None, help="Compiled kernels directory")
     ap.add_argument("--weights", type=Path, default=None, help="Optional weights directory")
@@ -69,11 +69,11 @@ def run_invariants(argv: list[str] | None = None) -> dict:
         action="store_true",
         help="Measure O_DIRECT SpillCost admissibility",
     )
-    ap.add_argument("--kern-edge-bin", default="", help="Optional path to `kern-edge` binary")
+    ap.add_argument("--kaze-edge-bin", default="", help="Optional path to `kaze-edge` binary")
     args = ap.parse_args(argv)
 
-    kern_edge = find_kern_edge_bin(args.kern_edge_bin)
-    cmd: list[str] = [str(kern_edge)]
+    kaze_edge = find_kaze_edge_bin(args.kaze_edge_bin)
+    cmd: list[str] = [str(kaze_edge)]
     if args.config is not None:
         cmd.extend(["--config", str(args.config)])
     if args.target is not None:
@@ -108,7 +108,7 @@ def run_invariants(argv: list[str] | None = None) -> dict:
         report = json.loads(raw) if raw else {}
     except json.JSONDecodeError as exc:
         raise AssertionError(
-            f"`kern-edge test invariants --json` emitted non-JSON output (rc={proc.returncode}):\n"
+            f"`kaze-edge test invariants --json` emitted non-JSON output (rc={proc.returncode}):\n"
             f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
         ) from exc
 
@@ -125,7 +125,7 @@ def run_invariants(argv: list[str] | None = None) -> dict:
 
 
 def test_runtime_invariants() -> None:
-    """Pytest entry point running L1 invariants via workspace `kern-edge.toml`."""
+    """Pytest entry point running L1 invariants via workspace `kaze-edge.toml`."""
     run_invariants([])
 
 

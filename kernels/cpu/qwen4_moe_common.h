@@ -54,7 +54,7 @@ typedef struct Qwen4CpuExpertTask {
     uint32_t pad;
 } Qwen4CpuExpertTask;
 
-// Host-mapped plan written by GPU `moe_plan_and_publish` and read by `kern_cpu_qwen4_moe_nvfp4`.
+// Host-mapped plan written by GPU `moe_plan_and_publish` and read by `kaze_cpu_qwen4_moe_nvfp4`.
 // Total size = 16 + 256*16 + 16384*4*3 + 16384 + 48 = 217,152 bytes (64B aligned).
 typedef struct Qwen4CpuMoePlan {
     uint32_t layer;
@@ -94,7 +94,7 @@ typedef struct Qwen4GpuMoePlan {
     uint8_t pad_tail[48];
 } Qwen4GpuMoePlan;
 
-// Packed 72-byte C-ABI arguments for `kern_cpu_qwen4_moe_nvfp4`.
+// Packed 72-byte C-ABI arguments for `kaze_cpu_qwen4_moe_nvfp4`.
 typedef struct Qwen4CpuMoeArgs {
     const uint8_t* moe_weights; // host_pinned [NUM_LAYERS, 256, 1572864] U8
     const uint8_t* moe_scales;  // host_pinned [NUM_LAYERS, 256, 196608] FP8 E4M3

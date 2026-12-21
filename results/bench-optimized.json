@@ -5,7 +5,7 @@
   "baseline_commit": "52e3eab",
   "prev_optimized_commit": "2ab9cf3",
   "optimized_commit": "3422bfe",
-  "kern_edge_runtime_commit": "638467d",
+  "kaze_edge_runtime_commit": "638467d",
   "hardware": {
     "gpu": "NVIDIA GeForce RTX 4090 (sm_89, 24 GiB VRAM, PCIe Gen4x16)",
     "cpu": "avx512_vnni (6 GPU-local cores, 12 SMT threads, 4 NUMA nodes, 1 TiB host RAM)",
@@ -25,11 +25,11 @@
     "device_sampling": "gpu_sample_logits_split32 + lossless strictly-causal Renewal-Reward T>0 adaptive m* (prod q_i * sum q_l^2 >= 0.35, kmin=2) + calibrated T=0 kStepMs"
   },
   "serve_workload": {
-    "protocol": "kern-edge bench --target spec_decode --preserve-expert-cache --workload workloads/serve.toml --synthetic-verify",
+    "protocol": "kaze-edge bench --target spec_decode --preserve-expert-cache --workload workloads/serve.toml --synthetic-verify",
     "ref_commit": "52e3eab",
     "prev_opt_commit": "2ab9cf3",
     "e285391_weighted_score": 617.559,
-    "cand_commit": "3422bfe (kern-edge 638467d)",
+    "cand_commit": "3422bfe (kaze-edge 638467d)",
     "ref_weighted_score": 420.384,
     "prev_opt_weighted_score": 491.156,
     "cand_weighted_score": 626.227,
@@ -246,7 +246,7 @@
     ]
   },
   "guard_workload": {
-    "protocol": "kern-edge bench --preserve-expert-cache --workload workloads/guard.toml (spec_decode & default)",
+    "protocol": "kaze-edge bench --preserve-expert-cache --workload workloads/guard.toml (spec_decode & default)",
     "ref_weighted_score": 294.832,
     "prev_opt_weighted_score": 326.014,
     "e285391_weighted_score": 375.632,
@@ -375,7 +375,7 @@
     ]
   },
   "live_serve_batch1_bs1": {
-    "commit": "3422bfe (kern-edge 638467d)",
+    "commit": "3422bfe (kaze-edge 638467d)",
     "suite": "Francesco/llm-serving-bench@v3.3 + GSM8K-200 (native HTTP/SSE, bs=1, default preserve_expert_cache=false)",
     "load_s": 8.03,
     "plain_load_s": 7.78,

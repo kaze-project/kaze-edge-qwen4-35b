@@ -77,7 +77,7 @@ wheels = [
 ]
 
 [[package]]
-name = "kern-edge-qwen4-35b"
+name = "kaze-edge-qwen4-35b"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [

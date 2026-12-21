@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Pure-CPU static integrity and lint gate for kern-edge model packages.
+"""Pure-CPU static integrity and lint gate for kaze-edge model packages.
 
 Checks:
   1. Valid TOML syntax and required fields in model.toml, precision.toml,
-     kernels.toml, and kern-edge.toml.example.
-  2. Workload TOML schema (`[[scenarios]]` matching `kern-edge bench`).
+     kernels.toml, and kaze-edge.toml.example.
+  2. Workload TOML schema (`[[scenarios]]` matching `kaze-edge bench`).
   3. `clang-format --dry-run --Werror` on `kernels/cpu/` and `kernels/cuda/`.
-  4. `clang-tidy` (C11/C++17) on `kernels/cpu/` against `kern_edge_cpu_abi.h`.
+  4. `clang-tidy` (C11/C++17) on `kernels/cpu/` against `kaze_edge_cpu_abi.h`.
   5. Python syntax compilation (`compileall`) across `scripts/` and `tests/`.
-  6. `kern-edge verify --json` on any generated manifests under `artifacts/manifests/`.
+  6. `kaze-edge verify --json` on any generated manifests under `artifacts/manifests/`.
 """
 
 from __future__ import annotations
@@ -73,30 +73,30 @@ def find_include_dir(explicit: str) -> Path | None:
     candidates: list[Path] = []
     if explicit:
         candidates.append(Path(explicit))
-    env_inc = os.environ.get("KERN_EDGE_INCLUDE", "").strip()
+    env_inc = os.environ.get("KAZE_EDGE_INCLUDE", "").strip()
     if env_inc:
         candidates.append(Path(env_inc))
     candidates.append(ROOT / "include")
-    candidates.append(ROOT.parent / "kern-edge" / "include")
+    candidates.append(ROOT.parent / "kaze-edge" / "include")
     for cand in candidates:
-        if (cand / "kern_edge_cpu_abi.h").is_file():
+        if (cand / "kaze_edge_cpu_abi.h").is_file():
             return cand.resolve()
     return None
 
 
-def find_kern_edge_bin(explicit: str) -> Path | None:
+def find_kaze_edge_bin(explicit: str) -> Path | None:
     if explicit:
         p = Path(explicit)
         return p if p.is_file() else None
-    env_bin = os.environ.get("KERN_EDGE_BIN", "").strip()
+    env_bin = os.environ.get("KAZE_EDGE_BIN", "").strip()
     if env_bin:
         p = Path(env_bin)
         if p.is_file():
             return p
-    found = shutil.which("kern-edge")
+    found = shutil.which("kaze-edge")
     if found:
         return Path(found)
-    sibling = ROOT.parent / "kern-edge" / "target" / "release" / "kern-edge"
+    sibling = ROOT.parent / "kaze-edge" / "target" / "release" / "kaze-edge"
     if sibling.is_file():
         return sibling
     return None
@@ -153,32 +153,32 @@ def validate_workloads(errors: list[str]) -> None:
 
 
 def validate_example_config(errors: list[str]) -> None:
-    p = ROOT / "kern-edge.toml.example"
+    p = ROOT / "kaze-edge.toml.example"
     if not p.is_file():
-        errors.append("missing kern-edge.toml.example")
+        errors.append("missing kaze-edge.toml.example")
         return
     try:
         doc = tomllib.loads(p.read_text(encoding="utf-8"))
     except Exception as exc:
-        errors.append(f"invalid TOML in kern-edge.toml.example: {exc}")
+        errors.append(f"invalid TOML in kaze-edge.toml.example: {exc}")
         return
     unknown_top = set(doc.keys()) - ALLOWED_CONFIG_TOP_KEYS
     if unknown_top:
-        errors.append(f"kern-edge.toml.example has unknown top-level key(s): {sorted(unknown_top)}")
+        errors.append(f"kaze-edge.toml.example has unknown top-level key(s): {sorted(unknown_top)}")
     defaults = doc.get("defaults")
     if isinstance(defaults, dict):
         unknown_def = set(defaults.keys()) - ALLOWED_TARGET_KEYS
         if unknown_def:
-            errors.append(f"kern-edge.toml.example [defaults] has unknown key(s): {sorted(unknown_def)}")
+            errors.append(f"kaze-edge.toml.example [defaults] has unknown key(s): {sorted(unknown_def)}")
     targets = doc.get("targets", {})
     if isinstance(targets, dict):
         for tname, tcfg in targets.items():
             if not isinstance(tcfg, dict):
-                errors.append(f"kern-edge.toml.example [targets.{tname}] must be a table")
+                errors.append(f"kaze-edge.toml.example [targets.{tname}] must be a table")
                 continue
             unknown_t = set(tcfg.keys()) - ALLOWED_TARGET_KEYS
             if unknown_t:
-                errors.append(f"kern-edge.toml.example [targets.{tname}] has unknown key(s): {sorted(unknown_t)}")
+                errors.append(f"kaze-edge.toml.example [targets.{tname}] has unknown key(s): {sorted(unknown_t)}")
 
 
 def run_clang_checks(errors: list[str], strict_lint: bool, include_dir: Path | None) -> None:
@@ -229,15 +229,15 @@ def run_clang_checks(errors: list[str], strict_lint: bool, include_dir: Path | N
             if not clang_tidy:
                 errors.append("`clang-tidy` not found on PATH (--strict-lint)")
             if include_dir is None:
-                errors.append("`kern_edge_cpu_abi.h` not found for clang-tidy (--strict-lint)")
+                errors.append("`kaze_edge_cpu_abi.h` not found for clang-tidy (--strict-lint)")
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Pure-CPU static checks for kern-edge model repo.")
+    ap = argparse.ArgumentParser(description="Pure-CPU static checks for kaze-edge model repo.")
     ap.add_argument("--strict-lint", action="store_true", help="Fail if clang-format/clang-tidy tools are missing")
-    ap.add_argument("--include-dir", default="", help="Directory containing kern_edge_cpu_abi.h")
-    ap.add_argument("--kern-edge-bin", default="", help="Optional path to `kern-edge` binary")
-    ap.add_argument("--machine", type=Path, default=None, help="Optional machine.toml passed to kern-edge verify")
+    ap.add_argument("--include-dir", default="", help="Directory containing kaze_edge_cpu_abi.h")
+    ap.add_argument("--kaze-edge-bin", default="", help="Optional path to `kaze-edge` binary")
+    ap.add_argument("--machine", type=Path, default=None, help="Optional machine.toml passed to kaze-edge verify")
     args = ap.parse_args()
 
     errors: list[str] = []
@@ -278,12 +278,12 @@ def main() -> None:
     if manifests_dir.is_dir():
         manifests = sorted(manifests_dir.rglob("*.json"))
         if manifests:
-            kern_edge = find_kern_edge_bin(args.kern_edge_bin)
-            if kern_edge is None:
-                errors.append("generated manifests exist under artifacts/manifests/ but `kern-edge` binary was not found")
+            kaze_edge = find_kaze_edge_bin(args.kaze_edge_bin)
+            if kaze_edge is None:
+                errors.append("generated manifests exist under artifacts/manifests/ but `kaze-edge` binary was not found")
             else:
                 local_targets: set[str] = set()
-                local_cfg = ROOT / "kern-edge.toml"
+                local_cfg = ROOT / "kaze-edge.toml"
                 if local_cfg.is_file():
                     try:
                         local_targets = set(tomllib.loads(local_cfg.read_text(encoding="utf-8")).get("targets", {}).keys())
@@ -292,7 +292,7 @@ def main() -> None:
                 for mf in manifests:
                     triple_dir = mf.parent.name
                     kdir = ROOT / "artifacts" / "kernels" / triple_dir
-                    cmd = [str(kern_edge), "verify", str(mf), "--json"]
+                    cmd = [str(kaze_edge), "verify", str(mf), "--json"]
                     if mf.stem in local_targets:
                         cmd.extend(["--target", mf.stem])
                     if kdir.is_dir():
@@ -302,7 +302,7 @@ def main() -> None:
                     proc = subprocess.run(cmd, capture_output=True, text=True)
                     if proc.returncode != 0:
                         errors.append(
-                            f"kern-edge verify failed on {mf.relative_to(ROOT)}:\n"
+                            f"kaze-edge verify failed on {mf.relative_to(ROOT)}:\n"
                             f"{proc.stdout.strip()}\n{proc.stderr.strip()}"
                         )
 

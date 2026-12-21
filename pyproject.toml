@@ -3,9 +3,9 @@ requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "kern-edge-qwen4-35b"
+name = "kaze-edge-qwen4-35b"
 version = "0.1.0"
-description = "kern-edge model package for qwen4-35b"
+description = "kaze-edge model package for qwen4-35b"
 requires-python = ">=3.10"
 dependencies = [
     "numpy>=1.26",

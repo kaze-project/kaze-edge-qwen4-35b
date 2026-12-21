@@ -1,10 +1,10 @@
-"""Reusable L0 operator test harness for kern-edge model packages.
+"""Reusable L0 operator test harness for kaze-edge model packages.
 
 Provides:
   - `CudaDriver`: pure-Python `ctypes` wrapper around `libcuda.so.1` for loading and
     launching compiled `.cubin` kernels with zero PyTorch dependency.
-  - `KernCpuCtx`: exact 112-byte LP64 `ctypes.Structure` matching `include/kern_edge_cpu_abi.h`.
-  - `CpuAbiRunner`: loads a `cpu_cabi` `.so`, verifies `kern_edge_cpu_abi_version() == 1`,
+  - `KazeCpuCtx`: exact 112-byte LP64 `ctypes.Structure` matching `include/kaze_edge_cpu_abi.h`.
+  - `CpuAbiRunner`: loads a `cpu_cabi` `.so`, verifies `kaze_edge_cpu_abi_version() == 1`,
     and supplies resident-pool `parallel_for`, `parallel_steal`, `thread_scratch`, `worker_numa_node`,
     and `parallel_for_numa`.
   - `run_compute_sanitizer`: executes a command under `compute-sanitizer --tool <tool>`.
@@ -187,10 +187,10 @@ class CudaDriver:
 
 
 # ---------------------------------------------------------------------------
-# 112-byte CPU C-ABI contract matching `include/kern_edge_cpu_abi.h` (LP64)
+# 112-byte CPU C-ABI contract matching `include/kaze_edge_cpu_abi.h` (LP64)
 # ---------------------------------------------------------------------------
 
-KERN_EDGE_CPU_ABI_VERSION = 1
+KAZE_EDGE_CPU_ABI_VERSION = 1
 
 TASK_FN_TYPE = ctypes.CFUNCTYPE(None, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p)
 PARALLEL_FN_TYPE = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_uint32, TASK_FN_TYPE, ctypes.c_void_p)
@@ -203,7 +203,7 @@ PARALLEL_NUMA_FN_TYPE = ctypes.CFUNCTYPE(
 )
 
 
-class KernCpuCtx(ctypes.Structure):
+class KazeCpuCtx(ctypes.Structure):
     _fields_ = [
         ("abi_version", ctypes.c_uint32),               # offset 0
         ("struct_size", ctypes.c_uint32),               # offset 4
@@ -224,36 +224,36 @@ class KernCpuCtx(ctypes.Structure):
     ]
 
 
-assert ctypes.sizeof(KernCpuCtx) == 112, f"KernCpuCtx size mismatch: {ctypes.sizeof(KernCpuCtx)} != 112"
-assert KernCpuCtx.step_id.offset == 24
-assert KernCpuCtx.watch_value.offset == 32
-assert KernCpuCtx.pool_handle.offset == 40
-assert KernCpuCtx.cancel_flag.offset == 48
-assert KernCpuCtx.reserved.offset == 56
-assert KernCpuCtx.parallel_for.offset == 72
-assert KernCpuCtx.parallel_steal.offset == 80
-assert KernCpuCtx.thread_scratch.offset == 88
-assert KernCpuCtx.worker_numa_node.offset == 96
-assert KernCpuCtx.parallel_for_numa.offset == 104
+assert ctypes.sizeof(KazeCpuCtx) == 112, f"KazeCpuCtx size mismatch: {ctypes.sizeof(KazeCpuCtx)} != 112"
+assert KazeCpuCtx.step_id.offset == 24
+assert KazeCpuCtx.watch_value.offset == 32
+assert KazeCpuCtx.pool_handle.offset == 40
+assert KazeCpuCtx.cancel_flag.offset == 48
+assert KazeCpuCtx.reserved.offset == 56
+assert KazeCpuCtx.parallel_for.offset == 72
+assert KazeCpuCtx.parallel_steal.offset == 80
+assert KazeCpuCtx.thread_scratch.offset == 88
+assert KazeCpuCtx.worker_numa_node.offset == 96
+assert KazeCpuCtx.parallel_for_numa.offset == 104
 
 
 class CpuAbiRunner:
-    """Loads a `cpu_cabi` `.so` and dispatches ops with a live 112-byte `KernCpuCtx`."""
+    """Loads a `cpu_cabi` `.so` and dispatches ops with a live 112-byte `KazeCpuCtx`."""
 
     def __init__(self, so_path: Path, num_workers: int = 4, scratch_bytes: int = 65536) -> None:
         self.so_path = so_path
         self.lib = ctypes.CDLL(str(so_path))
-        self.lib.kern_edge_cpu_abi_version.argtypes = []
-        self.lib.kern_edge_cpu_abi_version.restype = ctypes.c_uint32
-        ver = int(self.lib.kern_edge_cpu_abi_version())
-        if ver != KERN_EDGE_CPU_ABI_VERSION:
-            raise RuntimeError(f"{so_path}: ABI version {ver} != {KERN_EDGE_CPU_ABI_VERSION}")
+        self.lib.kaze_edge_cpu_abi_version.argtypes = []
+        self.lib.kaze_edge_cpu_abi_version.restype = ctypes.c_uint32
+        ver = int(self.lib.kaze_edge_cpu_abi_version())
+        if ver != KAZE_EDGE_CPU_ABI_VERSION:
+            raise RuntimeError(f"{so_path}: ABI version {ver} != {KAZE_EDGE_CPU_ABI_VERSION}")
 
         self.num_workers = max(1, num_workers)
         self.scratch_bytes = scratch_bytes
         self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=self.num_workers)
 
-        # Allocate 64-byte aligned per-worker scratch buffers matching KernCpuCtx contract.
+        # Allocate 64-byte aligned per-worker scratch buffers matching KazeCpuCtx contract.
         self._scratch_backing = [
             (ctypes.c_ubyte * (scratch_bytes + 64))() for _ in range(self.num_workers)
         ]
@@ -321,12 +321,12 @@ class CpuAbiRunner:
         self,
         watch_value: int,
         step_id: int = 0,
-        abi_version: int = KERN_EDGE_CPU_ABI_VERSION,
+        abi_version: int = KAZE_EDGE_CPU_ABI_VERSION,
         struct_size: int | None = None,
-    ) -> KernCpuCtx:
-        ctx = KernCpuCtx()
+    ) -> KazeCpuCtx:
+        ctx = KazeCpuCtx()
         ctx.abi_version = abi_version
-        ctx.struct_size = ctypes.sizeof(KernCpuCtx) if struct_size is None else struct_size
+        ctx.struct_size = ctypes.sizeof(KazeCpuCtx) if struct_size is None else struct_size
         ctx.num_workers = self.num_workers
         ctx.numa_node = 0
         ctx.num_numa_nodes = 1
@@ -348,11 +348,11 @@ class CpuAbiRunner:
         self,
         symbol: str,
         args_pack: bytes | bytearray,
-        ctx: KernCpuCtx,
+        ctx: KazeCpuCtx,
         args_size: int | None = None,
     ) -> int:
         fn = getattr(self.lib, symbol)
-        fn.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(KernCpuCtx)]
+        fn.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(KazeCpuCtx)]
         fn.restype = ctypes.c_int32
         buf = (ctypes.c_ubyte * len(args_pack)).from_buffer_copy(args_pack)
         size = len(args_pack) if args_size is None else args_size

@@ -1,9 +1,9 @@
-# Copy to gitignored `kern-edge.toml` (or run `python3 scripts/gen.py --write-config`).
-# Schema strictly matches `crates/kern-edge-cli/src/config.rs` (`#[serde(deny_unknown_fields)]`).
+# Copy to gitignored `kaze-edge.toml` (or run `python3 scripts/gen.py --write-config`).
+# Schema strictly matches `crates/kaze-edge-cli/src/config.rs` (`#[serde(deny_unknown_fields)]`).
 
 gpu = 0
 machine = "machine.toml"
-nvme_dir = "/path/to/nvme/kern-edge-spill"
+nvme_dir = "/path/to/nvme/kaze-edge-spill"
 # default_target = "spec_decode"
 # ram_budget = "64G"
 
@@ -14,7 +14,7 @@ kernels = "artifacts/kernels/sm_89-avx512_vnni"
 weights = "/path/to/Qwen4-35B-A3B-NVFP4"
 tokenizer = "/path/to/Qwen4-35B-A3B-NVFP4/tokenizer-compat"
 # Optional: only required for `--ple-tier nvme` or RAM-constrained NVMe overflow
-# kew_cache = "/path/to/nvme/kern-edge-spill/qwen4-ple.kew"
+# kew_cache = "/path/to/nvme/kaze-edge-spill/qwen4-ple.kew"
 workload = "workloads/guard.toml"
 
 [targets.spec_decode]
@@ -25,5 +25,5 @@ weights = "/path/to/Qwen4-35B-A3B-NVFP4"
 draft_weights = "/path/to/Qwen4-35B-A3B-Dflash2"
 tokenizer = "/path/to/Qwen4-35B-A3B-NVFP4/tokenizer-compat"
 # Optional: only required for `--ple-tier nvme` or RAM-constrained NVMe overflow
-# kew_cache = "/path/to/nvme/kern-edge-spill/qwen4-ple.kew"
+# kew_cache = "/path/to/nvme/kaze-edge-spill/qwen4-ple.kew"
 workload = "workloads/serve.toml"

@@ -1,15 +1,15 @@
-# Primary edge serving `kern-edge bench` workload for Qwen4-35B-A3B-NVFP4 + DFlash2 (`block_size = 8`).
+# Primary edge serving `kaze-edge bench` workload for Qwen4-35B-A3B-NVFP4 + DFlash2 (`block_size = 8`).
 # Balanced edge profile (`BS = 1` 80% + `B > 1` 20%, native 1M context, `max_seqs = 4`):
 #   - Prefill (25% weight): 4K multi-file/RAG prompt (15%) + 64K deep-context 4K tail prefill (10%).
 #   - BS=1 everyday decode (40% weight): raw M=1 bandwidth floor at 32K (10%) + 4K/32K DFlash2 spec decode (10% + 20%).
 #   - BS=1 long/ultra-long decode (15% weight): 128K full-repo spec decode (10%) + 1M ceiling spec decode (5%).
 #   - B>1 edge concurrency (20% weight): dual-stream B=2 (10%, 64K total KV) + 4-subagent B=4 (10%, 128K total KV).
 # Ordered by monotonically non-decreasing total KV demand (`4K -> 32K -> 64K -> 128K -> 1M`) so elastic VMM
-# `KV <-> ExpertCache` sizing in `kern-edge bench` never triggers mid-pass cold expert-cache regrow variance.
+# `KV <-> ExpertCache` sizing in `kaze-edge bench` never triggers mid-pass cold expert-cache regrow variance.
 # Note: `spec_decode` scenarios measure deterministic verification throughput under `--synthetic-verify`;
 # real acceptance rate (`mean_accept_len` / `effective_tok_s`) is gated via `tests/e2e/run_eval.py` (GSM8K)
-# and live `kern-edge serve` evaluations.
-# Schema strictly matches `crates/kern-edge-cli/src/cmd_bench.rs` (`[[scenarios]]`, where `rows` is per-sequence).
+# and live `kaze-edge serve` evaluations.
+# Schema strictly matches `crates/kaze-edge-cli/src/cmd_bench.rs` (`[[scenarios]]`, where `rows` is per-sequence).
 
 [[scenarios]]
 name = "prefill_4k"

@@ -1,6 +1,6 @@
 #include "qwen4_moe_common.h"
 
-#include <kern_edge_cpu_abi.h>
+#include <kaze_edge_cpu_abi.h>
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -1087,15 +1087,15 @@ static void moe_reduce_task(uint32_t worker_idx, uint32_t chunk_id, void* user_c
 #endif
 }
 
-uint32_t kern_edge_cpu_abi_version(void) {
-    return KERN_EDGE_CPU_ABI_VERSION;
+uint32_t kaze_edge_cpu_abi_version(void) {
+    return KAZE_EDGE_CPU_ABI_VERSION;
 }
 
-int32_t kern_cpu_qwen4_moe_nvfp4(const uint8_t* args_pack, uint32_t args_size, const KernCpuCtx* ctx) {
+int32_t kaze_cpu_qwen4_moe_nvfp4(const uint8_t* args_pack, uint32_t args_size, const KazeCpuCtx* ctx) {
     if (args_pack == NULL || ctx == NULL) {
         return -1;
     }
-    if (ctx->abi_version != KERN_EDGE_CPU_ABI_VERSION || ctx->struct_size < sizeof(KernCpuCtx)) {
+    if (ctx->abi_version != KAZE_EDGE_CPU_ABI_VERSION || ctx->struct_size < sizeof(KazeCpuCtx)) {
         return -2;
     }
     if (args_size < sizeof(Qwen4CpuMoeArgs)) {

@@ -1,6 +1,6 @@
 # RTX 4090 (24GB) Four-Engine System Roofline & Operator SOL Analysis
 
-This document records the calibrated hardware ceilings, byte/FLOP budgets, and Speed-of-Light (SOL) convergence of `kern-edge-qwen4-35b` (`master`, kernels `69a8d32`, runtime `kern-edge@638467d`) on a single **NVIDIA RTX 4090 (24 GiB, `sm_89`)**.
+This document records the calibrated hardware ceilings, byte/FLOP budgets, and Speed-of-Light (SOL) convergence of `kaze-edge-qwen4-35b` (`master`, kernels `69a8d32`, runtime `kaze-edge@638467d`) on a single **NVIDIA RTX 4090 (24 GiB, `sm_89`)**.
 
 ![RTX 4090 System Roofline and Speed-of-Light Convergence](charts/01_system_roofline.png)
 
@@ -10,7 +10,7 @@ This document records the calibrated hardware ceilings, byte/FLOP budgets, and S
 
 ## 1. Calibrated Hardware Ceilings
 
-Measured on the target machine via `kern-edge calibrate` and `calibrate_gpu.py` with unlocked clocks (450 W TDP cap, sustained burn `2,685 MHz`, `throttle = 0.865`):
+Measured on the target machine via `kaze-edge calibrate` and `calibrate_gpu.py` with unlocked clocks (450 W TDP cap, sustained burn `2,685 MHz`, `throttle = 0.865`):
 
 | Engine / Resource | Metric | Practical Ceiling |
 | :--- | :--- | ---: |

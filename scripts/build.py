@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Incremental, reproducible dual-target AOT builder for kern-edge model packages.
+"""Incremental, reproducible dual-target AOT builder for kaze-edge model packages.
 
 Reads `kernels.toml` and builds:
   - CUDA `.cu` modules -> reproducible `.cubin` via two-stage PTX `.file`-prefix stripping,
     `cuobjdump -res-usage`, entry verification, and per-arch forbidden-SASS checks.
-  - Host C/C++ `cpu_cabi` modules -> `.so` linked against `<kern_edge_cpu_abi.h>`,
-    with mandatory `nm -D` symbol checks (`kern_edge_cpu_abi_version` + declared entries)
+  - Host C/C++ `cpu_cabi` modules -> `.so` linked against `<kaze_edge_cpu_abi.h>`,
+    with mandatory `nm -D` symbol checks (`kaze_edge_cpu_abi_version` + declared entries)
     and per-ISA `objdump -d` forbidden-instruction checks.
 
 Outputs:
@@ -64,7 +64,7 @@ def load_toml(path: Path) -> dict[str, Any]:
 
 
 def detect_cuda_arch(gpu_index: int) -> str:
-    env_arch = os.environ.get("KERN_EDGE_CUDA_ARCH", "").strip()
+    env_arch = os.environ.get("KAZE_EDGE_CUDA_ARCH", "").strip()
     if env_arch:
         return env_arch
     try:
@@ -82,7 +82,7 @@ def detect_cuda_arch(gpu_index: int) -> str:
     except (FileNotFoundError, subprocess.CalledProcessError) as exc:
         raise SystemExit(
             f"Failed to auto-detect CUDA compute capability for GPU {gpu_index} via `nvidia-smi` ({exc}); "
-            "pass `--arch sm_XX`, `--machine machine.toml`, or set `KERN_EDGE_CUDA_ARCH=sm_XX`."
+            "pass `--arch sm_XX`, `--machine machine.toml`, or set `KAZE_EDGE_CUDA_ARCH=sm_XX`."
         ) from exc
 
     first = out.splitlines()[0].strip() if out else ""
@@ -94,19 +94,19 @@ def detect_cuda_arch(gpu_index: int) -> str:
         raise SystemExit(
             f"`nvidia-smi` returned unsupported compute capability `{first or '<empty>'}` for GPU {gpu_index} "
             "(common on Tegra/UMA hosts); pass `--arch sm_XX`, `--machine machine.toml`, "
-            "or set `KERN_EDGE_CUDA_ARCH=sm_XX`."
+            "or set `KAZE_EDGE_CUDA_ARCH=sm_XX`."
         )
     major, minor = first.split(".", 1)
     if not (major.isdigit() and minor.isdigit()):
         raise SystemExit(
             f"Could not parse compute capability `{first}` from `nvidia-smi` for GPU {gpu_index}; "
-            "pass `--arch sm_XX` or set `KERN_EDGE_CUDA_ARCH=sm_XX`."
+            "pass `--arch sm_XX` or set `KAZE_EDGE_CUDA_ARCH=sm_XX`."
         )
     return f"sm_{major}{minor}"
 
 
 def detect_cpu_isa() -> str:
-    env_isa = os.environ.get("KERN_EDGE_CPU_ISA", "").strip()
+    env_isa = os.environ.get("KAZE_EDGE_CPU_ISA", "").strip()
     if env_isa:
         return env_isa
 
@@ -200,30 +200,30 @@ def resolve_include_dir(explicit: str) -> Path:
     candidates: list[Path] = []
     if explicit:
         candidates.append(Path(explicit))
-    env_inc = os.environ.get("KERN_EDGE_INCLUDE", "").strip()
+    env_inc = os.environ.get("KAZE_EDGE_INCLUDE", "").strip()
     if env_inc:
         candidates.append(Path(env_inc))
     candidates.append(ROOT / "include")
-    candidates.append(ROOT.parent / "kern-edge" / "include")
+    candidates.append(ROOT.parent / "kaze-edge" / "include")
 
     for cand in candidates:
-        hdr = cand / "kern_edge_cpu_abi.h"
+        hdr = cand / "kaze_edge_cpu_abi.h"
         if hdr.is_file():
             return cand.resolve()
 
     searched = ", ".join(str(c) for c in candidates)
     raise SystemExit(
-        f"Could not locate `kern_edge_cpu_abi.h` (searched: {searched}). "
-        "Pass `--include-dir <path>` or set `KERN_EDGE_INCLUDE`."
+        f"Could not locate `kaze_edge_cpu_abi.h` (searched: {searched}). "
+        "Pass `--include-dir <path>` or set `KAZE_EDGE_INCLUDE`."
     )
 
 
 def verify_abi_header(include_dir: Path, expected_abi: int) -> None:
-    hdr = include_dir / "kern_edge_cpu_abi.h"
+    hdr = include_dir / "kaze_edge_cpu_abi.h"
     text = hdr.read_text(encoding="utf-8")
-    m = re.search(r"#define\s+KERN_EDGE_CPU_ABI_VERSION\s+(\d+)u?", text)
+    m = re.search(r"#define\s+KAZE_EDGE_CPU_ABI_VERSION\s+(\d+)u?", text)
     if not m:
-        raise SystemExit(f"Could not parse KERN_EDGE_CPU_ABI_VERSION in {hdr}")
+        raise SystemExit(f"Could not parse KAZE_EDGE_CPU_ABI_VERSION in {hdr}")
     found = int(m.group(1))
     if found != expected_abi:
         raise SystemExit(
@@ -353,7 +353,7 @@ def check_cpu_symbols(so_path: Path, nm: str, required_entries: list[str], mod_n
         if len(parts) >= 3 and parts[1] in {"T", "W"}:
             exported.add(parts[2].split("@", 1)[0])
 
-    mandatory = ["kern_edge_cpu_abi_version", *required_entries]
+    mandatory = ["kaze_edge_cpu_abi_version", *required_entries]
     missing = [sym for sym in mandatory if sym not in exported]
     if missing:
         raise RuntimeError(
@@ -585,7 +585,7 @@ def build_cpu_module(
         str(out_so.relative_to(ROOT)),
     ]
 
-    abi_header = include_dir / "kern_edge_cpu_abi.h"
+    abi_header = include_dir / "kaze_edge_cpu_abi.h"
     fp = input_fingerprint(f"cpu:{cpu_isa}", src_path, cmd, [abi_header])
     prev = prev_index.get(name)
     if (
@@ -685,7 +685,7 @@ def main() -> None:
     ap.add_argument("--machine", type=Path, default=None, help="Optional machine.toml path")
     ap.add_argument("--arch", default="", help="Target CUDA SM architecture (e.g. sm_89, sm_120)")
     ap.add_argument("--cpu-isa", default="", help="Target host CPU ISA tier (e.g. avx512_vnni, avx2, neon)")
-    ap.add_argument("--include-dir", default="", help="Directory containing kern_edge_cpu_abi.h")
+    ap.add_argument("--include-dir", default="", help="Directory containing kaze_edge_cpu_abi.h")
     ap.add_argument("--gpu", type=int, default=0, help="GPU index used when probing nvidia-smi")
     ap.add_argument("--nvcc", default="", help="Optional nvcc binary path")
     ap.add_argument("--cuobjdump", default="", help="Optional cuobjdump binary path")

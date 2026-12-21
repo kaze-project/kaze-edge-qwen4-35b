@@ -2,7 +2,7 @@
   "mode": "batch",
   "dataset_path": "gsm8k",
   "limit": 0,
-  "out_jsonl": ".kern-edge/bringup/gsm8k_stage2.jsonl",
+  "out_jsonl": ".kaze-edge/bringup/gsm8k_stage2.jsonl",
   "elapsed_s": 4964.39,
   "dataset": "gsm8k",
   "total": 1319,

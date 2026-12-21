@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Wrap `kern-edge pack` and `kern-edge verify --kew-cache` for 4096B-aligned `.kew` caches.
+"""Wrap `kaze-edge pack` and `kaze-edge verify --kew-cache` for 4096B-aligned `.kew` caches.
 
 Supports selective tier packing (`--only-tier nvme_direct`), full packing (`--all`),
 and post-`derive` layout caching (`--run-derive` with `--ram-budget` enforcement).
@@ -17,38 +17,38 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def find_kern_edge_bin(explicit: str) -> Path:
+def find_kaze_edge_bin(explicit: str) -> Path:
     if explicit:
         p = Path(explicit)
         if not p.is_file():
-            raise SystemExit(f"`--kern-edge-bin` not found: {explicit}")
+            raise SystemExit(f"`--kaze-edge-bin` not found: {explicit}")
         return p
-    env_bin = os.environ.get("KERN_EDGE_BIN", "").strip()
+    env_bin = os.environ.get("KAZE_EDGE_BIN", "").strip()
     if env_bin:
         p = Path(env_bin)
         if p.is_file():
             return p
-    found = shutil.which("kern-edge")
+    found = shutil.which("kaze-edge")
     if found:
         return Path(found)
-    sibling = ROOT.parent / "kern-edge" / "target" / "release" / "kern-edge"
+    sibling = ROOT.parent / "kaze-edge" / "target" / "release" / "kaze-edge"
     if sibling.is_file():
         return sibling
-    raise SystemExit("Could not locate `kern-edge` binary (set `KERN_EDGE_BIN`, pass `--kern-edge-bin`, or add to PATH).")
+    raise SystemExit("Could not locate `kaze-edge` binary (set `KAZE_EDGE_BIN`, pass `--kaze-edge-bin`, or add to PATH).")
 
 
 def default_nvme_dir() -> Path:
-    env_dir = os.environ.get("KERN_EDGE_SPILL_DIR", "").strip()
+    env_dir = os.environ.get("KAZE_EDGE_SPILL_DIR", "").strip()
     if env_dir:
         return Path(env_dir)
-    return Path(tempfile.gettempdir()) / "kern-edge-spill"
+    return Path(tempfile.gettempdir()) / "kaze-edge-spill"
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Materialize and verify a local 4096B-aligned .kew cache.")
-    ap.add_argument("--config", type=Path, default=None, help="Optional explicit kern-edge.toml path")
-    ap.add_argument("--target", default=None, help="Optional target profile name in kern-edge.toml")
-    ap.add_argument("--manifest", type=Path, default=None, help="Manifest JSON path (optional if set in kern-edge.toml)")
+    ap.add_argument("--config", type=Path, default=None, help="Optional explicit kaze-edge.toml path")
+    ap.add_argument("--target", default=None, help="Optional target profile name in kaze-edge.toml")
+    ap.add_argument("--manifest", type=Path, default=None, help="Manifest JSON path (optional if set in kaze-edge.toml)")
     ap.add_argument("--weights", type=Path, default=None, help="HF .safetensors directory")
     ap.add_argument("--draft-weights", type=Path, default=None, help="Optional draft model weights directory")
     ap.add_argument("--kernels", type=Path, default=None, help="Compiled kernels directory (required for --run-derive)")
@@ -61,11 +61,11 @@ def main() -> None:
     ap.add_argument("--nvme-dir", type=Path, default=None, help="NVMe spill scratch directory")
     ap.add_argument("--gpu", type=int, default=0, help="GPU index used when --run-derive is set")
     ap.add_argument("--out", type=Path, default=None, help="Output directory for .kew shards and index.json")
-    ap.add_argument("--skip-verify", action="store_true", help="Skip post-pack `kern-edge verify --kew-cache --json`")
-    ap.add_argument("--kern-edge-bin", default="", help="Optional path to `kern-edge` binary")
+    ap.add_argument("--skip-verify", action="store_true", help="Skip post-pack `kaze-edge verify --kew-cache --json`")
+    ap.add_argument("--kaze-edge-bin", default="", help="Optional path to `kaze-edge` binary")
     args = ap.parse_args()
 
-    kern_edge = find_kern_edge_bin(args.kern_edge_bin)
+    kaze_edge = find_kaze_edge_bin(args.kaze_edge_bin)
     nvme_dir = args.nvme_dir or default_nvme_dir()
     out_dir = args.out or (nvme_dir / "model-cache.kew")
 
@@ -75,7 +75,7 @@ def main() -> None:
     if args.target is not None:
         global_opts.extend(["--target", args.target])
 
-    pack_cmd = [str(kern_edge), *global_opts, "pack", "--out", str(out_dir)]
+    pack_cmd = [str(kaze_edge), *global_opts, "pack", "--out", str(out_dir)]
     if args.manifest is not None:
         pack_cmd.extend(["--manifest", str(args.manifest)])
     if args.weights is not None:
@@ -101,7 +101,7 @@ def main() -> None:
     subprocess.run(pack_cmd, check=True)
 
     if not args.skip_verify:
-        verify_cmd = [str(kern_edge), *global_opts, "verify", "--kew-cache", str(out_dir), "--json"]
+        verify_cmd = [str(kaze_edge), *global_opts, "verify", "--kew-cache", str(out_dir), "--json"]
         if args.manifest is not None:
             verify_cmd.insert(len(global_opts) + 2, str(args.manifest))
         if args.weights is not None:
@@ -115,7 +115,7 @@ def main() -> None:
         print("Verifying:", " ".join(verify_cmd))
         proc = subprocess.run(verify_cmd, capture_output=True, text=True)
         if proc.returncode != 0:
-            raise SystemExit(f"`kern-edge verify --kew-cache` failed:\n{proc.stdout}\n{proc.stderr}")
+            raise SystemExit(f"`kaze-edge verify --kew-cache` failed:\n{proc.stdout}\n{proc.stderr}")
         print(proc.stdout.strip())
 
 

@@ -3,7 +3,7 @@
 
 Validates every custom kernel against exact pure-NumPy FP32/FP64 reference math:
   - Track CPU (`--cpu-only`, zero GPU lock):
-      `kern_cpu_qwen4_moe_nvfp4` via live 112-byte `KernCpuCtx` (AVX-512F single-copy NVFP4,
+      `kaze_cpu_qwen4_moe_nvfp4` via live 112-byte `KazeCpuCtx` (AVX-512F single-copy NVFP4,
       multi-worker `parallel_steal`/`parallel_for`, 64B `thread_scratch`, 20x bit-exact determinism,
       and negative ABI checks).
   - Track GPU (`--sanitize` + `compute-sanitizer --tool synccheck`):
@@ -160,7 +160,7 @@ def build_cpu_plan_bytes(
 
 
 # ---------------------------------------------------------------------------
-# Track CPU: Pure-CPU 112-byte KernCpuCtx L0 test (zero GPU lock)
+# Track CPU: Pure-CPU 112-byte KazeCpuCtx L0 test (zero GPU lock)
 # ---------------------------------------------------------------------------
 
 
@@ -237,8 +237,8 @@ def test_qwen4_cpu_moe(kernels_dir: Path | None = None) -> None:
 
     with CpuAbiRunner(so_path, num_workers=4, scratch_bytes=65536) as runner:
         ctx = runner.make_ctx(watch_value=watch_val, step_id=1)
-        rc = runner.call_op("kern_cpu_qwen4_moe_nvfp4", args_pack, ctx)
-        assert rc == 0, f"kern_cpu_qwen4_moe_nvfp4 failed rc={rc}"
+        rc = runner.call_op("kaze_cpu_qwen4_moe_nvfp4", args_pack, ctx)
+        assert rc == 0, f"kaze_cpu_qwen4_moe_nvfp4 failed rc={rc}"
         max_err = float(np.max(np.abs(c_y - ref_y)))
         assert max_err < 1e-4, f"CPU NVFP4 MoE mismatch: max_err={max_err}"
 
@@ -247,7 +247,7 @@ def test_qwen4_cpu_moe(kernels_dir: Path | None = None) -> None:
         for step in range(2, 22):
             c_y.fill(-999.0)
             ctx_r = runner.make_ctx(watch_value=watch_val, step_id=step)
-            assert runner.call_op("kern_cpu_qwen4_moe_nvfp4", args_pack, ctx_r) == 0
+            assert runner.call_op("kaze_cpu_qwen4_moe_nvfp4", args_pack, ctx_r) == 0
             assert c_y.tobytes() == first_bytes, f"CPU determinism failed at replay {step}"
 
         # Empty-work check (`num_cpu_experts == 0`)
@@ -266,16 +266,16 @@ def test_qwen4_cpu_moe(kernels_dir: Path | None = None) -> None:
             c_y.ctypes.data,
             watch_val,
         )
-        assert runner.call_op("kern_cpu_qwen4_moe_nvfp4", empty_pack, ctx) == 0
+        assert runner.call_op("kaze_cpu_qwen4_moe_nvfp4", empty_pack, ctx) == 0
         assert np.all(c_y == 0.0), "empty CPU plan did not zero io_y"
 
         # Negative fail-closed ABI checks
-        assert runner.call_op("kern_cpu_qwen4_moe_nvfp4", args_pack, runner.make_ctx(watch_val, abi_version=99)) != 0
-        assert runner.call_op("kern_cpu_qwen4_moe_nvfp4", args_pack, runner.make_ctx(watch_val, struct_size=96)) != 0
-        assert runner.call_op("kern_cpu_qwen4_moe_nvfp4", args_pack, ctx, args_size=32) != 0
-        assert runner.call_op("kern_cpu_qwen4_moe_nvfp4", args_pack, runner.make_ctx(watch_val ^ 1)) != 0
+        assert runner.call_op("kaze_cpu_qwen4_moe_nvfp4", args_pack, runner.make_ctx(watch_val, abi_version=99)) != 0
+        assert runner.call_op("kaze_cpu_qwen4_moe_nvfp4", args_pack, runner.make_ctx(watch_val, struct_size=96)) != 0
+        assert runner.call_op("kaze_cpu_qwen4_moe_nvfp4", args_pack, ctx, args_size=32) != 0
+        assert runner.call_op("kaze_cpu_qwen4_moe_nvfp4", args_pack, runner.make_ctx(watch_val ^ 1)) != 0
 
-    print(f"L0 CPU NVFP4 MoE (112B KernCpuCtx, 20x deterministic, ABI checks): PASS (max_err={max_err:.2e})")
+    print(f"L0 CPU NVFP4 MoE (112B KazeCpuCtx, 20x deterministic, ABI checks): PASS (max_err={max_err:.2e})")
 
 
 # ---------------------------------------------------------------------------
@@ -1804,7 +1804,7 @@ def test_gpu_moe_and_cpu_parity(cu: CudaDriver, kernels_dir: Path, rng: np.rando
     c_y = np.zeros((tokens, HIDDEN), dtype=np.float32)
     with CpuAbiRunner(kernels_dir / "qwen4_moe_cpu.so", num_workers=4) as runner:
         rc = runner.call_op(
-            "kern_cpu_qwen4_moe_nvfp4",
+            "kaze_cpu_qwen4_moe_nvfp4",
             struct.pack("<QQQQQQQQQ", ctypes.addressof(c_exp_w), ctypes.addressof(c_exp_s), c_s2.ctypes.data, ctypes.addressof(c_pl), c_x.ctypes.data, c_int.ctypes.data, c_sout.ctypes.data, c_y.ctypes.data, watch_v),
             runner.make_ctx(watch_value=watch_v),
         )
@@ -2065,7 +2065,7 @@ def test_gpu_fused_gemm_and_moe_ops(cu: CudaDriver, kernels_dir: Path, rng: np.r
             c_x8 = (ctypes.c_ubyte * len(iox_b8)).from_buffer_copy(iox_b8)
             c_y8.fill(0.0)
             rc = runner.call_op(
-                "kern_cpu_qwen4_moe_nvfp4",
+                "kaze_cpu_qwen4_moe_nvfp4",
                 struct.pack("<QQQQQQQQQ", ctypes.addressof(c_exp8_w), ctypes.addressof(c_exp8_s), c_s2_8.ctypes.data, ctypes.addressof(c_pl8), ctypes.addressof(c_x8), c_int8.ctypes.data, c_sout8.ctypes.data, c_y8.ctypes.data, watch_v8),
                 runner.make_ctx(watch_value=watch_v8),
             )
