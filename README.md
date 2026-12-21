@@ -6,7 +6,7 @@
 
 Detailed hardware roofline calibration, operator SOL convergence, and external engine comparisons:
 - **[RTX 4090 Four-Engine System Roofline & Operator SOL Analysis](docs/system_roofline.md)**
-- **[RTX 4090 24GB NVFP4 Engine Comparison (`llm-serving-bench v3.3` & `GSM8K-200`)](docs/llm_serving_bench_comparison.md)**
+- **[RTX 4090 (24 GiB) NVFP4 Engine Comparison (`llm-serving-bench v3.3` & `GSM8K-200`)](docs/llm_serving_bench_comparison.md)**
 
 | Metric (`RTX 4090 24 GiB`, `master`) | Result | Notes |
 | :--- | ---: | :--- |
@@ -127,3 +127,7 @@ Machine-readable receipts: [results/bench-optimized.json](results/bench-optimize
 - `scripts/` — `build.py`, `gen.py`, `check.py`, `pack.py`, `emit_op_specs.py`.
 - `workloads/`, `results/` — `serve.toml` / `guard.toml` benchmark suites and archived benchmark/roofline/GSM8K receipts.
 - `tests/` — `unit/` (L0), `invariants/` (L1), `e2e/` (L2 GSM8K & server evaluation).
+
+## License
+
+Apache-2.0 — see [LICENSE](LICENSE).

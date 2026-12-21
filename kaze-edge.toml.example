@@ -6,6 +6,7 @@ machine = "machine.toml"
 nvme_dir = "/path/to/nvme/kaze-edge-spill"
 # default_target = "spec_decode"
 # ram_budget = "64G"
+# preserve_expert_cache = false  # set true for >576K-1M context workloads
 
 [targets.default]
 manifest = "artifacts/manifests/sm_89-avx512_vnni/default.json"

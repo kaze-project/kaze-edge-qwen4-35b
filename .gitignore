@@ -20,6 +20,7 @@ machine.toml
 
 # Profiler traces
 *.ncu-rep
+*.ncu-repz
 *.nsys-rep
 
 # Python environments & caches
